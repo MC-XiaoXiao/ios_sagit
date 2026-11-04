@@ -2163,9 +2163,18 @@ static void reportUnsupportedMetalCall(id object,SEL selector) {
     _owner=device;_length=length;_options=normalized;_purgeableState=MTLPurgeableStateNonVolatile;
     MetalTimingScope timing(device,GPU::MetalTiming::Preparation,uint64_t(uintptr_t(self)));
     timing.record.detail=GPU::MetalTiming::ClientBufferImport;timing.record.argument=length;
-    [device->_transportLock lock];
+    {
+        MetalTimingScope wait(device,GPU::MetalTiming::Preparation,uint64_t(uintptr_t(self)));
+        wait.record.detail=GPU::MetalTiming::ImportLock;wait.record.argument=length;
+        [device->_transportLock lock];
+    }
     GPU::Native::ResourceData resource{};
-    auto status=device->_connection.importClientBuffer(bytes,length,resource);
+    kern_return_t status;
+    {
+        MetalTimingScope native(device,GPU::MetalTiming::Preparation,uint64_t(uintptr_t(self)));
+        native.record.detail=GPU::MetalTiming::NativeImport;native.record.argument=length;
+        status=device->_connection.importClientBuffer(bytes,length,resource);
+    }
     if(!status){_resource=resource;device->_allocated+=resource.bytes;_clientBytes=bytes;_clientDeallocator=releaseBytes;}
     [device->_transportLock unlock];
     if(status)[device reportMetalFailure:GPU::Diagnostics::Resource error:failure(
@@ -2203,7 +2212,14 @@ static void reportUnsupportedMetalCall(id object,SEL selector) {
     const bool reused=resource.id!=0;
     uint64_t allocatedBefore=0;kern_return_t status=KERN_SUCCESS;
     if(!reused) {
-        [device->_transportLock lock];
+        {
+            MetalTimingScope wait(device,GPU::MetalTiming::Preparation,uint64_t(uintptr_t(self)));
+            wait.record.detail=GPU::MetalTiming::AllocationLock;wait.record.argument=length;
+            [device->_transportLock lock];
+        }
+        MetalTimingScope native(device,GPU::MetalTiming::Preparation,uint64_t(uintptr_t(self)));
+        native.record.detail=GPU::MetalTiming::NativeAllocation;
+        native.record.argument=(uint64_t(options)<<32)|rounded;
         allocatedBefore=device->_allocated;
         status=device->_connection.newResource(rounded,resource);
         if(!status && (!resource.id || !resource.cpuAddress || !resource.gpuAddress || resource.bytes<rounded)) {
@@ -2304,7 +2320,13 @@ static void reportUnsupportedMetalCall(id object,SEL selector) {
         if(!cached) {
             MetalTimingScope timing(_owner,GPU::MetalTiming::Preparation,_resource.id);
             timing.record.detail=GPU::MetalTiming::ResourceRelease;timing.record.argument=_resource.bytes;
-            [_owner->_transportLock lock];
+            {
+                MetalTimingScope wait(_owner,GPU::MetalTiming::Preparation,_resource.id);
+                wait.record.detail=GPU::MetalTiming::ReleaseLock;wait.record.argument=_resource.bytes;
+                [_owner->_transportLock lock];
+            }
+            MetalTimingScope native(_owner,GPU::MetalTiming::Preparation,_resource.id);
+            native.record.detail=GPU::MetalTiming::NativeRelease;native.record.argument=_resource.bytes;
             _owner->_connection.deleteResource(_resource.id);_owner->_allocated -= _resource.bytes;
             [_owner->_transportLock unlock];
         }

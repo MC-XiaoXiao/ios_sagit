@@ -9,9 +9,9 @@
 	<key>CFBundleName</key>
 	<string>QcomMTLDriver</string>
 	<key>CFBundleVersion</key>
-	<string>1.54.21</string>
+	<string>1.54.22</string>
 	<key>CFBundleShortVersionString</key>
-	<string>1.54.21</string>
+	<string>1.54.22</string>
 	<key>CFBundlePackageType</key>
 	<string>BNDL</string>
 	<key>CFBundleInfoDictionaryVersion</key>

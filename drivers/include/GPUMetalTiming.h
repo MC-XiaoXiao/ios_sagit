@@ -10,7 +10,8 @@ enum Stage : uint32_t { Library=1,Function,RenderPipeline,ComputePipeline,Compil
 // Preparation (stage16) detail identifies the API; argument is bytes for
 // resources and zero for encoder creation. Native IDs/pointers identify the
 // resource, while encoder creation uses the command-buffer timing identity.
-enum PreparationKind : uint32_t { Encoder=0,ClientBufferImport,BufferAllocation,SurfaceImport,ResourceRelease,ClientReleaseCallback };
+enum PreparationKind : uint32_t { Encoder=0,ClientBufferImport,BufferAllocation,SurfaceImport,ResourceRelease,ClientReleaseCallback,AllocationLock,NativeAllocation,ImportLock,NativeImport,ReleaseLock,NativeRelease };
+// NativeAllocation argument: rounded bytes[0:31], MTLResourceOptions[32:63].
 // RenderEncoding spans encoder lifetime; detail/argument are elapsed Mach ticks
 // inside draw encoding / inline-data setters. These are subsets of the span.
 // RenderEnd detail bytes0..3: active, clear, stored and64-pixel-pitch masks;
