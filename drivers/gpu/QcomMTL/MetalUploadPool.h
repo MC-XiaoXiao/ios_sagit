@@ -5,7 +5,7 @@ namespace GPU { namespace MetalUpload {
 constexpr unsigned PageBytes=4096,MaxCachedPages=64;
 constexpr uint64_t MaxCachedBytes=1024*1024;
 // Device-owned native IDs avoid a device -> ObjC buffer -> device retain cycle.
-// Caller serializes with transport and supplies ONLY privately owned upload
+// Caller serializes pool metadata and supplies ONLY privately owned upload
 // roots after physical completion AND the last view/reference has gone away.
 template<unsigned Capacity=MaxCachedPages,uint64_t ByteLimit=MaxCachedBytes> class Pool {
     Native::ResourceData entries_[Capacity]{};

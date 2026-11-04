@@ -215,6 +215,7 @@ __attribute__((visibility("default")))
 @interface QcomMTLDevice : _MTLDevice <MTLDevice> {
 @public
     GPU::NativeConnection _connection;
+    GPU::NativeConnection _timingConnection;
     NSLock *_transportLock;
     NSLock *_dependencyLock;
     NSHashTable<QcomMTLCommandBuffer *> *_nativeWaiters;
@@ -223,6 +224,8 @@ __attribute__((visibility("default")))
     kern_return_t _submissionError;
     uint64_t _registryID;
     NSUInteger _allocated;
+    NSLock *_inlinePoolLock;
+    BOOL _inlinePoolStopped;
     GPU::MetalUpload::Pool<> _inlinePool;
     NSLock *_compilerLock;
     NSMapTable<NSString *, id> *_libraryCache;
@@ -1395,7 +1398,9 @@ QcomMTLLibrary *compileLibrary(QcomMTLDevice *device, NSData *data, BOOL msl, NS
 - (void)reportMetalTiming:(const GPU::MetalTiming::Record &)record {
     if(!_metalTimingEnabled)return;const auto saved=record;
     dispatch_async(_metalTimingQueue,^{
-        [self->_transportLock lock];(void)self->_connection.reportMetalTiming(saved);[self->_transportLock unlock];
+        // A separate client preserves reports while resource Family calls
+        // are active, without taking the rendering connection's transport lock.
+        (void)self->_timingConnection.reportMetalTiming(saved);
     });
 }
 - (void)reportMetalFailure:(GPU::Diagnostics::MetalStage)stage error:(NSError *)error {
@@ -1475,7 +1480,7 @@ QcomMTLLibrary *compileLibrary(QcomMTLDevice *device, NSData *data, BOOL msl, NS
         if (error) *error = failure(abiDiagnostic ?: @"Unsupported native Metal.framework ABI");
         return nil;
     }
-    _transportLock = [NSLock new];_dependencyLock=[NSLock new];
+    _transportLock = [NSLock new];_dependencyLock=[NSLock new];_inlinePoolLock=[NSLock new];
     _nativeWaiters=[NSHashTable weakObjectsHashTable];_nativeQueues=[NSHashTable weakObjectsHashTable];
     _compilerLock = [NSLock new]; _libraryCache = [NSMapTable strongToWeakObjectsMapTable];
     if (!IOObjectConformsTo(service, "QcomGPU")) {
@@ -1526,7 +1531,11 @@ QcomMTLLibrary *compileLibrary(QcomMTLDevice *device, NSData *data, BOOL msl, NS
     _shaderCaptureEnabled=_metalDiagnosticsEnabled && (caps.flags&GPU::MetalCapabilities::ShaderCapture);
     _metalTimingEnabled=_metalDiagnosticsEnabled && (caps.flags&GPU::MetalCapabilities::Timing);
     _metalDiagnosticLock=[NSLock new];_metalFailureKeys=[NSMutableSet new];
-    if(_metalTimingEnabled)_metalTimingQueue=dispatch_queue_create("org.darwin.QcomMTL.timing",DISPATCH_QUEUE_SERIAL);
+    if(_metalTimingEnabled) {
+        auto timingStatus=_timingConnection.open(service);
+        if(timingStatus){if(error)*error=transportError(timingStatus);return nil;}
+        _metalTimingQueue=dispatch_queue_create("org.darwin.QcomMTL.timing",DISPATCH_QUEUE_SERIAL);
+    }
     NSLog(@"QcomMTL: device ready pid=%d registry=%016llx capabilities=%x",getpid(),(unsigned long long)_registryID,caps.flags);
 
     [self initLimits];
@@ -1540,7 +1549,7 @@ QcomMTLLibrary *compileLibrary(QcomMTLDevice *device, NSData *data, BOOL msl, NS
         const auto resource=_inlinePool.take();
         _connection.deleteResource(resource.id);_allocated-=resource.bytes;
     }
-    _connection.close();
+    _timingConnection.close();_connection.close();
     if (_acceleratorService) IOObjectRelease(_acceleratorService);
 }
 - (uint32_t)acceleratorPort { return _acceleratorService; }
@@ -2170,29 +2179,38 @@ static void reportUnsupportedMetalCall(id object,SEL selector) {
         (inlinePage && (length!=GPU::MetalUpload::PageBytes || options!=MTLResourceStorageModeShared))) return nil;
     _owner = device; _length = length; _purgeableState = MTLPurgeableStateNonVolatile;
     _options = hazards == MTLHazardTrackingModeDefault ? options | MTLResourceHazardTrackingModeTracked : options;
-    [device->_transportLock lock];
-    GPU::Native::ResourceData resource=inlinePage && !device->_submissionError?device->_inlinePool.take():GPU::Native::ResourceData{};
+    GPU::Native::ResourceData resource{};
+    uint64_t hits=0,misses=0,returns=0,cachedBytes=0;unsigned cachedPages=0;
+    if(inlinePage) {
+        [device->_inlinePoolLock lock];
+        if(!device->_inlinePoolStopped)resource=device->_inlinePool.take();
+        hits=device->_inlinePool.hits();misses=device->_inlinePool.misses();returns=device->_inlinePool.returns();
+        cachedPages=device->_inlinePool.count();cachedBytes=device->_inlinePool.bytes();
+        [device->_inlinePoolLock unlock];
+    }
     const bool reused=resource.id!=0;
-    const uint64_t allocatedBefore=device->_allocated;
-    auto status = reused ? KERN_SUCCESS : device->_connection.newResource(rounded, resource);
-    if (!status && (!resource.id || !resource.cpuAddress || !resource.gpuAddress || resource.bytes < rounded)) {
-        if (resource.id) device->_connection.deleteResource(resource.id);
-        if(reused)device->_allocated-=resource.bytes;
-        status = kIOReturnError;
+    uint64_t allocatedBefore=0;kern_return_t status=KERN_SUCCESS;
+    if(!reused) {
+        [device->_transportLock lock];
+        allocatedBefore=device->_allocated;
+        status=device->_connection.newResource(rounded,resource);
+        if(!status && (!resource.id || !resource.cpuAddress || !resource.gpuAddress || resource.bytes<rounded)) {
+            if(resource.id)device->_connection.deleteResource(resource.id);
+            status=kIOReturnError;
+        }
+        if(!status)device->_allocated+=resource.bytes;
+        [device->_transportLock unlock];
     }
     if (!status) {
-        _resource = resource;if(!reused)device->_allocated += _resource.bytes;
+        _resource = resource;
         _inlinePoolPage=inlinePage;
         // Clear the actual charged allocation, including native page rounding.
         // Old views no longer exist; no in-flight command can observe this.
         if(inlinePage){memset((void *)(uintptr_t)resource.cpuAddress,0,resource.bytes);publishCPU();}
-        const auto hits=device->_inlinePool.hits();
         if(reused && hits>=64 && !(hits&(hits-1)))
             fprintf(stderr,"QCOM_MTL_INLINE_POOL pid=%d hits=%llu misses=%llu returns=%llu cached_pages=%u cached_bytes=%llu\n",getpid(),
-                (unsigned long long)hits,(unsigned long long)device->_inlinePool.misses(),(unsigned long long)device->_inlinePool.returns(),
-                device->_inlinePool.count(),(unsigned long long)device->_inlinePool.bytes());
+                (unsigned long long)hits,(unsigned long long)misses,(unsigned long long)returns,cachedPages,(unsigned long long)cachedBytes);
     }
-    [device->_transportLock unlock];
     if(status)[device reportMetalFailure:GPU::Diagnostics::Resource error:failure(
         [NSString stringWithFormat:@"Native buffer allocation failed result=0x%x requested=%lu rounded=%llu allocated_before=%llu resource_limit=%llu client_limit=%llu global_limit=%llu inline=%u reused=%u",
             status,(unsigned long)length,(unsigned long long)rounded,(unsigned long long)allocatedBefore,
@@ -2260,14 +2278,20 @@ static void reportUnsupportedMetalCall(id object,SEL selector) {
 }
 - (void)dealloc {
     if (_resource.id && !_allocationRoot) {
-        [_owner->_transportLock lock];
         // Merely reaching Completed/Scheduled is insufficient: only the
         // successful physical retirement path marks a private page reusable.
         // Dealloc proves its final view/reference is gone before ID transfer.
-        if(!_inlinePoolPage || !_inlinePoolRetired || _owner->_submissionError || !_owner->_inlinePool.put(_resource)) {
-            _owner->_connection.deleteResource(_resource.id);_owner->_allocated -= _resource.bytes;
+        bool cached=false;
+        if(_inlinePoolPage && _inlinePoolRetired) {
+            [_owner->_inlinePoolLock lock];
+            cached=!_owner->_inlinePoolStopped && _owner->_inlinePool.put(_resource);
+            [_owner->_inlinePoolLock unlock];
         }
-        [_owner->_transportLock unlock];
+        if(!cached) {
+            [_owner->_transportLock lock];
+            _owner->_connection.deleteResource(_resource.id);_owner->_allocated -= _resource.bytes;
+            [_owner->_transportLock unlock];
+        }
     }
     if (_surface) CFRelease(_surface);
     // Native mappings are released first. Retained command resources/views
@@ -3836,6 +3860,7 @@ static bool makeBlitDispatch(const GPU::Blit::ComputePlan &plan,GPU::Shader::Dis
 - (void)failNative:(kern_return_t)status {
     if(!_completionError)_completionError=status?status:kIOReturnIOError;
     if(!_owner->_submissionError)_owner->_submissionError=_completionError;
+    [_owner->_inlinePoolLock lock];_owner->_inlinePoolStopped=YES;[_owner->_inlinePoolLock unlock];
     auto count=_completions.abort();
     if(count<=_owner->_nativeJobs)_owner->_nativeJobs-=count;
     else _owner->_nativeJobs=0;
