@@ -47,6 +47,14 @@ NATIVE_TOOL_ARRAY_ENTITLEMENTS = {
     'org.darwin.development.powerctl': {
         'com.apple.security.exception.iokit-user-client-class': ('PowerUserClient',),
     },
+    # 22H374 rejects these development clients at the IOKit MACF check
+    # without the actual driver class names in this per-executable array.
+    'org.darwin.development.gpuctl': {
+        'com.apple.security.iokit-user-client-class': ('QcomGPUUserClient', 'QcomGPUDeviceUserClient'),
+    },
+    'org.darwin.development.metalctl': {
+        'com.apple.security.iokit-user-client-class': ('QcomGPUDeviceUserClient',),
+    },
 }
 # Explicitly authorized development derivatives of the pinned native service.
 # Preserve its existing policy bytes; this cannot add a service entitlement.

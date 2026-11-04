@@ -20,8 +20,25 @@ def build_gpu_client():
                        headers=['gpuctl/GPUConnection.h', 'gpuctl/CPUStatus.h', 'include/IOKitUser.h'],
                        protocol=['PowerUserProtocol.h', 'ClockControllerProtocol.h', 'GPUUserProtocol.h', 'GPUNativeProtocol.h', 'GPURenderPass.h', 'GPUMetalCapabilities.h', 'GPUNativeCompletion.h', 'GPUNativeMemory.h', 'GPUDiagnostics.h', 'GPUHardwarePhases.h', 'GPUMappingBounds.h', 'GPUJobActivity.h', 'GPUOperationActivity.h', 'GPUShaderCounters.h', 'GPUSurfaceProtocol.h', 'GPUShaderInterface.h', 'GPUShaderProtocol.h', 'GPUJITProtocol.h'],
                        adhoc_sign=True,
-                       entitlements={'org.darwin.development.gpu-control':True},
+                       entitlements={'org.darwin.development.gpu-control':True,
+                                     'com.apple.security.iokit-user-client-class':
+                                         ['QcomGPUUserClient','QcomGPUDeviceUserClient']},
                        signing_identifier='org.darwin.development.gpuctl')
+    build_metal_client()
+
+
+def build_metal_client():
+    from project.build import clients as _component_clients
+    source = build_state.ROOT / 'drivers/gpu/QcomMTL'
+    _component_clients.build_iokit_client('metalctl', ['gpuctl/metalctl.mm'],
+                       headers=['gpuctl/AIRNIROutputDiagnostics.h','gpuctl/RenderClearDiagnostics.h','gpuctl/RenderFeedbackDiagnostics.h','gpuctl/GMEMDiagnostics.h', '../drivers/gpu/QcomMTL/CoreFSCache.h',
+                                '../drivers/gpu/QcomMTL/QcomMTL.h', '../drivers/gpu/QcomMTL/NativeMetal.h', 'include/IOKitUser.h'],
+                       protocol=['GPUDiagnostics.h', 'GPUUserProtocol.h','GPUNativeProtocol.h','GPURenderPass.h','GPUShaderProtocol.h','GPUShaderInterface.h','GPUJITProtocol.h'],
+                       extra_exports=['IORegistryEntryGetRegistryEntryID', 'IORegistryEntryCreateCFProperty', 'IOConnectCallMethod'],
+                       frameworks=['Foundation', 'Metal', 'IOSurface', 'QuartzCore', 'CoreGraphics'], include_dirs=[source],
+                       adhoc_sign=True,
+                       entitlements={'com.apple.security.iokit-user-client-class':['QcomGPUDeviceUserClient']},
+                       signing_identifier='org.darwin.development.metalctl')
 
 
 def translate_gpu_msl(source):
@@ -785,13 +802,7 @@ def build_gpu_metal():
     for name in json.loads((generated / 'shaders.json').read_text()).get('air_libraries',[]):
         shutil.copyfile(generated / name,bundle / name)
     shutil.copyfile(build_state.BUILD / 'obj/gpu-compiler/NOTICE.Mesa.txt', bundle / 'NOTICE.Mesa.txt')
-    _component_clients.build_iokit_client('metalctl', ['gpuctl/metalctl.mm'],
-                       headers=['gpuctl/AIRNIROutputDiagnostics.h','gpuctl/RenderClearDiagnostics.h','gpuctl/RenderFeedbackDiagnostics.h','gpuctl/GMEMDiagnostics.h', '../drivers/gpu/QcomMTL/CoreFSCache.h',
-                                '../drivers/gpu/QcomMTL/QcomMTL.h', '../drivers/gpu/QcomMTL/NativeMetal.h', 'include/IOKitUser.h'],
-                       protocol=['GPUDiagnostics.h', 'GPUUserProtocol.h','GPUNativeProtocol.h','GPURenderPass.h','GPUShaderProtocol.h','GPUShaderInterface.h','GPUJITProtocol.h'],
-                       extra_exports=['IORegistryEntryGetRegistryEntryID', 'IORegistryEntryCreateCFProperty', 'IOConnectCallMethod'],
-                       frameworks=['Foundation', 'Metal', 'IOSurface', 'QuartzCore', 'CoreGraphics'], include_dirs=[source],
-                       adhoc_sign=True)
+    build_metal_client()
     # A filesystem overlay is a reviewable build product, never an installer.
     # Metal.framework derives this exact bundle path from MetalPluginName.
     staging = build_state.BUILD / 'output/gpu-rootfs'
