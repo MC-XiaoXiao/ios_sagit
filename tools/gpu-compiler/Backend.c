@@ -40,6 +40,7 @@ static bool remap_buffers(nir_shader *nir, const struct gl_program *program,QGPU
 }
 #ifndef __APPLE__
 static int qgpu_check_msaa_reuse(void);
+static bool qgpu_check_zero_texture_contributions(void);
 // Feed a real post-RA instruction stream into the production legalizer. On
 // split register files, a texture write to hr4.z cannot clear r2.y's ALU
 // latency, nor can a full write clear the independent half-register latency.
@@ -692,7 +693,7 @@ __attribute__((visibility("default"))) int qgpu_check_buffer_guards(void) {
         ralloc_free(b.shader);if(!ok)return 0;
     }
     return qgpu_check_split_register_delays() && qgpu_check_word_store_vectors() && qgpu_check_half_read_vectors() && qgpu_check_constant_windows() && qgpu_check_sparse_window_tail() && qgpu_check_word_windows() &&
-        qgpu_check_window_schedule() && qgpu_check_static_read_bounds() && qgpu_check_msaa_reuse();
+        qgpu_check_window_schedule() && qgpu_check_static_read_bounds() && qgpu_check_msaa_reuse() && qgpu_check_zero_texture_contributions();
 }
 #endif
 struct qgpu_prepared_shader {
@@ -812,6 +813,158 @@ static bool qgpu_fold_packed_integers(nir_shader *nir) {
     return nir_shader_alu_pass(nir,qgpu_fold_packed_integer,nir_metadata_control_flow,NULL);
 }
 
+// A sampled, premultiplied color can contribute nothing when its scalar
+// weight is zero. Keep its sampling and arithmetic inside that condition.
+// Only explicit-LOD samples may move into divergent control flow. Strict
+// NaN/Inf/signed-zero multiplies and samples with any unweighted use stay put.
+static bool qgpu_zero_texture_contribution(nir_tex_instr *tex) {
+    if(tex->op!=nir_texop_txl)return false;
+    nir_def *inside[32]={&tex->def};unsigned count=1;
+    nir_alu_instr *products[4];unsigned productCount=0;
+    nir_def *weight=NULL;
+    nir_block *block=tex->instr.block;
+    nir_foreach_instr(instr,block) {
+        if(instr==&tex->instr)continue;
+        if(instr->type!=nir_instr_type_alu)continue;
+        nir_alu_instr *alu=nir_instr_as_alu(instr);
+        unsigned inputs=nir_op_infos[alu->op].num_inputs,dependent=0;
+        for(unsigned i=0;i<inputs;++i)for(unsigned j=0;j<count;++j)
+            if(alu->src[i].src.ssa==inside[j]){dependent|=1u<<i;break;}
+        if(!dependent)continue;
+        if(alu->op==nir_op_fmul && dependent!=3) {
+            const unsigned at=dependent==1?1:0;
+            nir_def *factor=alu->src[at].src.ssa;
+            if(alu->def.num_components!=1 || factor->num_components!=1 ||
+               alu->exact || nir_alu_instr_is_signed_zero_inf_nan_preserve(alu) ||
+               (weight && weight!=factor) || productCount==4)return false;
+            weight=factor;products[productCount++]=alu;continue;
+        }
+        if(alu->op!=nir_op_fmul && alu->op!=nir_op_f2f16 &&
+           alu->op!=nir_op_f2f32 && alu->op!=nir_op_mov)return false;
+        if(count==32)return false;
+        inside[count++]=&alu->def;
+    }
+    if(productCount!=4)return false;
+    // Every use of the sample must end in these four weighted channels.
+    for(unsigned i=0;i<count;++i)nir_foreach_use_including_if(src,inside[i]) {
+        if(nir_src_is_if(src))return false;
+        nir_instr *user=nir_src_parent_instr(src);bool found=false;
+        for(unsigned j=1;j<count;++j)found|=user==inside[j]->parent_instr;
+        for(unsigned j=0;j<4;++j)found|=user==&products[j]->instr;
+        if(!found || user->block!=block)return false;
+    }
+    nir_builder b=nir_builder_at(nir_before_instr(&products[0]->instr));
+    nir_def *zero=nir_imm_intN_t(&b,0,weight->bit_size);
+    nir_if *condition=nir_push_if(&b,nir_fneu(&b,weight,zero));
+    condition->control=nir_selection_control_dont_flatten;
+    for(unsigned i=0;i<count;++i) {
+        nir_instr *instr=inside[i]->parent_instr;
+        nir_instr_remove(instr);nir_builder_instr_insert(&b,instr);
+    }
+    for(unsigned i=0;i<4;++i) {
+        nir_instr_remove(&products[i]->instr);nir_builder_instr_insert(&b,&products[i]->instr);
+    }
+    nir_push_else(&b,condition);
+    nir_def *zeros[4];
+    for(unsigned i=0;i<4;++i)zeros[i]=nir_imm_intN_t(&b,0,products[i]->def.bit_size);
+    nir_pop_if(&b,condition);
+    for(unsigned i=0;i<4;++i) {
+        nir_def *value=nir_if_phi(&b,&products[i]->def,zeros[i]);
+        nir_foreach_use_including_if_safe(src,&products[i]->def)
+            if(nir_src_is_if(src) || nir_src_parent_instr(src)!=value->parent_instr)nir_src_rewrite(src,value);
+    }
+    nir_metadata_preserve(b.impl,nir_metadata_none);
+    return true;
+}
+static bool qgpu_predicate_texture_contributions(nir_shader *nir) {
+    if(nir->info.stage!=MESA_SHADER_FRAGMENT)return false;
+    struct util_dynarray textures;util_dynarray_init(&textures,NULL);
+    nir_foreach_function_impl(impl,nir)nir_foreach_block(block,impl)nir_foreach_instr(instr,block)
+        if(instr->type==nir_instr_type_tex)util_dynarray_append(&textures,nir_tex_instr *,nir_instr_as_tex(instr));
+    bool changed=false;
+    util_dynarray_foreach(&textures,nir_tex_instr *,tex)changed|=qgpu_zero_texture_contribution(*tex);
+    util_dynarray_fini(&textures);
+    return changed;
+}
+#ifndef __APPLE__
+static void qgpu_fold_contribution_fixture(nir_shader *nir) {
+    bool changed;
+    do {
+        changed=false;
+        NIR_PASS(changed,nir,nir_copy_prop);
+        NIR_PASS(changed,nir,nir_opt_constant_folding);
+        NIR_PASS(changed,nir,nir_opt_if,nir_opt_if_optimize_phi_true_false);
+        NIR_PASS(changed,nir,nir_opt_dead_cf);
+        NIR_PASS(changed,nir,nir_opt_dce);
+    } while(changed);
+}
+static bool qgpu_check_zero_texture_contributions(void) {
+    static const nir_shader_compiler_options options={0};
+    unsigned cases=0;
+    for(unsigned mode=0;mode<7;++mode)for(unsigned seed=0;seed<8;++seed) {
+        nir_builder b=nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,&options,"weighted texture fixture");
+        nir_def *input=nir_load_input(&b,1,32,nir_imm_int(&b,0),.base=0);
+        nir_def *weight=nir_f2f16(&b,input);
+        nir_tex_instr *tex=nir_tex_instr_create(b.shader,mode==1?1:2);
+        tex->op=mode==1?nir_texop_tex:nir_texop_txl;tex->sampler_dim=GLSL_SAMPLER_DIM_2D;
+        tex->coord_components=2;tex->dest_type=nir_type_float32;
+        tex->src[0]=(nir_tex_src){.src_type=nir_tex_src_coord,.src=nir_src_for_ssa(nir_imm_vec2(&b,.25f,.75f))};
+        if(mode!=1)tex->src[1]=(nir_tex_src){.src_type=nir_tex_src_lod,.src=nir_src_for_ssa(nir_imm_float(&b,0))};
+        nir_def_init(&tex->instr,&tex->def,4,32);nir_builder_instr_insert(&b,&tex->instr);
+        nir_def *channels[4],*products[4];
+        for(unsigned i=0;i<4;++i)channels[i]=nir_f2f16(&b,nir_channel(&b,&tex->def,i));
+        for(unsigned i=0;i<4;++i) {
+            nir_def *color=i<3?nir_fmul(&b,channels[i],channels[3]):channels[i];
+            products[i]=nir_fmul(&b,color,weight);
+            nir_alu_instr *alu=nir_instr_as_alu(products[i]->parent_instr);
+            if(mode==2)alu->exact=true;
+            if(mode==3)alu->fp_fast_math=FLOAT_CONTROLS_NAN_PRESERVE_FP16;
+            if(mode==4)alu->fp_fast_math=FLOAT_CONTROLS_INF_PRESERVE_FP16;
+            if(mode==5)alu->fp_fast_math=FLOAT_CONTROLS_SIGNED_ZERO_PRESERVE_FP16;
+        }
+        for(unsigned i=0;i<4;++i)nir_store_output(&b,nir_f2f32(&b,products[i]),nir_imm_int(&b,0),.base=0,.component=i,.write_mask=1);
+        if(mode==6)nir_store_output(&b,nir_channel(&b,&tex->def,0),nir_imm_int(&b,0),.base=1,.write_mask=1);
+        nir_shader *reference=nir_shader_clone(NULL,b.shader);
+        const bool optimized=qgpu_predicate_texture_contributions(b.shader);
+        bool ok=optimized==(mode==0);
+        uint32_t outputs[2][4]={0};unsigned samples[2]={0};
+        const float weights[]={0.0f,-0.0f,0.00001f,.125f,.5f,1.0f,-.5f,2.0f};
+        for(unsigned side=0;side<2;++side) {
+            nir_shader *shader=side?b.shader:reference;
+            nir_foreach_function_impl(impl,shader)nir_foreach_block(block,impl)nir_foreach_instr_safe(instr,block) {
+                if(instr->type!=nir_instr_type_intrinsic || nir_instr_as_intrinsic(instr)->intrinsic!=nir_intrinsic_load_input)continue;
+                nir_builder at=nir_builder_at(nir_before_instr(instr));
+                nir_def_replace(&nir_instr_as_intrinsic(instr)->def,nir_imm_float(&at,weights[seed]));
+            }
+            qgpu_fold_contribution_fixture(shader);
+            nir_foreach_function_impl(impl,shader)nir_foreach_block(block,impl)nir_foreach_instr_safe(instr,block) {
+                if(instr->type!=nir_instr_type_tex)continue;
+                ++samples[side];nir_builder at=nir_builder_at(nir_before_instr(instr));
+                nir_def_replace(&nir_instr_as_tex(instr)->def,nir_imm_vec4(&at,.2f,.4f,.6f,.8f));
+            }
+            qgpu_fold_contribution_fixture(shader);
+            unsigned written=0;
+            nir_foreach_function_impl(impl,shader)nir_foreach_block(block,impl)nir_foreach_instr(instr,block) {
+                if(instr->type!=nir_instr_type_intrinsic)continue;
+                nir_intrinsic_instr *out=nir_instr_as_intrinsic(instr);
+                if(out->intrinsic!=nir_intrinsic_store_output || nir_intrinsic_base(out))continue;
+                if(!nir_src_is_const(out->src[0])){ok=false;continue;}
+                outputs[side][nir_intrinsic_component(out)]=nir_src_as_uint(out->src[0]);++written;
+            }
+            ok&=written==4;
+        }
+        for(unsigned i=0;i<4;++i)ok&=outputs[0][i]==outputs[1][i] ||
+            (!(outputs[0][i]&0x7fffffff) && !(outputs[1][i]&0x7fffffff));
+        ok&=samples[0]==1 && samples[1]==(optimized && seed<2?0:1);
+        ralloc_free(reference);ralloc_free(b.shader);
+        if(!ok){fprintf(stderr,"zero-weight texture mode=%u seed=%u optimized=%u samples=%u/%u values=%08x/%08x failed\n",mode,seed,optimized,samples[0],samples[1],outputs[0][0],outputs[1][0]);return false;}
+        ++cases;
+    }
+    printf("NIR weighted textures: %u zero/nonzero bit comparisons and strict/implicit/unweighted exclusions passed\n",cases);
+    return true;
+}
+#endif
+
 static bool compile_variant(struct qgpu_prepared_shader *prepared, unsigned kind,
     QGPUProgramDescription *description, uint32_t *code, uint32_t *immediates, bool msaa, bool fullWindow, char *error, unsigned errorBytes,
     bool *msaaInvariant, struct ir3_shader **reusable) {
@@ -848,6 +1001,10 @@ static bool compile_variant(struct qgpu_prepared_shader *prepared, unsigned kind
     }
     qgpu_center_fragment_position(nir,msaa);
     ir3_finalize_nir(compiler,&(struct ir3_shader_nir_options){},nir);
+    if(qgpu_predicate_texture_contributions(nir)) {
+        NIR_PASS_V(nir,nir_opt_dce);
+        nir_validate_shader(nir,"after zero-weight texture contributions");
+    }
     if(kind==2 && qgpu_fold_packed_integers(nir))NIR_PASS_V(nir,nir_opt_dce);
     shader=ir3_shader_from_nir(compiler,nir,&(struct ir3_shader_options){.num_reserved_user_consts=qgpu_memory_constants(description)/4},NULL);
     if (!shader) goto done;
