@@ -2211,6 +2211,76 @@ static void *framebufferWorker(void *) {
     __atomic_store_n(&framebufferState, 2, __ATOMIC_RELEASE);
     return nullptr;
 }
+// 22H374 SpringBoardServices, A6AA78C3-67EB-376B-A38A-44995F7E38A0.
+// Use the MIG entry points: SBSGetScreenLockStatus discards their errors.
+static void *springBoardQuerySymbol(const char *name, uintptr_t offset) {
+    static void *library=dlopen("/System/Library/PrivateFrameworks/SpringBoardServices.framework/SpringBoardServices",RTLD_LAZY);
+    void *symbol=library?dlsym(library,name):nullptr;
+    Dl_info image{};const uint8_t uuid[]={0xa6,0xaa,0x78,0xc3,0x67,0xeb,0x37,0x6b,0xa3,0x8a,0x44,0x99,0x5f,0x7e,0x38,0xa0};
+    return symbol && dladdr(symbol,&image) && pinnedImage(image.dli_fbase,uuid) &&
+        reinterpret_cast<uintptr_t>(symbol)-reinterpret_cast<uintptr_t>(image.dli_fbase)==offset?symbol:nullptr;
+}
+static kern_return_t springBoardUserPort(const char *service,mach_port_t &port,uid_t user=501) {
+    auto bootstrap=reinterpret_cast<mach_port_t *>(dlsym(RTLD_DEFAULT,"bootstrap_port"));
+    auto lookup=reinterpret_cast<kern_return_t (*)(mach_port_t,const char *,uid_t,mach_port_t *)>(dlsym(RTLD_DEFAULT,"bootstrap_look_up_per_user"));
+    kern_return_t status=bootstrap && lookup?lookup(*bootstrap,service,user,&port):KERN_NOT_SUPPORTED;
+    printf("UI_SERVICE_LOOKUP name=%s uid=%u result=0x%x port=0x%x\n",service,user,status,port);
+    return status;
+}
+// These two original MIG requests contain only their 24-byte Mach header.
+// A private reply port bounds observation of an inactive launchd endpoint.
+static kern_return_t springBoardQuery(uid_t user,const char *service,mach_msg_id_t id,uint32_t (&reply)[272]) {
+    mach_port_t port=0,receive=0;
+    kern_return_t status=springBoardUserPort(service,port,user);
+    if(!status) {
+        mach_port_options_t options{};options.flags=MPO_REPLY_PORT;
+        status=mach_port_construct(mach_task_self(),&options,0,&receive);
+    }
+    if(!status) {
+        auto &header=*reinterpret_cast<mach_msg_header_t *>(reply);
+        header.msgh_bits=MACH_MSGH_BITS(MACH_MSG_TYPE_COPY_SEND,MACH_MSG_TYPE_MAKE_SEND_ONCE);
+        header.msgh_remote_port=port;header.msgh_local_port=receive;header.msgh_id=id;
+        status=mach_msg(&header,MACH_SEND_MSG|MACH_RCV_MSG|MACH_SEND_TIMEOUT|MACH_RCV_TIMEOUT,
+            sizeof(header),sizeof(reply),receive,250,MACH_PORT_NULL);
+        if(!status) {
+            if(header.msgh_bits&MACH_MSGH_BITS_COMPLEX) {mach_msg_destroy(&header);status=KERN_INVALID_ARGUMENT;}
+            else if(header.msgh_id!=id+100 || header.msgh_size<36)status=KERN_INVALID_ARGUMENT;
+            else status=reply[8]; // NDR follows the header, then the native return code.
+        }
+    }
+    if(receive)mach_port_mod_refs(mach_task_self(),receive,MACH_PORT_RIGHT_RECEIVE,-1);
+    if(port)mach_port_deallocate(mach_task_self(),port);
+    return status;
+}
+static kern_return_t springBoardScreenLock(uint8_t &locked,uint8_t &passcode,uid_t user=501) {
+    if(!springBoardQuerySymbol("SBGetScreenLockStatus",0x3f78))return KERN_NOT_SUPPORTED;
+    uint32_t reply[272]{};
+    kern_return_t status=springBoardQuery(user,"com.apple.springboard.services",100007,reply);
+    if(!status) {
+        if(reply[1]!=44)return KERN_INVALID_ARGUMENT;
+        locked=reply[9]&255;passcode=reply[10]&255;
+    }
+    return status;
+}
+static int uiSceneState;
+static int uiSceneResult=1;
+static void *uiSceneWorker(void *) {
+    // Report both launchd namespaces; an unresponsive port proves no UI state.
+    for(uid_t user:{0u,501u}) {
+        uint8_t locked=0xff,passcode=0xff;
+        kern_return_t lockStatus=springBoardScreenLock(locked,passcode,user);
+        printf("UI_LOCK uid=%u absolute=%llu result=0x%x valid=%u locked=%u passcode=%u\n",user,mach_absolute_time(),lockStatus,!lockStatus,locked,passcode);
+        uint32_t reply[272]{};
+        kern_return_t appStatus=springBoardQuerySymbol("SBFrontmostApplicationDisplayIdentifier",0x1a200)?
+            springBoardQuery(user,"com.apple.springboard.backgroundappservices",200004,reply):KERN_NOT_SUPPORTED;
+        if(!appStatus && (reply[1]<44 || reply[10]>1024 || reply[1]!=44+((reply[10]+3)&~3u)))appStatus=KERN_INVALID_ARGUMENT;
+        const char *identifier=reinterpret_cast<const char *>(reply+11);
+        printf("UI_FRONTMOST uid=%u absolute=%llu result=0x%x valid=%u identifier=%.*s\n",user,mach_absolute_time(),appStatus,!appStatus,appStatus?0:int(reply[10]),identifier);
+        if(!lockStatus && !appStatus)uiSceneResult=0;
+    }
+    __atomic_store_n(&uiSceneState,2,__ATOMIC_RELEASE);
+    return nullptr;
+}
 static int keybagState;
 static int keybagResult = 1;
 static void *keybagWorker(void *) {
@@ -2240,16 +2310,11 @@ static void *keybagWorker(void *) {
         if (method && (!strcmp(method_getTypeEncoding(method), "B16@0:8") || !strcmp(method_getTypeEncoding(method), "c16@0:8")))
             printf("KEYBAG_MC_PASSCODE_SET raw=%u\n", reinterpret_cast<BOOL (*)(id, SEL)>(objc_msgSend)(connection, passcode));
     }
-    void *springboard = dlopen("/System/Library/PrivateFrameworks/SpringBoardServices.framework/SpringBoardServices", RTLD_LAZY);
-    auto server = reinterpret_cast<mach_port_t (*)()>(springboard ? dlsym(springboard, "SBSSpringBoardServerPort") : nullptr);
-    auto screenLock = reinterpret_cast<int (*)(mach_port_t, uint8_t *, uint8_t *)>(springboard ? dlsym(springboard, "SBGetScreenLockStatus") : nullptr);
     // Native MIG reply uses two one-byte booleans; retain its result code so
     // an unavailable service cannot be mistaken for an unlocked screen.
     uint8_t locked = 0xff, protectedScreen = 0xff;
-    if (server && screenLock) {
-        int status = screenLock(server(), &locked, &protectedScreen);
-        printf("KEYBAG_SCREEN_LOCK result=0x%x valid=%u locked=%u passcode=%u\n", status, !status, locked, protectedScreen);
-    }
+    int status=springBoardScreenLock(locked,protectedScreen);
+    printf("KEYBAG_SCREEN_LOCK result=0x%x valid=%u locked=%u passcode=%u\n", status, !status, locked, protectedScreen);
     dlopen("/System/Library/PrivateFrameworks/SpringBoardFoundation.framework/SpringBoardFoundation", RTLD_LAZY);
     Class bagClass = NSClassFromString(@"SBFMobileKeyBag");
     SEL instance = sel_registerName("sharedInstance");
@@ -2389,16 +2454,10 @@ public:
     }
 };
 static void setupInputState(unsigned cycle,const char *phase) {
-    void *library=dlopen("/System/Library/PrivateFrameworks/SpringBoardServices.framework/SpringBoardServices",RTLD_LAZY);
-    auto locked=reinterpret_cast<Boolean (*)(Boolean *)>(library?dlsym(library,"SBSGetScreenLockStatus"):nullptr);
-    Dl_info image{};const uint8_t uuid[]={0xa6,0xaa,0x78,0xc3,0x67,0xeb,0x37,0x6b,0xa3,0x8a,0x44,0x99,0x5f,0x7e,0x38,0xa0};
-    bool pinned=locked && dladdr(reinterpret_cast<void *>(locked),&image) && pinnedImage(image.dli_fbase,uuid) &&
-        reinterpret_cast<uintptr_t>(locked)-reinterpret_cast<uintptr_t>(image.dli_fbase)==0x3d00;
-    // Audited wrapper returns byte15 (UI lock); its single optional Boolean*
-    // receives byte14 (passcode), after the original native MIG request.
-    Boolean passcode=false;const bool state=pinned?locked(&passcode):false;
-    printf("SETUP_INPUT_STATE cycle=%u phase=%s absolute=%llu lock_api_valid=%u ui_locked=%u passcode=%u\n",
-        cycle,phase,mach_absolute_time(),pinned,state,passcode!=0);
+    uint8_t locked=0xff,passcode=0xff;
+    kern_return_t status=springBoardScreenLock(locked,passcode);
+    printf("SETUP_INPUT_STATE cycle=%u phase=%s absolute=%llu lock_api_valid=%u result=0x%x ui_locked=%u passcode=%u\n",
+        cycle,phase,mach_absolute_time(),!status,status,locked,passcode);
     if(activeDisplayControl) {
         auto read=reinterpret_cast<NSInteger (*)(id,SEL)>(objc_msgSend);
         printf("SETUP_DISPLAY_STATE cycle=%u phase=%s absolute=%llu display=%ld power=%ld target_display=%ld target_power=%ld\n",
@@ -2406,7 +2465,6 @@ static void setupInputState(unsigned cycle,const char *phase) {
             long(read(activeDisplayControl,sel_registerName("powerState"))),long(read(activeDisplayControl,sel_registerName("targetDisplayState"))),
             long(read(activeDisplayControl,sel_registerName("targetPowerState"))));
     }
-    if(library)dlclose(library);
 }
 static bool setupDisplayMatches(bool on) {
     if(!activeDisplayControl)return false;
@@ -2452,7 +2510,7 @@ static int setupCycles(unsigned count,const char *prefix) {
     }
     printf("SETUP_CYCLES_END count=%u absolute=%llu\n",count,mach_absolute_time());return 0;
 }
-static const char displayUsage[] = "displayctl timeline-binary | timeline | sample-display-state SECONDS | hold-display-on SECONDS | lease-history | frame-stats [raw] | wake-ui | display-on | display-off | backlight | brightness 0..4095 | native-brightness [NITS] | brightness-path | edr-state | gpu-state | setup-cycles COUNT driver [setup-NAME] | setup-button home|power | logical-image /private/var/tmp/setup-NAME.png | diagnostic-file /private/var/tmp/setup-NAME.txt | diagnostic-image /private/var/tmp/setup-NAME.png | scanout|validate-scanout|validate-window|validate-retirement /private/var/tmp/PREFIX | stacks-pid PID | scanout-live | scanout-samples COUNT INTERVAL_MS | native-exception-window | registry | framebuffer | swap-test | swap-gpu | displays | displays-system | display-link | progress-ui | layer-test | layer-animation | identity | display-identities | display-apis | render-info | display-state | prepare-executable | bootstrap | screen-info | device-identity | invalidate-device-identity-cache | keybag-state | invalidate-gestalt-cache | tasks | stacks | stacks-all | jobs | containers | initialize-persona | reboot\n";
+static const char displayUsage[] = "displayctl timeline-binary | timeline | sample-display-state SECONDS | hold-display-on SECONDS | lease-history | frame-stats [raw] | wake-ui | display-on | display-off | backlight | brightness 0..4095 | native-brightness [NITS] | brightness-path | edr-state | gpu-state | setup-cycles COUNT driver [setup-NAME] | setup-button home|power | logical-image /private/var/tmp/setup-NAME.png | diagnostic-file /private/var/tmp/setup-NAME.txt | diagnostic-image /private/var/tmp/setup-NAME.png | scanout|validate-scanout|validate-window|validate-retirement /private/var/tmp/PREFIX | stacks-pid PID | scanout-live | scanout-samples COUNT INTERVAL_MS | native-exception-window | registry | framebuffer | swap-test | swap-gpu | displays | displays-system | display-link | progress-ui | layer-test | layer-animation | identity | display-identities | display-apis | render-info | display-state | prepare-executable | bootstrap | screen-info | device-identity | invalidate-device-identity-cache | ui-scene | keybag-state | invalidate-gestalt-cache | tasks | stacks | stacks-all | jobs | containers | initialize-persona | reboot\n";
 
 int main(int argc, char **argv) {
     setbuf(stdout, nullptr);
@@ -2531,6 +2589,7 @@ int main(int argc, char **argv) {
         if (!strcmp(argv[1], "device-identity")) return deviceIdentity();
         if (!strcmp(argv[1], "invalidate-device-identity-cache")) return deviceIdentity(true);
         if (!strcmp(argv[1], "keybag-state")) return boundedProbe(keybagWorker, &keybagState, &keybagResult, "KEYBAG_STATE");
+        if (!strcmp(argv[1], "ui-scene")) return boundedProbe(uiSceneWorker, &uiSceneState, &uiSceneResult, "UI_SCENE");
         if (!strcmp(argv[1], "invalidate-gestalt-cache")) return invalidateGestaltCache();
         if (!strcmp(argv[1], "framebuffer")) return boundedProbe(framebufferWorker, &framebufferState, &framebufferResult, "IOMFB");
         if (!strcmp(argv[1], "swap-test")) return swapTest();
