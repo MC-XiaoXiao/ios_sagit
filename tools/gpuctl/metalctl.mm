@@ -2334,12 +2334,13 @@ fragment float4 rg32_fetch(float2 previous [[color(1)]]) {
     // fetched within one pass. Encode both before committing either, in the
     // reverse order too. Same-queue reuse must preserve each clear; different
     // queues must not share attachment storage.
-    auto transientDescriptor=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRG32Float width:7 height:5 mipmapped:NO];
+    constexpr unsigned transientWidth=73,transientHeight=19;
+    auto transientDescriptor=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRG32Float width:transientWidth height:transientHeight mipmapped:NO];
     transientDescriptor.storageMode=MTLStorageModeMemoryless;transientDescriptor.usage=MTLTextureUsageRenderTarget|MTLTextureUsageShaderRead;
     auto transient=[device newTextureWithDescriptor:transientDescriptor];
-    auto outputDescriptor=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:7 height:5 mipmapped:NO];
+    auto outputDescriptor=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:transientWidth height:transientHeight mipmapped:NO];
     outputDescriptor.storageMode=MTLStorageModeShared;outputDescriptor.usage=MTLTextureUsageRenderTarget;
-    id<MTLTexture> outputs[2]={textures[0],[device newTextureWithDescriptor:outputDescriptor]};
+    id<MTLTexture> outputs[2]={[device newTextureWithDescriptor:outputDescriptor],[device newTextureWithDescriptor:outputDescriptor]};
     if(!transient || transient.storageMode!=MTLStorageModeMemoryless || transient.allocatedSize || transient.buffer || !outputs[1]) {
         fputs("Memoryless texture creation/metadata failed\n",stderr);return 1;
     }
@@ -2368,18 +2369,28 @@ fragment float4 rg32_fetch(float2 previous [[color(1)]]) {
         pending[i]=[passQueue commandBuffer];auto encoder=[pending[i] renderCommandEncoderWithDescriptor:pass];
         if(!encoder){fputs("Memoryless render pass failed\n",stderr);return 1;}
         [encoder setRenderPipelineState:writer];[encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        // Cross TILE5_3 block boundaries in both axes. A uniform color alone
+        // cannot detect an inconsistent render-target/texture address layout.
+        [encoder setScissorRect:MTLScissorRect{9,3,53,13}];
+        [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        [encoder setScissorRect:MTLScissorRect{0,0,transientWidth,transientHeight}];
         [encoder setRenderPipelineState:fetcher];[encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];[encoder endEncoding];
     }
     [pending[1] commit];[pending[0] commit];
     for(unsigned i=0;i<2;++i) {
         [pending[i] waitUntilCompleted];if(pending[i].status!=MTLCommandBufferStatusCompleted){fprintf(stderr,"Memoryless completion failed: %s\n",pending[i].error.localizedDescription.UTF8String);return 1;}
-        uint8_t pixels[140];[outputs[i] getBytes:pixels bytesPerRow:28 fromRegion:MTLRegionMake2D(0,0,7,5) mipmapLevel:0];
-        const float red=(i?0:-0.25f)-0.375123f,green=(i?-0.25f:-0.75f)+1.251234f;
-        const unsigned expected[4]={64,(unsigned)lroundf(green*0.4f*255),(unsigned)lroundf((1+red)*255),255};
-        for(unsigned n=0;n<35;++n)for(unsigned c=0;c<4;++c)if(abs(int(pixels[n*4+c])-int(expected[c]))>1) {
-            fprintf(stderr,"Memoryless pixel mismatch pass=%u pixel=%u channel=%u got=%u expected=%u\n",i,n,c,pixels[n*4+c],expected[c]);return 1;
+        uint8_t pixels[transientWidth*transientHeight*4];
+        [outputs[i] getBytes:pixels bytesPerRow:transientWidth*4 fromRegion:MTLRegionMake2D(0,0,transientWidth,transientHeight) mipmapLevel:0];
+        for(unsigned y=0;y<transientHeight;++y)for(unsigned x=0;x<transientWidth;++x) {
+            const float draws=x>=9 && x<62 && y>=3 && y<16?2:1;
+            const float red=(i?0:-0.25f)-draws*0.375123f,green=(i?-0.25f:-0.75f)+draws*1.251234f;
+            auto unorm=[](float value){return (unsigned)lroundf(fmaxf(0,fminf(1,value))*255);};
+            const unsigned expected[4]={64,unorm(green*0.4f),unorm(1+red),255};
+            for(unsigned c=0;c<4;++c)if(abs(int(pixels[(y*transientWidth+x)*4+c])-int(expected[c]))>1) {
+                fprintf(stderr,"Memoryless pixel mismatch pass=%u x=%u y=%u channel=%u got=%u expected=%u\n",i,x,y,c,pixels[(y*transientWidth+x)*4+c],expected[c]);return 1;
+            }
         }
-        printf("MEMORYLESS_TEST scenario=%u pass=%u pixels=35 isolated=pass float_blend=pass fetch=pass\n",scenario,i);
+        printf("MEMORYLESS_TEST scenario=%u pass=%u pixels=%u isolated=pass float_blend=pass spatial_fetch=pass\n",scenario,i,transientWidth*transientHeight);
     }
     }
     // Nine 1080x1920 RG32 passes used to allocate ~143MiB before any commit,
@@ -2389,6 +2400,9 @@ fragment float4 rg32_fetch(float2 previous [[color(1)]]) {
         largeDescriptor.storageMode=MTLStorageModeMemoryless;largeDescriptor.usage=MTLTextureUsageRenderTarget;
         auto large=[device newTextureWithDescriptor:largeDescriptor];if(!large)return 1;
         NSUInteger before=device.currentAllocatedSize;
+        // currentAllocatedSize also includes one parameter upload page per
+        // encoded clear. Keep those pages separate from the one-texture cap.
+        const NSUInteger uploadBudget=9*NSUInteger(getpagesize());
         NSMutableArray<id<MTLCommandBuffer>> *commands=[NSMutableArray new];
         for(unsigned i=0;i<9;++i) {
             auto pass=[MTLRenderPassDescriptor renderPassDescriptor];pass.colorAttachments[0].texture=large;
@@ -2398,7 +2412,7 @@ fragment float4 rg32_fetch(float2 previous [[color(1)]]) {
             if(!encoder){fprintf(stderr,"Memoryless full-size encoding failed at pass=%u\n",i);return 1;}
             [encoder endEncoding];[commands addObject:command];
             NSUInteger after=device.currentAllocatedSize;
-            if(after>before && after-before>16u*1024*1024) {
+            if(after>before && after-before>16u*1024*1024+uploadBudget) {
                 fprintf(stderr,"Memoryless queue storage grew by %lu bytes at pass=%u\n",(unsigned long)(after-before),i);return 1;
             }
         }

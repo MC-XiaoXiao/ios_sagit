@@ -227,7 +227,7 @@ __attribute__((visibility("default")))
     NSLock *_compilerLock;
     NSMapTable<NSString *, id> *_libraryCache;
     uint32_t _batchVersion,_batchCommandLimit,_commandShmemBytes;
-    BOOL _jit,_batchShaders,_mixedBatchShaders,_pipelinedAdmission,_completionNotifications,_surfaceFences,_gmem,_gmemSupported;
+    BOOL _jit,_batchShaders,_mixedBatchShaders,_pipelinedAdmission,_completionNotifications,_surfaceFences,_gmem,_gmemSupported,_tiledMemoryless;
     uint64_t _gmemPasses;
     uint32_t _acceleratorService;
     QcomMTLDeviceLimits _nativeLimits;
@@ -624,6 +624,8 @@ public:
 @property (atomic, copy) NSString *label;
 - (instancetype)initWithDevice:(QcomMTLDevice *)device descriptor:(MTLTextureDescriptor *)descriptor;
 - (instancetype)initLayoutWithDescriptor:(MTLTextureDescriptor *)descriptor;
+- (instancetype)initLayoutWithDescriptor:(MTLTextureDescriptor *)descriptor tiledMemorylessBacking:(BOOL)tiled;
+- (instancetype)initWithDevice:(QcomMTLDevice *)device descriptor:(MTLTextureDescriptor *)descriptor tiledMemorylessBacking:(BOOL)tiled;
 - (QcomMTLTexture *)newPassBackingForQueue:(QcomMTLCommandQueue *)queue;
 - (instancetype)initWithDevice:(QcomMTLDevice *)device descriptor:(MTLTextureDescriptor *)descriptor surface:(IOSurfaceRef)surface plane:(NSUInteger)plane;
 - (instancetype)initWithBuffer:(QcomMTLBuffer *)buffer descriptor:(MTLTextureDescriptor *)descriptor offset:(NSUInteger)offset bytesPerRow:(NSUInteger)bytes;
@@ -1509,6 +1511,7 @@ QcomMTLLibrary *compileLibrary(QcomMTLDevice *device, NSData *data, BOOL msl, NS
     _commandShmemBytes=MIN(caps.maxShmem,GPU::Native::MaxShmemBytes);
     _mixedBatchShaders=_batchShaders && (caps.flags&GPU::MetalCapabilities::MixedBatch);
     _gmemSupported=caps.flags&GPU::MetalCapabilities::GMEM;
+    _tiledMemoryless=caps.flags&GPU::MetalCapabilities::TiledMemoryless;
     // Tiled replay is correct, but without VSC binning the measured Hello
     // pass costs more than BYPASS. Keep GMEM available for diagnostics until
     // the geometry replay cost is addressed.
@@ -2415,6 +2418,9 @@ static void reportUnsupportedMetalCall(id object,SEL selector) {
     return self;
 }
 - (instancetype)initLayoutWithDescriptor:(MTLTextureDescriptor *)d {
+    return [self initLayoutWithDescriptor:d tiledMemorylessBacking:NO];
+}
+- (instancetype)initLayoutWithDescriptor:(MTLTextureDescriptor *)d tiledMemorylessBacking:(BOOL)tiledBacking {
     if (!(self = [super init])) return nil;
     if (!textureDescriptor(d) || ([d respondsToSelector:@selector(isDrawable)] && d.isDrawable)) return nil;
     _memoryless=d.storageMode==MTLStorageModeMemoryless;
@@ -2437,7 +2443,9 @@ static void reportUnsupportedMetalCall(id object,SEL selector) {
     _bytesPerPixel=color?GPU::Shader::formatBytes(nativeColorFormat(d.pixelFormat)):d.pixelFormat==MTLPixelFormatStencil8?1:4;
     _type=d.textureType;_layers=d.arrayLength;_samples=d.sampleCount;_bytesPerPixel*=_samples;
     const auto nativeFormat=nativeColorFormat(d.pixelFormat);
-    NSUInteger alignment=(_depth || _samples>1 || _levels>1 || GPU::Shader::compressedFormat(nativeFormat))?64*_bytesPerPixel:64;
+    const bool tiled=tiledBacking && nativeFormat==GPU::Shader::RG32Float;
+    _minSliceStride=tiled?3:0;
+    NSUInteger alignment=(tiled || _depth || _samples>1 || _levels>1 || GPU::Shader::compressedFormat(nativeFormat))?64*_bytesPerPixel:64;
     _pitch = (GPU::Shader::formatBlocks(uint32_t(_width),nativeFormat) * _bytesPerPixel + alignment-1) & ~(alignment-1);
     _stencilPitch = combined ? (_width*_samples+64*_samples-1)&~NSUInteger(64*_samples-1) : d.pixelFormat==MTLPixelFormatStencil8 ? _pitch : 0;
     _stencilOffset = combined ? _pitch*_height : 0;
@@ -2445,7 +2453,7 @@ static void reportUnsupportedMetalCall(id object,SEL selector) {
     NSUInteger bytes=_pitch*_height+(combined?_stencilPitch*_height:0);
     if (color) {
         GPU::Shader::Texture plane{1,0,uint32_t(_width),uint32_t(_height),uint32_t(_pitch),nativeColorFormat(_format),uint32_t(_levels),_swizzle,
-            uint32_t(arrayTextureType(_type)?_layers:0),0,uint32_t(cubeTextureType(_type)),uint32_t(_samples>1?_samples:0),uint32_t(_depth)};
+            uint32_t(arrayTextureType(_type)?_layers:0),0,uint32_t(cubeTextureType(_type)),uint32_t(_samples>1?_samples:0),uint32_t(_depth),uint32_t(_minSliceStride)};
         if (!GPU::Shader::textureLayout(plane,_layout)) return nil;bytes=_layout.bytes;_layerStride=_layout.layerStride;
         if(_depth)_minSliceStride=_layout.level[_layout.levels-1].sliceStride;
     } else {
@@ -2463,7 +2471,10 @@ static void reportUnsupportedMetalCall(id object,SEL selector) {
     if(bytes>GPU::MaxBufferBytes)return nil;_storageBytes=bytes;return self;
 }
 - (instancetype)initWithDevice:(QcomMTLDevice *)device descriptor:(MTLTextureDescriptor *)d {
-    if(!(self=[self initLayoutWithDescriptor:d]) || _storageBytes>device.maxBufferLength)return nil;
+    return [self initWithDevice:device descriptor:d tiledMemorylessBacking:NO];
+}
+- (instancetype)initWithDevice:(QcomMTLDevice *)device descriptor:(MTLTextureDescriptor *)d tiledMemorylessBacking:(BOOL)tiled {
+    if(!(self=[self initLayoutWithDescriptor:d tiledMemorylessBacking:tiled]) || _storageBytes>device.maxBufferLength)return nil;
     if(_memoryless) {
         _memorylessDevice=device;_passBackingLock=[NSLock new];
         _passBackings=[NSMapTable weakToStrongObjectsMapTable];return self;
@@ -2481,7 +2492,7 @@ static void reportUnsupportedMetalCall(id object,SEL selector) {
             d.resourceOptions=(_memorylessOptions&~MTLResourceStorageModeMask)|MTLResourceStorageModePrivate;
             d.usage=_usage;d.swizzle={MTLTextureSwizzle(GPU::Shader::swizzleChannel(_swizzle,0)),MTLTextureSwizzle(GPU::Shader::swizzleChannel(_swizzle,1)),
                 MTLTextureSwizzle(GPU::Shader::swizzleChannel(_swizzle,2)),MTLTextureSwizzle(GPU::Shader::swizzleChannel(_swizzle,3))};
-            backing=[[QcomMTLTexture alloc] initWithDevice:_memorylessDevice descriptor:d];
+            backing=[[QcomMTLTexture alloc] initWithDevice:_memorylessDevice descriptor:d tiledMemorylessBacking:_memorylessDevice->_tiledMemoryless];
             if(backing)[_passBackings setObject:backing forKey:queue];
         }
         // Clear/discard and every draw remain commands in queue order. The
@@ -5281,6 +5292,10 @@ void resourceBarrier(QcomMTLCommandBuffer *buffer,const id<MTLResource> resource
         clear.destination=texture->_backing;clear.destinationOffset=plane.offset;
         clear.bytes=_width*GPU::Shader::formatBytes(plane.format)*GPU::Shader::textureSamples(plane);
         clear.rows=_height;clear.destinationStride=plane.pitch;
+        // Uniform pixels have the same physical bit pattern in TILE5_3.
+        // Fill its padded allocation linearly; logical rows are swizzled.
+        // This backing belongs exclusively to the memoryless attachment.
+        if(GPU::Shader::textureTileMode(plane)) {clear.bytes=plane.pitch;clear.rows=(plane.height+15)&~15u;}
         clear.wordPattern=YES;clear.wordValue=clearValues[i];clear.wordHigh=clearHigh[i];
         clear.pairPattern=plane.format==GPU::Shader::RG32Float || plane.format==GPU::Shader::RGBA16Float;
         // Freeze this CPU-owned layout while encoding, so the existing

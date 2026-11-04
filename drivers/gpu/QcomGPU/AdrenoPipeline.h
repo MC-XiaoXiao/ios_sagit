@@ -102,10 +102,13 @@ inline bool framebuffer2DRegions(uint64_t source,uint64_t destination,uint32_t b
     }
     return true;
 }
-inline bool framebufferCopyRegion(const GPU::Shader::Draw &draw,const GPU::Shader::Texture &texture,FramebufferCopyRegion &out) {
+__attribute__((noinline,minsize)) inline bool framebufferCopyRegion(const GPU::Shader::Draw &draw,const GPU::Shader::Texture &texture,FramebufferCopyRegion &out) {
     out={};uint64_t size=0;
     if(!GPU::Shader::textureBytes(texture,size) || !draw.scissor[3] || draw.scissor[1]>=texture.height ||
         draw.scissor[3]>texture.height-draw.scissor[1])return false;
+    // A tiled snapshot preserves the complete physical layout. Logical row
+    // cropping would cut through swizzled pixel blocks.
+    if(GPU::Shader::textureTileMode(texture)) {out={0,uint32_t(size)};return true;}
     // Framebuffer inputs use the current fragment's pixel. Include complete
     // 2x2 fragment quads for helper lanes/derivatives at the scissor boundary;
     // retain the full native pitch and descriptor coordinates in the snapshot.
@@ -122,7 +125,7 @@ inline bool framebufferScissor2DRegions(uint64_t source,uint64_t destination,con
     for(auto &region:out)region={};
     covered=payload=0;
     const uint32_t cpp=GPU::Shader::formatBytes(texture.format),pitch=texture.pitch;
-    if(draw.rasterSamples>1 || texture.samples>1 || !cpp || !pitch || pitch>16320 || (pitch&63) ||
+    if(GPU::Shader::textureTileMode(texture) || draw.rasterSamples>1 || texture.samples>1 || !cpp || !pitch || pitch>16320 || (pitch&63) ||
         !draw.scissor[2] || draw.scissor[0]>=texture.width || draw.scissor[2]>texture.width-draw.scissor[0] ||
         !span.bytes || span.bytes%pitch || ((source|destination)&63) ||
         !deviceRange(source,span.bytes) || !deviceRange(destination,span.bytes) ||
@@ -597,12 +600,12 @@ class PipelineEncoder {
         // TFMT5_16_16_16_16_FLOAT. No CPU conversion or normalized repacking.
         uint32_t format=GPU::Shader::compressedFormat(texture.format)?0xc1:texture.format==GPU::Shader::Depth32?0x4a:texture.format==GPU::Shader::RGBA16Float?0x62:texture.format==GPU::Shader::RGBA16Unorm?0x60:texture.format==GPU::Shader::RG32Float?0x67:
             texture.format==GPU::Shader::R8 || texture.format==GPU::Shader::A8?0x03:texture.format==GPU::Shader::RG8?0x0f:0x30;
-        values[3] = A5XX_TEX_CONST_0_FMT(format) | A5XX_TEX_CONST_0_TILE_MODE(tile?2:0) | A5XX_TEX_CONST_0_MIPLVLS(layout.levels-1) | A5XX_TEX_CONST_0_SWIZ_X(channel(0)) |
+        values[3] = A5XX_TEX_CONST_0_FMT(format) | A5XX_TEX_CONST_0_TILE_MODE(tile?2:GPU::Shader::textureTileMode(texture)) | A5XX_TEX_CONST_0_MIPLVLS(layout.levels-1) | A5XX_TEX_CONST_0_SWIZ_X(channel(0)) |
             A5XX_TEX_CONST_0_SWIZ_Y(channel(1)) | A5XX_TEX_CONST_0_SWIZ_Z(channel(2)) | A5XX_TEX_CONST_0_SWIZ_W(channel(3)) |
             (GPU::Shader::srgbFormat(texture.format) ? A5XX_TEX_CONST_0_SRGB : 0)|
             A5XX_TEX_CONST_0_SAMPLES(texture.samples==4?2:texture.samples==2?1:0);
         values[4] = A5XX_TEX_CONST_1_WIDTH(texture.width) | A5XX_TEX_CONST_1_HEIGHT(texture.height);
-        uint32_t pitchAlign=tile || texture.depth || texture.samples || layout.levels>1 || GPU::Shader::compressedFormat(texture.format)?uint32_t(__builtin_ctz(GPU::Shader::formatBytes(texture.format)*GPU::Shader::textureSamples(texture))):0;
+        uint32_t pitchAlign=tile || GPU::Shader::textureTileMode(texture) || texture.depth || texture.samples || layout.levels>1 || GPU::Shader::compressedFormat(texture.format)?uint32_t(__builtin_ctz(GPU::Shader::formatBytes(texture.format)*GPU::Shader::textureSamples(texture))):0;
         values[5] = A5XX_TEX_CONST_2_PITCH(texture.pitch) | A5XX_TEX_CONST_2_PITCHALIGN(pitchAlign) | A5XX_TEX_CONST_2_TYPE(texture.depth?3:texture.cube && !fetch?2:1);
         // Views preserve the owner's layer stride even when mip/slice ranges
         // are rebased. Native range checks cover only their actual access span.
@@ -1393,7 +1396,7 @@ private:
                 ((writes && color.blend)?A5XX_RB_MRT_CONTROL_BLEND|A5XX_RB_MRT_CONTROL_BLEND2:0));
             r(REG_A5XX_RB_MRT_BLEND_CONTROL(i),(writes && color.blend)?blendControl(color):0);
             r(REG_A5XX_RB_MRT_BUF_INFO(i),!bound?0:A5XX_RB_MRT_BUF_INFO_COLOR_FORMAT(format)|
-                (gmem?A5XX_RB_MRT_BUF_INFO_COLOR_TILE_MODE(2)|0x800:0)|
+                (gmem?A5XX_RB_MRT_BUF_INFO_COLOR_TILE_MODE(2)|0x800:A5XX_RB_MRT_BUF_INFO_COLOR_TILE_MODE(GPU::Shader::textureTileMode(t)))|
                 A5XX_RB_MRT_BUF_INFO_COLOR_SWAP(GPU::Shader::bgraFormat(t.format)?1:0)|
                 (GPU::Shader::srgbFormat(t.format)?A5XX_RB_MRT_BUF_INFO_COLOR_SRGB:0));
             const uint32_t pitch=gmem?gmem->pitches[i]:t.pitch;

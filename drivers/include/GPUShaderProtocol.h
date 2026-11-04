@@ -58,8 +58,11 @@ struct Texture {
     uint32_t cube=0; // Boolean dimension tag; layers counts cubes for cube arrays, zero denotes a single cube.
     uint32_t samples=0; // Canonical 0 means one sample; 2/4 are linear per-pixel sample arrays.
     uint32_t depth=0; // Nonzero selects 3D storage, including depth-one volumes.
-    uint32_t minSliceStride=0; // 3D views retain the owner's smallest mip slice.
+    // 3D views retain the owner's smallest mip slice. Single-level 2D
+    // memoryless backings use the same ABI word for A5xx tile mode (0/3).
+    uint32_t minSliceStride=0;
 };
+inline uint32_t textureTileMode(const Texture &t) {return t.depth?0:t.minSliceStride;}
 inline uint32_t textureSamples(const Texture &t) {return t.samples?t.samples:1;}
 inline bool validSamples(uint32_t samples) {return !samples || samples==2 || samples==4;}
 
@@ -67,7 +70,7 @@ struct TextureCopyRegion {uint64_t offset=0,rowBytes=0,rows=0;};
 inline bool textureCopyRegion(const Texture &t,uint64_t x,uint64_t y,uint64_t width,uint64_t height,TextureCopyRegion &out) {
     out={};
     const auto block=formatBlockSize(t.format),bytes=formatBytes(t.format)*textureSamples(t);
-    if(!bytes || !validSamples(t.samples) || (compressedFormat(t.format) && t.samples) ||
+    if(!bytes || textureTileMode(t) || !validSamples(t.samples) || (compressedFormat(t.format) && t.samples) ||
         t.width>MaxTextureDimension || t.height>MaxTextureDimension ||
         x>t.width || width>t.width-x || y>t.height || height>t.height-y)return false;
     if(!width || !height)return true;
@@ -675,7 +678,9 @@ inline bool linearTextureLayout(const Texture &t,TextureLayout &out,bool allocat
         }
         out.levels=levels;out.bytes=uint32_t(offset);out.layerStride=out.level[0].sliceStride;return true;
     }
-    if(t.minSliceStride)return false;
+    const auto tiled=textureTileMode(t);
+    if(tiled && (tiled!=3 || t.format!=RG32Float || levels!=1 || t.layers || t.cube || t.samples ||
+        t.layerStride || (t.pitch&511) || (t.offset&4095)))return false;
     if (!t.resource || !t.width || !t.height || t.width > MaxTextureDimension || t.height > MaxTextureDimension ||
         (t.pitch & 63) || t.pitch > MaxTextureRowBytes || t.pitch < uint64_t(formatBlocks(t.width,t.format)) * cpp * textureSamples(t) || (t.offset & 63) ||
         (compressedFormat(t.format) && (t.pitch&(alignment-1))) ||
@@ -690,9 +695,9 @@ inline bool linearTextureLayout(const Texture &t,TextureLayout &out,bool allocat
         if (!pitch) pitch=1;
         if (levels>1) pitch=(pitch+alignment-1)&~(alignment-1);
         uint32_t blockRows=formatBlocks(height,t.format);
-        uint32_t rows=(levels>1 || compressedFormat(t.format)) && i+1==levels?(blockRows+31)&~31u:blockRows;
+        uint32_t rows=tiled?(blockRows+15)&~15u:(levels>1 || compressedFormat(t.format)) && i+1==levels?(blockRows+31)&~31u:blockRows;
         uint64_t size=uint64_t(pitch)*rows;
-        uint64_t access=uint64_t(pitch)*blockRows;
+        uint64_t access=uint64_t(pitch)*(tiled?rows:blockRows);
         if (access>MaxBufferBytes || bytes>MaxBufferBytes-access ||
             (allocate && (size>MaxBufferBytes || bytes>MaxBufferBytes-size))) return false;
         out.accessBytes=uint32_t(bytes+access);
@@ -730,7 +735,7 @@ inline bool textureLevel(const Texture &t,uint32_t level,Texture &out) {
     TextureLayout layout;out={};if (!textureStorageLayout(t,layout,false) || level>=layout.levels) return false;
     const auto &l=layout.level[level];if (uint64_t(t.offset)+l.offset>UINT32_MAX) return false;
     out={t.resource,t.offset+l.offset,l.width,l.height,l.pitch,t.format,0,t.swizzle,t.layers,t.depth?l.sliceStride:(t.layers || t.cube)?layout.layerStride:0,t.cube,t.samples,t.depth?l.depth:0,
-        t.depth?(t.minSliceStride?t.minSliceStride:layout.level[layout.levels-1].sliceStride):0};return true;
+        t.depth?(t.minSliceStride?t.minSliceStride:layout.level[layout.levels-1].sliceStride):textureTileMode(t)};return true;
 }
 // Select one z plane for render attachments and row-based transfer packets.
 inline bool textureDepthPlane(const Texture &t,uint32_t z,Texture &out) {

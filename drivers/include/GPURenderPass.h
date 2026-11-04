@@ -18,7 +18,7 @@ struct Description {
     uint32_t reserved[2]{};
     Attachment colors[QGPU_COLOR_TARGET_COUNT]{};
 };
-inline bool valid(const Description &p) {
+__attribute__((noinline,minsize)) inline bool valid(const Description &p) {
     if(!p.registry || p.version!=Version || p.reserved[0] || p.reserved[1] || !p.width || !p.height ||
         p.width>MaxTextureDimension || p.height>MaxTextureDimension ||
         !p.colorMask || p.colorMask>255)return false;
@@ -31,14 +31,14 @@ inline bool valid(const Description &p) {
         }
         uint64_t bytes=0;
         if(!t.resource || t.width!=p.width || t.height!=p.height ||
-            t.samples || t.layers || t.layerStride || t.cube || t.mipLevels || t.swizzle || t.depth || t.minSliceStride ||
+            t.samples || t.layers || t.layerStride || t.cube || t.mipLevels || t.swizzle || t.depth ||
             !Shader::renderableColorFormat(t.format) || Shader::formatBytes(t.format)<4 ||
             !Shader::textureBytes(t,bytes) || a.load>Clear || a.store>Store)return false;
         // A5xx GMEM transfers use the texture block layout, unlike the exact
         // rectangle 2D fill. Only transfer layouts that contain whole blocks.
         // A transient attachment needs no system-memory load or store.
         if((a.load==Load || a.store==Store) &&
-            ((t.height&31) || t.pitch%(64*Shader::formatBytes(t.format))))return false;
+            (Shader::textureTileMode(t) || (t.height&31) || t.pitch%(64*Shader::formatBytes(t.format))))return false;
         if(a.load!=Clear && (a.clear[0] || a.clear[1] || a.clear[2] || a.clear[3]))return false;
     }
     return true;
