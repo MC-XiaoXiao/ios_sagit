@@ -4,6 +4,7 @@
 #include <IOKit/IODMACommand.h>
 #include <IOKit/IOMapper.h>
 #include "GPUMemoryRanges.h"
+#include <GPUMetalTiming.h>
 class QcomGPUBuffer : public OSObject {
     OSDeclareDefaultStructors(QcomGPUBuffer);
     IOMemoryDescriptor *fMemory = nullptr;
@@ -18,14 +19,14 @@ class QcomGPUBuffer : public OSObject {
     uint32_t fPageCount = 0;
     bool fShared = false;
     bool fPrepared = false,fDMAPrepared = false,fDMAAttempted = false;
-    bool mapDMA(IOMapper *);
+    bool mapDMA(IOMapper *, GPU::MetalTiming::Record *timing = nullptr);
     bool indexPages();
     const QcomGPUBuffer *root() const { return fParent ? fParent : this; }
 public:
     uint64_t address = 0, length = 0;
     uint32_t pending = 0;
     static QcomGPUBuffer *allocate(uint64_t, IOMapper *);
-    static QcomGPUBuffer *mapDescriptor(IOMemoryDescriptor *, IOMapper *, bool shared = false);
+    static QcomGPUBuffer *mapDescriptor(IOMemoryDescriptor *, IOMapper *, bool shared = false, GPU::MetalTiming::Record *timing = nullptr);
     static QcomGPUBuffer *view(QcomGPUBuffer *, uint64_t offset, uint64_t bytes=0);
     void *bytes() const { return fBytes; }
     bool copyBytes(uint64_t offset, void *destination, uint64_t bytes) const;

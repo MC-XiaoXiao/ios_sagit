@@ -3,7 +3,7 @@
 #include <stdint.h>
 namespace GPU {namespace MetalTiming {
 constexpr uint32_t Version=1,ReportSelector=0x1005,CopySelector=0x1006,Capacity=4096;
-enum Stage : uint32_t { Library=1,Function,RenderPipeline,ComputePipeline,CompilerLock,AIRInspect,AIRLower,Backend,Commit,QueueRun,ProgramRegister,Present,PresentAtTime,PresentAfterDuration,PresentOptions,RenderEncoder,RenderEncoding,RenderEnd,KernelAllocation,Preparation=RenderEncoder };
+enum Stage : uint32_t { Library=1,Function,RenderPipeline,ComputePipeline,CompilerLock,AIRInspect,AIRLower,Backend,Commit,QueueRun,ProgramRegister,Present,PresentAtTime,PresentAfterDuration,PresentOptions,RenderEncoder,RenderEncoding,RenderEnd,KernelAllocation,KernelMapping,Preparation=RenderEncoder };
 // QueueRun detail: four16-bit counts (batch attempts, index boundaries,
 // other operation/dependency boundaries, capacity boundaries). argument:
 // full batches[0:15], private-clear/client-index pairs[16:31], maximum batch resources[32:63].
@@ -23,6 +23,12 @@ enum PreparationKind : uint32_t { Encoder=0,ClientBufferImport,BufferAllocation,
 // options[32:63]. detail: allocation ticks[0:31], kernel-map ticks[32:63].
 // argument: clear ticks[0:31], kernel-unmap ticks[32:63]. begin/end enclose
 // these four phases. Each packed duration is an unsigned32 Mach-tick count.
+// KernelMapping (stage20): one successful native descriptor DMA mapping.
+// identity: bytes[0:31], shared-cache backing[32]. detail: descriptor-prepare
+// ticks[0:31], DMA command construction/map/segment ticks[32:63]. argument:
+// physical-page index ticks[0:31], retained-leaf verification ticks[32:63].
+// Four packed unsigned32 durations are subsets of begin/end, which also
+// include descriptor layout checks, object creation and readiness checks.
 struct Record {uint32_t version=Version,stage=0;uint64_t begin=0,end=0,identity=0,detail=0,argument=0;};
 struct Sample {Record record;uint64_t received=0;uint32_t pid=0,compositor=0;};
 struct History {

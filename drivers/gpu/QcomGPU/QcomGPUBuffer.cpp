@@ -3,6 +3,7 @@
 #include "QcomGPUMapper.h"
 #include "AdrenoSubmit.h"
 #include "GPUSurfaceProtocol.h"
+#include <mach/mach_time.h>
 OSDefineMetaClassAndStructors(QcomGPUBuffer, OSObject);
 QcomGPUBuffer *QcomGPUBuffer::allocate(uint64_t bytes, IOMapper *mapper)
 {
@@ -22,7 +23,7 @@ QcomGPUBuffer *QcomGPUBuffer::allocate(uint64_t bytes, IOMapper *mapper)
     if (mapper && !buffer->mapDMA(mapper)) { buffer->release(); return nullptr; }
     return buffer;
 }
-QcomGPUBuffer *QcomGPUBuffer::mapDescriptor(IOMemoryDescriptor *memory, IOMapper *mapper, bool shared)
+QcomGPUBuffer *QcomGPUBuffer::mapDescriptor(IOMemoryDescriptor *memory, IOMapper *mapper, bool shared, GPU::MetalTiming::Record *timing)
 {
     if (!memory || !mapper) return nullptr;
     auto bytes = memory->getLength();
@@ -33,12 +34,15 @@ QcomGPUBuffer *QcomGPUBuffer::mapDescriptor(IOMemoryDescriptor *memory, IOMapper
     auto *buffer = new QcomGPUBuffer;
     if (!buffer || !buffer->init()) { if (buffer) buffer->release(); return nullptr; }
     buffer->fMemory = memory; memory->retain(); buffer->length = bytes; buffer->fShared = shared;
-    if (!buffer->mapDMA(mapper)) { buffer->release(); return nullptr; }
+    if (!buffer->mapDMA(mapper,timing)) { buffer->release(); return nullptr; }
     return buffer;
 }
-bool QcomGPUBuffer::mapDMA(IOMapper *mapper)
+bool QcomGPUBuffer::mapDMA(IOMapper *mapper,GPU::MetalTiming::Record *timing)
 {
+    uint64_t marks[5];
+    if(timing)marks[0]=mach_absolute_time();
     if (!mapper || fMemory->prepare() != kIOReturnSuccess) return false;
+    if(timing)marks[1]=mach_absolute_time();
     fPrepared = true;fMapper=mapper;mapper->retain();
     if(fShared) {
         uint64_t dmaOffset=0;auto dmaBytes=fMemory->getDMAMapLength(&dmaOffset);
@@ -56,9 +60,17 @@ bool QcomGPUBuffer::mapDMA(IOMapper *mapper)
         count != 1 || offset != length || segment.fLength != length || (segment.fIOVMAddr & 4095) ||
         !Adreno::deviceRange(segment.fIOVMAddr, length)) return false;
     address = segment.fIOVMAddr;
+    if(timing)marks[2]=mach_absolute_time();
     if(!indexPages())return false;
+    if(timing)marks[3]=mach_absolute_time();
     auto *gpuMapper=OSDynamicCast(QcomGPUMapper,mapper);
-    return !gpuMapper || gpuMapper->validateBufferMapping(*this,fMemory,fDMA);
+    const bool valid=!gpuMapper || gpuMapper->validateBufferMapping(*this,fMemory,fDMA);
+    if(timing) {
+        marks[4]=mach_absolute_time();
+        timing->detail=uint32_t(marks[1]-marks[0])|(uint64_t(uint32_t(marks[2]-marks[1]))<<32);
+        timing->argument=uint32_t(marks[3]-marks[2])|(uint64_t(uint32_t(marks[4]-marks[3]))<<32);
+    }
+    return valid;
 }
 bool QcomGPUBuffer::indexPages()
 {

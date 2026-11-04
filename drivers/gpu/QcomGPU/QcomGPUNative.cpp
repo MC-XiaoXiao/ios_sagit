@@ -1488,7 +1488,14 @@ QcomGPUBuffer *QcomGPU::mapNativeMemory(IOMemoryDescriptor *memory,bool shared)
     // Preparing/pinning this descriptor can sleep. Do not carry an earlier
     // hardware validation through that wait: iovmMapMemory performs its own
     // full check under the mapper lock immediately before publishing PTEs.
-    return nativeCPUPreparationReady() ? QcomGPUBuffer::mapDescriptor(memory, fMapper, shared) : nullptr;
+    GPU::MetalTiming::Record timing{};const bool trace=fMetalTiming!=nullptr;
+    if(trace){timing.stage=GPU::MetalTiming::KernelMapping;timing.begin=mach_absolute_time();}
+    auto *buffer=nativeCPUPreparationReady()?QcomGPUBuffer::mapDescriptor(memory,fMapper,shared,trace?&timing:nullptr):nullptr;
+    if(trace && buffer) {
+        timing.end=mach_absolute_time();timing.identity=memory->getLength()|(uint64_t(shared)<<32);
+        recordMetalTiming(timing,proc_selfpid(),false);
+    }
+    return buffer;
 }
 IOReturn QcomGPU::submitNative(QcomGPUCommandQueue *queue, IOGPUDevice *device,
     const GPU::Native::SubmitArgs &args,QcomGPUNativeSubmission **scheduled)
