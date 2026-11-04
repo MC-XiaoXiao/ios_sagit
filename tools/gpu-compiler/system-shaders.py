@@ -129,6 +129,11 @@ def main():
         for line in entries[1:]:
             i,t,r,hn=line.split('\t');decl.append({'index':int(i),'type':int(t),'required':bool(int(r)),'name':bytes.fromhex(hn).decode()})
         row['stage']=stage;row['declarations']=decl
+        linkage=run('linkage',air,name)
+        if linkage.returncode:raise RuntimeError('System entry linkage failed: '+name+' '+linkage.stderr)
+        linkage_stage,tables=map(int,linkage.stdout.split())
+        if linkage_stage!=stage:raise RuntimeError('System entry linkage stage disagrees with reflection: '+name)
+        linkage_flags=1|(tables<<1);row['linkage']=linkage_flags
         profiles=[[]]
         # Enumerate only bounded boolean domains. Arbitrary numeric/large
         # specialization spaces require explicitly supplied exact profiles.
@@ -158,8 +163,8 @@ def main():
         if (digest,name) in required and not variants:raise RuntimeError('Required system entry has no compiled variant: '+name)
         if decl:lines+=['static const Declaration S%dDeclarations[]={%s};'%(n,','.join('{%s,%d,%d,%s}'%(quoted(d['name']),d['index'],d['type'],'true' if d['required'] else 'false') for d in decl))]
         if variants:lines+=['static const Variant S%dVariants[]={%s};'%(n,','.join(variants))]
-        records.append('{%s,%s,%d,%s,%d,%s,%d}'%(cbytes(bytes.fromhex(digest)),quoted(name),stage,
-                       f'S{n}Declarations' if decl else 'nullptr',len(decl),f'S{n}Variants' if variants else 'nullptr',len(variants)))
+        records.append('{%s,%s,%d,%s,%d,%s,%d,%d}'%(cbytes(bytes.fromhex(digest)),quoted(name),stage,
+                       f'S{n}Declarations' if decl else 'nullptr',len(decl),f'S{n}Variants' if variants else 'nullptr',len(variants),linkage_flags))
         return row,lines,records[0],variant_total,packed_total
     records=[];report=[];variant_total=0;packed_total=0
     with concurrent.futures.ThreadPoolExecutor(a.jobs) as pool:

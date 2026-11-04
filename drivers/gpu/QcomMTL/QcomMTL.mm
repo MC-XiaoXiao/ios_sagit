@@ -3080,14 +3080,21 @@ static void reportUnsupportedMetalCall(id object,SEL selector) {
         for(const auto &function:_archiveFunctions)if(function.name==name.UTF8String){selected=&function;break;}
         if(!selected){[_entryLock unlock];if(error)*error=shaderFailure(@"Function is absent from the AIR index");return nil;}
         const auto *airBytes=static_cast<const uint8_t *>(_archive.bytes)+selected->offset;
-        // Linkage belongs to this immutable AIR entry, not its constants or
-        // thread limit. Parse it once across all variants and library wrappers.
-        // In particular, restoring an exact bundled binary must not reparse
-        // the same LLVM module for every new function-constant combination.
+        static_assert(GPUSystemShaders::Registry==GPUPrograms::Registry,"System shader registry mismatch");
+        // libraryIndex already verifies the full AIR payload digest. The
+        // bundled catalog matches that digest AND the entry name, never just
+        // a known system function name or a shortened diagnostic hash.
+        const auto *system=GPU::SystemShaders::find(GPUSystemShaders::Entries,GPUSystemShaders::Count,selected->hash,selected->name.c_str());
+        // Bundled linkage was inspected offline from these exact AIR bytes.
+        // Other entries retain the normal LLVM inspection path and per-library
+        // cache, independently of constants and thread limits.
         NSDictionary *linkage=_linkageCache[name];
         unsigned linkageStage=UINT32_MAX;bool hasTables=false;
         if(linkage) {
             linkageStage=[linkage[@"stage"] unsignedIntValue];hasTables=[linkage[@"tables"] boolValue];
+        } else if(system && (system->linkage&1)) {
+            linkageStage=system->stage;hasTables=(system->linkage&2)!=0;
+            timing.record.detail|=0x1000;
         } else {
             std::string linkageError;const auto begin=mach_absolute_time();
             const bool inspected=GPU::Compiler::inspectAIRLinkage(airBytes,selected->size,selected->name,linkageStage,hasTables,linkageError);
@@ -3124,11 +3131,6 @@ static void reportUnsupportedMetalCall(id object,SEL selector) {
             function->_binaryKey=functionBinaryKey(_binaryIdentity,constantCacheKey(name,effective),_maxThreads);
             [_entryLock unlock];return function;
         }
-        static_assert(GPUSystemShaders::Registry==GPUPrograms::Registry,"System shader registry mismatch");
-        // libraryIndex already verifies the full AIR payload digest. The
-        // bundled catalog matches that digest AND the entry name, never just
-        // a known system function name or a shortened diagnostic hash.
-        const auto *system=GPU::SystemShaders::find(GPUSystemShaders::Entries,GPUSystemShaders::Count,selected->hash,selected->name.c_str());
         const char *catalogState=system?"variant-miss":"entry-miss";
         NSDictionary *reflection=_reflectionCache[name];std::string diagnostic;
         if(!reflection) {

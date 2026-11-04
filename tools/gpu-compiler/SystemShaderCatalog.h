@@ -13,6 +13,7 @@ struct Entry {
     const char *name;uint32_t stage;
     const Declaration *declarations;size_t declarationCount;
     const Variant *variants;size_t variantCount;
+    uint32_t linkage=0; // bit0: inspected; bit1: visible-function-table argument.
 };
 inline const Entry *find(const Entry *entries,size_t count,const std::array<uint8_t,32> &hash,const char *name) {
     if(!name)return nullptr;
