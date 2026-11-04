@@ -3,10 +3,20 @@
 #include <stdint.h>
 namespace GPU {namespace MetalTiming {
 constexpr uint32_t Version=1,ReportSelector=0x1005,CopySelector=0x1006,Capacity=4096;
-enum Stage : uint32_t { Library=1,Function,RenderPipeline,ComputePipeline,CompilerLock,AIRInspect,AIRLower,Backend,Commit,QueueRun,ProgramRegister,Present,PresentAtTime,PresentAfterDuration,PresentOptions };
+enum Stage : uint32_t { Library=1,Function,RenderPipeline,ComputePipeline,CompilerLock,AIRInspect,AIRLower,Backend,Commit,QueueRun,ProgramRegister,Present,PresentAtTime,PresentAfterDuration,PresentOptions,RenderEncoder,RenderEncoding,RenderEnd,Preparation=RenderEncoder };
 // QueueRun detail: four16-bit counts (batch attempts, index boundaries,
 // other operation/dependency boundaries, capacity boundaries). argument:
 // full batches[0:15], private-clear/client-index pairs[16:31], maximum batch resources[32:63].
+// Preparation (stage16) detail identifies the API; argument is bytes for
+// resources and zero for encoder creation. Native IDs/pointers identify the
+// resource, while encoder creation uses the command-buffer timing identity.
+enum PreparationKind : uint32_t { Encoder=0,ClientBufferImport,BufferAllocation,SurfaceImport,ResourceRelease,ClientReleaseCallback };
+// RenderEncoding spans encoder lifetime; detail/argument are elapsed Mach ticks
+// inside draw encoding / inline-data setters. These are subsets of the span.
+// RenderEnd detail bytes0..3: active, clear, stored and64-pixel-pitch masks;
+// upper32bits: width | height<<16. argument: eight4-bit color formats,
+// framebuffer-read mask[32:39], load mask[40:47], GMEM mode (1 bypass,2 replay,3 VSC)[48:49],
+// planned tiled pass[50], hardware/layout candidate[51].
 struct Record {uint32_t version=Version,stage=0;uint64_t begin=0,end=0,identity=0,detail=0,argument=0;};
 struct Sample {Record record;uint64_t received=0;uint32_t pid=0,compositor=0;};
 struct History {

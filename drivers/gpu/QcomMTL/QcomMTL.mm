@@ -269,6 +269,12 @@ public:
     }
     ~MetalTimingScope(){if(record.begin){record.end=mach_absolute_time();[device_ reportMetalTiming:record];}}
 };
+class MetalEncodingWork {
+    uint64_t &ticks_,begin_;
+public:
+    MetalEncodingWork(uint64_t &ticks,bool enabled):ticks_(ticks),begin_(enabled?mach_absolute_time():0){}
+    ~MetalEncodingWork(){if(begin_)ticks_+=mach_absolute_time()-begin_;}
+};
 void metalTimingSpan(QcomMTLDevice *d,GPU::MetalTiming::Stage stage,uint64_t begin,uint64_t end,uint64_t identity=0,uint64_t detail=0) {
     GPU::MetalTiming::Record r;r.stage=stage;r.begin=begin;r.end=end;r.identity=identity;r.detail=detail;[d reportMetalTiming:r];
 }
@@ -798,6 +804,8 @@ static bool visibleTableMatches(QcomMTLBuffer *,QcomMTLFunction *);
     GPU::RenderPass::Description _renderPass;
     NSUInteger _passStart,_passDrawStart;
     BOOL _gmemCandidate;
+    uint32_t _framebufferReadMask;
+    uint64_t _encodingBegin,_drawEncodingTicks,_inlineEncodingTicks;
 }
 @property (atomic, copy) NSString *label;
 - (NSArray *)copyLiveBindings;
@@ -2153,6 +2161,8 @@ static void reportUnsupportedMetalCall(id object,SEL selector) {
     void (^releaseBytes)(void *,NSUInteger)=[deallocator copy];
     if(deallocator && !releaseBytes)return nil;
     _owner=device;_length=length;_options=normalized;_purgeableState=MTLPurgeableStateNonVolatile;
+    MetalTimingScope timing(device,GPU::MetalTiming::Preparation,uint64_t(uintptr_t(self)));
+    timing.record.detail=GPU::MetalTiming::ClientBufferImport;timing.record.argument=length;
     [device->_transportLock lock];
     GPU::Native::ResourceData resource{};
     auto status=device->_connection.importClientBuffer(bytes,length,resource);
@@ -2168,6 +2178,8 @@ static void reportUnsupportedMetalCall(id object,SEL selector) {
 }
 - (instancetype)initWithDevice:(QcomMTLDevice *)device length:(NSUInteger)length options:(MTLResourceOptions)options inlinePage:(BOOL)inlinePage {
     if (!(self = [super init])) return nil;
+    MetalTimingScope timing(device,GPU::MetalTiming::Preparation,uint64_t(uintptr_t(self)));
+    timing.record.detail=GPU::MetalTiming::BufferAllocation;timing.record.argument=length;
     constexpr NSUInteger allowed = MTLResourceCPUCacheModeMask | MTLResourceStorageModeMask | MTLResourceHazardTrackingModeMask;
     auto storage = (options & MTLResourceStorageModeMask) >> MTLResourceStorageModeShift;
     auto cache = options & MTLResourceCPUCacheModeMask;
@@ -2220,6 +2232,8 @@ static void reportUnsupportedMetalCall(id object,SEL selector) {
 }
 - (instancetype)initWithDevice:(QcomMTLDevice *)device surface:(IOSurfaceRef)surface plane:(NSUInteger)plane options:(MTLResourceOptions)options {
     if (!(self=[super init])) return nil;
+    MetalTimingScope timing(device,GPU::MetalTiming::Preparation,uint64_t(uintptr_t(self)));
+    timing.record.detail=GPU::MetalTiming::SurfaceImport;
     constexpr NSUInteger allowed=MTLResourceCPUCacheModeMask|MTLResourceStorageModeMask|MTLResourceHazardTrackingModeMask;
     auto storage=(options&MTLResourceStorageModeMask)>>MTLResourceStorageModeShift;
     auto hazards=(options&MTLResourceHazardTrackingModeMask)>>MTLResourceHazardTrackingModeShift;
@@ -2288,6 +2302,8 @@ static void reportUnsupportedMetalCall(id object,SEL selector) {
             [_owner->_inlinePoolLock unlock];
         }
         if(!cached) {
+            MetalTimingScope timing(_owner,GPU::MetalTiming::Preparation,_resource.id);
+            timing.record.detail=GPU::MetalTiming::ResourceRelease;timing.record.argument=_resource.bytes;
             [_owner->_transportLock lock];
             _owner->_connection.deleteResource(_resource.id);_owner->_allocated -= _resource.bytes;
             [_owner->_transportLock unlock];
@@ -2297,7 +2313,11 @@ static void reportUnsupportedMetalCall(id object,SEL selector) {
     // Native mappings are released first. Retained command resources/views
     // keep this buffer alive until their actual GPU completion. Never call
     // client code while holding the transport lock, or on a failed import.
-    if (_clientDeallocator) _clientDeallocator(_clientBytes,_length);
+    if (_clientDeallocator) {
+        MetalTimingScope timing(_owner,GPU::MetalTiming::Preparation,uint64_t(uintptr_t(self)));
+        timing.record.detail=GPU::MetalTiming::ClientReleaseCallback;timing.record.argument=_length;
+        _clientDeallocator(_clientBytes,_length);
+    }
 }
 - (id<MTLDevice>)device { return _owner; }
 - (NSUInteger)length { return _length; }
@@ -4810,6 +4830,7 @@ static bool makeBlitDispatch(const GPU::Blit::ComputePlan &plan,GPU::Shader::Dis
     return [self blitCommandEncoder];
 }
 - (id<MTLRenderCommandEncoder>)renderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)descriptor {
+    MetalTimingScope timing(_queue->_owner,GPU::MetalTiming::RenderEncoder,_timingIdentity);
     [_condition lock];
     if (_encoderActive || _status >= MTLCommandBufferStatusCommitted || _error) {
         if (!_error && _status < MTLCommandBufferStatusCommitted) _error = failure(@"Only one command encoder may be active");
@@ -5129,6 +5150,7 @@ void resourceBarrier(QcomMTLCommandBuffer *buffer,const id<MTLResource> resource
     };
     if(!(self=[super init]))return reject(@"self-allocation");
     _buffer=buffer;_scope=[[QcomMTLEncoderScope alloc] initWithBuffer:buffer];
+    if(buffer->_queue->_owner->_metalTimingEnabled)_encodingBegin=mach_absolute_time();
     _passStart=buffer->_operations.count;
     if(!d || d.visibilityResultBuffer || d.rasterizationRateMap || d.renderTargetArrayLength>1 || [d getSamplePositions:nullptr count:0])return reject(@"descriptor");
     _tileWidth=d.tileWidth?:16;_tileHeight=d.tileHeight?:16;
@@ -5375,6 +5397,24 @@ void resourceBarrier(QcomMTLCommandBuffer *buffer,const id<MTLResource> resource
 }
 - (void)endEncoding {
     checkEncoder(_ended);
+    MetalTimingScope timing(_buffer->_queue->_owner,GPU::MetalTiming::RenderEncoding,_buffer->_timingIdentity);
+    timing.record.begin=_encodingBegin;timing.record.detail=_drawEncodingTicks;timing.record.argument=_inlineEncodingTicks;
+    MetalTimingScope finishTiming(_buffer->_queue->_owner,GPU::MetalTiming::RenderEnd,_buffer->_timingIdentity);
+    if(_buffer->_queue->_owner->_metalTimingEnabled) {
+        uint64_t detail=uint64_t(_renderPass.width)<<32|uint64_t(_renderPass.height)<<48;
+        uint64_t argument=uint64_t(_framebufferReadMask)<<32;
+        const bool gmem=__atomic_load_n(&((QcomMTLDevice *)self.device)->_gmem,__ATOMIC_RELAXED);
+        argument|=uint64_t(gmem?2:1)<<48;
+        for(unsigned i=0;i<QGPU_COLOR_TARGET_COUNT;++i)if(_renderPass.colorMask&(1u<<i)) {
+            const auto &a=_renderPass.colors[i];const uint32_t bit=1u<<i;
+            detail|=bit;if(a.load==GPU::RenderPass::Clear)detail|=uint64_t(bit)<<8;
+            if(a.store==GPU::RenderPass::Store)detail|=uint64_t(bit)<<16;
+            if(!(a.texture.pitch%(64*GPU::Shader::formatBytes(a.texture.format))))detail|=uint64_t(bit)<<24;
+            argument|=uint64_t(a.texture.format)<<(i*4);
+            if(a.load==GPU::RenderPass::Load)argument|=uint64_t(bit)<<40;
+        }
+        finishTiming.record.detail=detail;finishTiming.record.argument=argument;
+    }
     __attribute__((objc_precise_lifetime)) NSArray *live=[self copyLiveBindings];
     if(!live) {
         [_buffer fail:failure(@"An unretained render binding expired",MTLCommandBufferErrorInvalidResource)];
@@ -5531,6 +5571,7 @@ void resourceBarrier(QcomMTLCommandBuffer *buffer,const id<MTLResource> resource
     for (NSUInteger i=0;i<range.length;++i) [self setVertexBuffer:buffers[i] offset:offsets[i] atIndex:range.location+i];
 }
 - (void)setVertexBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index {
+    MetalEncodingWork timing(_inlineEncodingTicks,_encodingBegin!=0);
     checkEncoder(_ended);
     if (index>=GPU::Shader::MaxBindings || length>4096 || (length && !bytes)) {
         [_buffer fail:failure(@"Invalid inline vertex data",MTLCommandBufferErrorInvalidResource)];return;
@@ -5563,6 +5604,7 @@ void resourceBarrier(QcomMTLCommandBuffer *buffer,const id<MTLResource> resource
     for (NSUInteger i=0;i<range.length;++i) [self setFragmentBuffer:buffers[i] offset:offsets[i] atIndex:range.location+i];
 }
 - (void)setFragmentBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index {
+    MetalEncodingWork timing(_inlineEncodingTicks,_encodingBegin!=0);
     checkEncoder(_ended);
     if (index>=GPU::Shader::MaxBindings || length>4096 || (length && !bytes)) {
         [_buffer fail:failure(@"Invalid inline fragment data",MTLCommandBufferErrorInvalidResource)];return;
@@ -5723,6 +5765,7 @@ void resourceBarrier(QcomMTLCommandBuffer *buffer,const id<MTLResource> resource
 - (void)encodeDraw:(MTLPrimitiveType)primitive start:(NSUInteger)start count:(NSUInteger)count
     instances:(NSUInteger)instances baseInstance:(NSUInteger)baseInstance
     indices:(QcomMTLBuffer *)indices indexSize:(NSUInteger)indexSize offset:(NSUInteger)indexOffset baseVertex:(NSInteger)baseVertex {
+    MetalEncodingWork timing(_drawEncodingTicks,_encodingBegin!=0);
     checkEncoder(_ended);
     __attribute__((objc_precise_lifetime)) NSArray *live=[self copyLiveBindings];
     if(!live){[_buffer fail:failure(@"An unretained render binding expired",MTLCommandBufferErrorInvalidResource)];return;}
@@ -5861,6 +5904,7 @@ void resourceBarrier(QcomMTLCommandBuffer *buffer,const id<MTLResource> resource
     QcomMTLOperation *operation = [QcomMTLOperation new]; operation.shaderOpcode = GPU::ShaderDraw;
     operation.shaderBufferWrites=(vertex->writeMask|fragment->writeMask)!=0;
     operation.gmemEligible=GPU::RenderPass::programsEligible(*vertex,*fragment);
+    _framebufferReadMask|=fragment->framebufferMask;
     operation.framebufferReads=fragment->framebufferMask!=0;
     operation.shaderPayload = [NSData dataWithBytes:&draw length:sizeof(draw)]; operation.resources = retained;
     [_buffer record:operation];
