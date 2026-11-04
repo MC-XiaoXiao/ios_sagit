@@ -15,7 +15,7 @@ edk2_boot_image = "boot-sagit.img"
 firmware_files = "firmware-files.json"
 filesystem_patches = ["linear-surfaces"]
 collection = "ios-runtime"
-cpus = 4
+cpus = 8
 features = ["storage", "display", "gpu", "input", "usb-device", "battery"]
 bridge_flags = ["--ufs-handoff", "--full-memory", "--disable-system-sleep", "--os-environment", "darwinos", "--watchdog-seconds", "31"]
 boot_args = ["display-direct-scanout=1", "wled-nominal-max-nits=600", "gpu-shader-direct=1", "gpu-fb2d=2", "gpu-fbf=2", "gpu-pipe=6", "ml-timeout-interrupt-masked-scale=8", "ml-timeout-interrupt-masked-b-scale=8"]
