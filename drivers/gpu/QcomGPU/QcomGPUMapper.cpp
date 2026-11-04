@@ -554,8 +554,8 @@ bool QcomGPUMapper::validateBufferMapping(const QcomGPUBuffer &buffer,IOMemoryDe
     if(s.ready && !s.fault)for(const auto &m:s.mappings)
         if(m.memory==memory && m.command==command && m.lease.address==buffer.address &&
             m.lease.length>=GPU::pageSpanBytes(buffer.length)) {
-            Adreno::MappedBufferPages<State,QcomGPUBuffer> pages{s,&buffer};
-            valid=pages.validate(unsigned(GPU::pageSpanBytes(buffer.length)/4096))==QcomPower::OK;
+            Adreno::PinnedBufferPages<QcomGPUBuffer> pages{&buffer};
+            valid=s.tables.verifyMapping(buffer.address,unsigned(GPU::pageSpanBytes(buffer.length)/4096),pages)==QcomPower::OK;
             break;
         }
     IOLockUnlock(s.lock);return valid;
@@ -580,7 +580,7 @@ IOReturn QcomGPUMapper::iovmMapMemory(IOMemoryDescriptor *memory,uint64_t offset
         status=slot?s.ledger.reserve(reinterpret_cast<uintptr_t>(memory),reinterpret_cast<uintptr_t>(command),length,pageOffset,spec?spec->alignment:1,bits,record):NotReady;
         if(status==OK){
             memory->retain();command->retain();*slot={*record,memory,command};
-            status=s.tables.map(record->address&~4095ULL,unsigned(record->length/4096),source,options&3);
+            status=s.tables.mapBatched(record->address&~4095ULL,unsigned(record->length/4096),source,options&3);
             if(status==OK){s.ledger.mapped(record->identity);*address=record->address;*bytes=record->length;}
             else if(s.tables.faulted()){s.ledger.quarantine(record->identity);s.fault=true;}
             else {s.ledger.cancel(record->identity);*slot={};command->release();memory->release();}
@@ -595,7 +595,7 @@ IOReturn QcomGPUMapper::iovmUnmapMemory(IOMemoryDescriptor *memory,IODMACommand 
     if(found){
         status=s.fault?Stale:s.check();if(status!=OK)s.fault=true;
         if(status==OK){status=s.ledger.beginUnmap(found->lease.identity,reinterpret_cast<uintptr_t>(memory),reinterpret_cast<uintptr_t>(command),address,bytes);
-            if(status==OK){status=s.tables.unmap(address&~4095ULL,unsigned(bytes/4096));status=s.ledger.finishUnmap(found->lease.identity,status);}}
+            if(status==OK){status=s.tables.unmapBatched(address&~4095ULL,unsigned(bytes/4096));status=s.ledger.finishUnmap(found->lease.identity,status);}}
         if(status==OK){*found={};command->release();memory->release();}else{s.ledger.quarantine(found->lease.identity);s.fault=true;}
     }
     bool fault=s.fault;IOLockUnlock(s.lock);if(fault)s.owner->mapperFault();return result(status);

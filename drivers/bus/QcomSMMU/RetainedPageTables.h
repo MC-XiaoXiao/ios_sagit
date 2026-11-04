@@ -205,6 +205,88 @@ public:
         }
         return sync();
     }
+    // GPU callers hold the mapper lock and exclusively own the context's
+    // CPU writers for this entire call. Inspect each parent once per L3 table,
+    // but every actual leaf. No walk or PA survives the call. Generic map,
+    // unmap and translate keep their per-query parent checks for other users.
+    template<class Source> Status mapBatched(uint64_t address,unsigned n,Source &source,unsigned access) {
+        if(fault)return Stale;
+        if(!range(address,n) || !access || (access&~3u))return Invalid;
+        for(unsigned i=0;i<n;) {
+            const auto va=address+uint64_t(i)*4096;const auto span=leafSpan(va,n-i);
+            volatile uint64_t *entry=nullptr;unsigned level=0;auto s=locate(va,false,entry,level);
+            if(s!=OK)return s;
+            if(entry) {
+                if(level!=3)return Busy;
+                for(unsigned j=0;j<span;++j)if(entry[j])return Busy;
+            }
+            i+=span;
+        }
+        unsigned written=0;Status cause=OK;
+        while(written<n) {
+            const auto va=address+uint64_t(written)*4096;const auto span=leafSpan(va,n-written);
+            // Fetch the first source page before exposing any new table links,
+            // matching map() even when the source fails at a table boundary.
+            uint64_t pa=0;cause=source.page(written,pa);
+            if(cause!=OK || !physical(pa)){if(cause==OK)cause=Invalid;break;}
+            volatile uint64_t *entry=nullptr;unsigned level=0;cause=locate(va,true,entry,level);
+            if(cause!=OK || !entry || level!=3){if(cause==OK)cause=Failed;break;}
+            for(unsigned j=0;j<span;++j) {
+                if(j){cause=source.page(written,pa);if(cause!=OK || !physical(pa)){if(cause==OK)cause=Invalid;break;}}
+                if(entry[j]){cause=Failed;break;}
+                entry[j]=pa|3|(1ULL<<6)|(2ULL<<8)|(1ULL<<10)|(1ULL<<11)|(3ULL<<53)|((access&2)?0:1ULL<<7);
+                ++written;++mapped;
+            }
+            if(cause!=OK)break;
+        }
+        if(written!=n && clearBatched(address,written)!=OK)return unhealthy(Failed);
+        // Retain newly exposed table links on failure, just as map() does.
+        auto s=sync();return s==OK?cause:s;
+    }
+    Status unmapBatched(uint64_t address,unsigned n) {
+        if(fault)return Stale;
+        if(!range(address,n))return Invalid;
+        // Prove all leaves before changing any of them.
+        for(unsigned i=0;i<n;) {
+            const auto va=address+uint64_t(i)*4096;const auto span=leafSpan(va,n-i);
+            volatile uint64_t *entry=nullptr;unsigned level=0;auto s=locate(va,false,entry,level);
+            if(s!=OK || !entry || level!=3)return Invalid;
+            for(unsigned j=0;j<span;++j)if(!entry[j])return Invalid;
+            i+=span;
+        }
+        auto s=clearBatched(address,n);return s==OK?sync():unhealthy(Failed);
+    }
+    template<class Source> Status verifyMapping(uint64_t address,unsigned n,Source &source) {
+        if(fault)return Stale;
+        if(!range(address,n))return Invalid;
+        for(unsigned i=0;i<n;) {
+            const auto va=address+uint64_t(i)*4096;const auto span=leafSpan(va,n-i);
+            volatile uint64_t *entry=nullptr;unsigned level=0;auto s=locate(va,false,entry,level);
+            if(s!=OK || !entry || level!=3)return Stale;
+            for(unsigned j=0;j<span;++j) {
+                uint64_t expected=0;const uint64_t pte=entry[j];
+                if((pte&3)!=3 || !physical(pte&Address) || source.page(i+j,expected)!=OK ||
+                    (pte&Address)!=expected)return Stale;
+            }
+            i+=span;
+        }
+        return OK;
+    }
+private:
+    static unsigned leafSpan(uint64_t va,unsigned remaining) {
+        const unsigned span=512-unsigned((va>>12)&511);return span<remaining?span:remaining;
+    }
+    Status clearBatched(uint64_t address,unsigned n) {
+        for(unsigned i=0;i<n;) {
+            const auto va=address+uint64_t(i)*4096;const auto span=leafSpan(va,n-i);
+            volatile uint64_t *entry=nullptr;unsigned level=0;auto s=locate(va,false,entry,level);
+            if(s!=OK || !entry || level!=3)return Failed;
+            for(unsigned j=0;j<span;++j){entry[j]=0;--mapped;}
+            i+=span;
+        }
+        return OK;
+    }
+public:
     Status destroy() {
         ++epoch;
         if (!count) {first=end=0;firstLevel=paBits=inputBits=0;return OK;}
