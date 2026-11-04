@@ -113,7 +113,10 @@ IOReturn QcomGPUPlatform::acquire() {
 }
 bool QcomGPUPlatform::healthy() {
     if(!fLock)return false;
-    IOLockLock(fLock);const bool ok=fReady && validate()==kIOReturnSuccess;IOLockUnlock(fLock);return ok;
+    // Acquisition validates the acknowledged hardware state and pins it until
+    // release. Controller mutators reject changes while these leases are held;
+    // mapper readiness must not repeat RPM/SPMI register surveys for every map.
+    IOLockLock(fLock);const bool ok=fReady && !fFault;IOLockUnlock(fLock);return ok;
 }
 bool QcomGPUPlatform::release() {
     if(!fLock)return !fFault && !fReady;
