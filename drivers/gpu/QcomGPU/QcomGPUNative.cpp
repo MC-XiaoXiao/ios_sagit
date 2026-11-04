@@ -1241,7 +1241,7 @@ IOReturn QcomGPU::nativeQuery(IOGPUDeviceUserClient *client, UInt32 selector, IO
     }
     return result;
 }
-IOReturn QcomGPU::nativeQueryAction(OSObject *owner, void *client, void *selector, void *arguments, void *scheduled)
+__attribute__((minsize)) IOReturn QcomGPU::nativeQueryAction(OSObject *owner, void *client, void *selector, void *arguments, void *scheduled)
 {
     auto *gpu = static_cast<QcomGPU *>(owner);
     auto *connection = OSDynamicCast(QcomGPUDeviceUserClient, static_cast<IOGPUDeviceUserClient *>(client));
@@ -1350,24 +1350,41 @@ QcomGPUWorkQueue *QcomGPU::createNativeWorkQueue(QcomGPUCommandQueue *context)
     if(queue && !queue->initWithGPU(this,context,GPU::MaxJobs)){queue->release();return nullptr;}
     return queue;
 }
-IOBufferMemoryDescriptor *QcomGPU::createBufferMemoryDescriptor(task_t task, IOOptionBits options,
+__attribute__((minsize)) IOBufferMemoryDescriptor *QcomGPU::createBufferMemoryDescriptor(task_t task, IOOptionBits options,
     vm_size_t bytes, vm_size_t alignment)
 {
     if (!bytes || bytes > GPU::MaxBufferBytes) return nullptr;
     // MapperNone overlaps kIOMapCacheMask in Buffer MD allocation options.
     // DMA always uses an explicit device mapper; do not OR the two modes.
     options = (options & ~kIOMapCacheMask) | kIOMapWriteCombineCache;
+    const bool trace=fMetalTiming!=nullptr;
+    uint64_t marks[5];
+    if(trace)marks[0]=mach_absolute_time();
     auto *memory = IOBufferMemoryDescriptor::inTaskWithOptions(task, options, bytes, alignment);
+    if(trace)marks[1]=mach_absolute_time();
     if (!memory) return nullptr;
     // Pageable Buffer MDs allocated in a user task can return a user VA from
     // getBytesNoCopy(). Clear through a kernel mapping, never dereference that
     // user pointer under PAN or pass it to a kernel bzero.
     auto *mapping = memory->createMappingInTask(kernel_task, 0, kIOMapAnywhere, 0, 0);
+    if(trace)marks[2]=mach_absolute_time();
     if (!mapping || !mapping->getVirtualAddress()) {
         if (mapping) mapping->release(); memory->release(); return nullptr;
     }
     bzero(reinterpret_cast<void *>(mapping->getVirtualAddress()), bytes);
+    if(trace)marks[3]=mach_absolute_time();
     mapping->release();
+    if(trace) {
+        marks[4]=mach_absolute_time();
+        GPU::MetalTiming::Record record{};record.stage=GPU::MetalTiming::KernelAllocation;
+        record.begin=marks[0];record.end=marks[4];
+        record.identity=uint64_t(bytes)|(uint64_t(options)<<32);
+        record.detail=uint32_t(marks[1]-marks[0])|(uint64_t(uint32_t(marks[2]-marks[1]))<<32);
+        record.argument=uint32_t(marks[3]-marks[2])|(uint64_t(uint32_t(marks[4]-marks[3]))<<32);
+        // Family holds fGate. PID joins this span to the user API call;
+        // compositor classification is not inferred by this hook.
+        recordMetalTiming(record,proc_selfpid(),false);
+    }
     return memory;
 }
 IOReturn QcomGPU::nativeOpenAction(OSObject *owner, void *task, void *token, void *type, void *out)

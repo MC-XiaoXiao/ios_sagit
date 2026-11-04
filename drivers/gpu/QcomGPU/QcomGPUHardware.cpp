@@ -259,8 +259,8 @@ void QcomGPU::observePerformanceClocks()
         mach_absolute_time(),fNativeFramebufferBytes,fNativeFramebufferPrimitives,fCompositorFramebufferBytes,fCompositorFramebufferPrimitives,
         fNativeFramebufferUncroppedBytes,fCompositorFramebufferUncroppedBytes);
 }
-IOReturn QcomGPU::recordMetalTiming(const GPU::MetalTiming::Record &r,uint32_t pid,bool compositor) {
-    if(r.version!=GPU::MetalTiming::Version || r.stage<GPU::MetalTiming::Library || r.stage>GPU::MetalTiming::RenderEnd || r.end<r.begin)return kIOReturnBadArgument;
+__attribute__((minsize)) IOReturn QcomGPU::recordMetalTiming(const GPU::MetalTiming::Record &r,uint32_t pid,bool compositor) {
+    if(r.version!=GPU::MetalTiming::Version || r.stage<GPU::MetalTiming::Library || r.stage>GPU::MetalTiming::KernelAllocation || r.end<r.begin)return kIOReturnBadArgument;
     if(!fMetalTiming) {
         fMetalTiming=OSData::withCapacity(sizeof(GPU::MetalTiming::History));
         if(!fMetalTiming || !fMetalTiming->appendBytes(nullptr,sizeof(GPU::MetalTiming::History)))return kIOReturnNoMemory;
