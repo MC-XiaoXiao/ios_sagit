@@ -69,8 +69,10 @@ public:
     uint32_t size() const { return count; }
     GPU::Result packet(uint32_t opcode, const uint32_t *data, uint32_t n) {
         if (n > 0x3fff || n+1 > available()) return GPU::Result::NoResources;
-        words[count++] = packet7(opcode,n);
-        for (uint32_t i=0;i<n;++i) words[count++] = data[i];
+        auto *out=words+count;
+        out[0]=packet7(opcode,n);
+        for(uint32_t i=0;i<n;++i)out[i+1]=data[i];
+        count+=n+1;
         return GPU::Result::Success;
     }
     GPU::Result packetData(uint32_t opcode,const uint32_t *prefix,uint32_t prefixWords,
@@ -79,22 +81,27 @@ public:
         // words. Copy both into the IB without a shader-sized stack buffer.
         if((prefixWords && !prefix) || (dataWords && !data) || prefixWords>0x3fff ||
             dataWords>0x3fff-prefixWords || prefixWords+dataWords+1>available())return GPU::Result::NoResources;
-        words[count++]=packet7(opcode,prefixWords+dataWords);
-        for(uint32_t i=0;i<prefixWords;++i)words[count++]=prefix[i];
-        for(uint32_t i=0;i<dataWords;++i)words[count++]=data[i];
+        auto *out=words+count;
+        out[0]=packet7(opcode,prefixWords+dataWords);
+        for(uint32_t i=0;i<prefixWords;++i)out[i+1]=prefix[i];
+        for(uint32_t i=0;i<dataWords;++i)out[prefixWords+i+1]=data[i];
+        count+=prefixWords+dataWords+1;
         return GPU::Result::Success;
     }
     GPU::Result reg(uint32_t address, uint32_t value) {
         if (address > 0x3ffff || available() < 2) return GPU::Result::NoResources;
-        words[count++] = 0x40000000 | 1 | (parity(1)<<7) | (address<<8) | (parity(address)<<27);
-        words[count++] = value; return GPU::Result::Success;
+        auto *out=words+count;
+        out[0]=0x40000000 | 1 | (parity(1)<<7) | (address<<8) | (parity(address)<<27);
+        out[1]=value;count+=2;return GPU::Result::Success;
     }
     GPU::Result regs(uint32_t address, const uint32_t *values, uint32_t n) {
         // A5xx Type4 writes consecutive DWORD register indices in order.
         if (!values || !n || n >= 0x7f || address > 0x40000-n || n+1 > available())
             return GPU::Result::NoResources;
-        words[count++] = 0x40000000 | n | (parity(n)<<7) | (address<<8) | (parity(address)<<27);
-        for (uint32_t i=0;i<n;++i) words[count++] = values[i];
+        auto *out=words+count;
+        out[0]=0x40000000 | n | (parity(n)<<7) | (address<<8) | (parity(address)<<27);
+        for(uint32_t i=0;i<n;++i)out[i+1]=values[i];
+        count+=n+1;
         return GPU::Result::Success;
     }
     GPU::Result data(const uint32_t *source, uint32_t n, uint32_t &offset,uint32_t alignment=32) {
@@ -108,9 +115,11 @@ public:
         if ((address & 3) || (bytes & 3) || !deviceRange(address, bytes)) return GPU::Result::Invalid;
         uint32_t n = bytes / 4;
         if (n > 0x3ffd || n + 3 > available()) return GPU::Result::NoResources;
-        words[count++] = packet7(0x3d, n + 2); // CP_MEM_WRITE
-        words[count++] = uint32_t(address); words[count++] = uint32_t(address >> 32);
-        for (uint32_t i = 0; i < n; ++i) words[count++] = value;
+        auto *out=words+count;
+        out[0]=packet7(0x3d,n+2); // CP_MEM_WRITE
+        out[1]=uint32_t(address);out[2]=uint32_t(address>>32);
+        for(uint32_t i=0;i<n;++i)out[i+3]=value;
+        count+=n+3;
         return GPU::Result::Success;
     }
     GPU::Result barrier() {
@@ -125,11 +134,13 @@ public:
         // 32-bit mode, wait for earlier CP writes before each load/store.
         uint32_t n = bytes / 4;
         if (n > available() / 6) return GPU::Result::NoResources;
+        auto *out=words+count;
         for (uint32_t i = 0; i < n; ++i, source += 4, destination += 4) {
-            words[count++] = packet7(0x73, 5); words[count++] = 1u << 30;
-            words[count++] = uint32_t(destination); words[count++] = uint32_t(destination >> 32);
-            words[count++] = uint32_t(source); words[count++] = uint32_t(source >> 32);
+            out[0]=packet7(0x73,5);out[1]=1u<<30;
+            out[2]=uint32_t(destination);out[3]=uint32_t(destination>>32);
+            out[4]=uint32_t(source);out[5]=uint32_t(source>>32);out+=6;
         }
+        count+=n*6;
         return GPU::Result::Success;
     }
     GPU::Result pageTable(uint64_t ttbr) {
