@@ -8,6 +8,8 @@
 class QcomGPUBuffer : public OSObject {
     OSDeclareDefaultStructors(QcomGPUBuffer);
     IOMemoryDescriptor *fMemory = nullptr;
+    // Submission gate serializes lazy mapping; use the descriptor cache mode.
+    mutable IOMemoryMap *fReadMap = nullptr;
     void *fBytes = nullptr;
     IODMACommand *fDMA = nullptr;
     IOMapper *fMapper = nullptr;

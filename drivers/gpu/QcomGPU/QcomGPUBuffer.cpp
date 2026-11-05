@@ -138,11 +138,16 @@ bool QcomGPUBuffer::overlapsRanges(const QcomGPUBuffer *other,GPU::StridedRange 
     if(a==b || (a->fMemory && a->fMemory==b->fMemory))return GPU::stridedOverlap(range,otherRange);
     return GPU::backingOverlap(a->fPages,a->fPageCount,range,b->fPages,b->fPageCount,otherRange);
 }
-bool QcomGPUBuffer::copyBytes(uint64_t offset, void *destination, uint64_t bytes) const
+__attribute__((minsize)) bool QcomGPUBuffer::copyBytes(uint64_t offset, void *destination, uint64_t bytes) const
 {
     if (fParent) return GPU::range(length,offset,bytes) && fParent->copyBytes(fOffset+offset,destination,bytes);
-    return fMemory && destination && bytes && offset <= length && bytes <= length-offset &&
-        fMemory->readBytes(offset,destination,bytes) == bytes;
+    if (!fMemory || !destination || !bytes || offset>length || bytes>length-offset) return false;
+    // This backing is already prepared for DMA. Reuse a read-only CPU mapping
+    // instead of walking and copying physical segments for every index draw.
+    if (!fReadMap) fReadMap=fMemory->map(kIOMapReadOnly | kIOMapDefaultCache);
+    if (!fReadMap) return false;
+    memcpy(destination,reinterpret_cast<const UInt8 *>(fReadMap->getVirtualAddress())+offset,bytes);
+    return true;
 }
 bool QcomGPUBuffer::physicalPage(unsigned index,uint64_t &physical) const
 {
@@ -181,6 +186,7 @@ void QcomGPUBuffer::free()
         }
         OSSafeReleaseNULL(fDMA);
     }
+    OSSafeReleaseNULL(fReadMap);
     if (fMemory && fPrepared && fMemory->complete()!=kIOReturnSuccess) {
         IOLog("QcomGPU: memory completion failed; descriptor retained\n");return;
     }
