@@ -260,7 +260,7 @@ void QcomGPU::observePerformanceClocks()
         fNativeFramebufferUncroppedBytes,fCompositorFramebufferUncroppedBytes);
 }
 __attribute__((minsize)) IOReturn QcomGPU::recordMetalTiming(const GPU::MetalTiming::Record &r,uint32_t pid,bool compositor) {
-    if(r.version!=GPU::MetalTiming::Version || r.stage<GPU::MetalTiming::Library || r.stage>GPU::MetalTiming::KernelMapping || r.end<r.begin)return kIOReturnBadArgument;
+    if(r.version!=GPU::MetalTiming::Version || r.stage<GPU::MetalTiming::Library || r.stage>GPU::MetalTiming::KernelIndexSnapshot || r.end<r.begin)return kIOReturnBadArgument;
     if(!fMetalTiming) {
         fMetalTiming=OSData::withCapacity(sizeof(GPU::MetalTiming::History));
         if(!fMetalTiming || !fMetalTiming->appendBytes(nullptr,sizeof(GPU::MetalTiming::History)))return kIOReturnNoMemory;

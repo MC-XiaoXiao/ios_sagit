@@ -1497,6 +1497,19 @@ QcomGPUBuffer *QcomGPU::mapNativeMemory(IOMemoryDescriptor *memory,bool shared)
     }
     return buffer;
 }
+static __attribute__((noinline,minsize)) bool snapshotIndices(QcomGPUBuffer *buffer,
+    const GPU::Shader::Draw &draw,void *cached,void *destination,uint64_t &elements,
+    GPU::MetalTiming::Record &timing)
+{
+    const auto begin=mach_absolute_time();
+    const bool copied=buffer->copyBytes(draw.indices.offset,cached,draw.indices.bytes);
+    const auto readEnd=mach_absolute_time();
+    const bool valid=copied && GPU::Shader::indexFootprint(draw,cached,elements);
+    const auto scanEnd=mach_absolute_time();
+    if(valid)memcpy(destination,cached,draw.indices.bytes);
+    timing.detail=uint64_t(uint32_t(readEnd-begin)) | (uint64_t(uint32_t(scanEnd-readEnd))<<32);
+    return valid;
+}
 IOReturn QcomGPU::submitNative(QcomGPUCommandQueue *queue, IOGPUDevice *device,
     const GPU::Native::SubmitArgs &args,QcomGPUNativeSubmission **scheduled)
 {
@@ -2106,10 +2119,15 @@ IOReturn QcomGPU::submitNative(QcomGPUCommandQueue *queue, IOGPUDevice *device,
                 const auto indexSnapshotBegin=mach_absolute_time();
                 auto *indexCopy=static_cast<UInt8 *>(job.indices->bytes())+indexOffsets[i];
                 auto *cachedIndices=static_cast<UInt8 *>(const_cast<void *>(snapshot.indices->getBytesNoCopy()))+indexOffsets[i];
-                const bool indexValid=indexBuffer->copyBytes(d.indices.offset,cachedIndices,d.indices.bytes) &&
-                    GPU::Shader::indexFootprint(d,cachedIndices,elements);
-                if(indexValid)memcpy(indexCopy,cachedIndices,d.indices.bytes);
+                GPU::MetalTiming::Record indexTiming{};
+                const bool indexValid=snapshotIndices(indexBuffer,d,cachedIndices,indexCopy,elements,indexTiming);
                 const auto indexSnapshotEnd=mach_absolute_time();job.indexSnapshotTicks+=indexSnapshotEnd-indexSnapshotBegin;
+                if(fMetalTiming) {
+                    indexTiming.stage=GPU::MetalTiming::KernelIndexSnapshot;
+                    indexTiming.begin=indexSnapshotBegin;indexTiming.end=indexSnapshotEnd;
+                    indexTiming.identity=d.indices.bytes;indexTiming.argument=i;
+                    recordMetalTiming(indexTiming,proc_selfpid(),false);
+                }
                 trace.sample(GPU::Diagnostics::IndexSnapshot,indexSnapshotBegin,indexSnapshotEnd);
                 if (!indexValid) {
                     result = kIOReturnBadArgument; break;

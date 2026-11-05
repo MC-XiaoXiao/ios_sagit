@@ -3,7 +3,7 @@
 #include <stdint.h>
 namespace GPU {namespace MetalTiming {
 constexpr uint32_t Version=1,ReportSelector=0x1005,CopySelector=0x1006,Capacity=4096;
-enum Stage : uint32_t { Library=1,Function,RenderPipeline,ComputePipeline,CompilerLock,AIRInspect,AIRLower,Backend,Commit,QueueRun,ProgramRegister,Present,PresentAtTime,PresentAfterDuration,PresentOptions,RenderEncoder,RenderEncoding,RenderEnd,KernelAllocation,KernelMapping,Preparation=RenderEncoder };
+enum Stage : uint32_t { Library=1,Function,RenderPipeline,ComputePipeline,CompilerLock,AIRInspect,AIRLower,Backend,Commit,QueueRun,ProgramRegister,Present,PresentAtTime,PresentAfterDuration,PresentOptions,RenderEncoder,RenderEncoding,RenderEnd,KernelAllocation,KernelMapping,KernelIndexSnapshot,Preparation=RenderEncoder };
 // QueueRun detail: four16-bit counts (batch attempts, index boundaries,
 // other operation/dependency boundaries, capacity boundaries). argument:
 // full batches[0:15], private-clear/client-index pairs[16:31], maximum batch resources[32:63].
@@ -29,6 +29,10 @@ enum PreparationKind : uint32_t { Encoder=0,ClientBufferImport,BufferAllocation,
 // physical-page index ticks[0:31], retained-leaf verification ticks[32:63].
 // Four packed unsigned32 durations are subsets of begin/end, which also
 // include descriptor layout checks, object creation and readiness checks.
+// KernelIndexSnapshot (stage21): one indexed draw. identity is index bytes;
+// argument is the operation ordinal. detail packs source-read ticks[0:31]
+// and cached validation ticks[32:63]. begin/end enclose reading, validation
+// and publication to the GPU snapshot. Failed validation is also recorded.
 struct Record {uint32_t version=Version,stage=0;uint64_t begin=0,end=0,identity=0,detail=0,argument=0;};
 struct Sample {Record record;uint64_t received=0;uint32_t pid=0,compositor=0;};
 struct History {
