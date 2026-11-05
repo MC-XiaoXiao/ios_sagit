@@ -572,8 +572,9 @@ IOReturn QcomGPUMapper::iovmMapMemory(IOMemoryDescriptor *memory,uint64_t offset
     if(!first)return kIOReturnBadArgument;
     unsigned pageOffset=first&4095;PhysicalSource source{memory,list,offset,length,pageOffset};auto &s=*fState;
     IOLockLock(s.lock);Status status=NotReady;State::Mapping *slot=nullptr;
-    if(s.ready && !s.fault){status=s.check();if(status!=OK)s.fault=true;}
-    if(s.ready && !s.fault && status==OK){
+    // mapBatched commits through State::sync: one full hardware audit before
+    // TLBSYNC and before publishing the IOVA. Failed commits retain the lease.
+    if(s.ready && !s.fault){
         for(auto &m:s.mappings)if(!m.memory){slot=&m;break;}
         State::Ledger::Record *record=nullptr;
         unsigned bits=spec && spec->numAddressBits && spec->numAddressBits<s.contract.inputBits?spec->numAddressBits:s.contract.inputBits;
@@ -593,7 +594,9 @@ IOReturn QcomGPUMapper::iovmUnmapMemory(IOMemoryDescriptor *memory,IODMACommand 
     State::Mapping *found=nullptr;for(auto &m:s.mappings)if(m.memory==memory && m.command==command && m.lease.address==address && m.lease.length==bytes){found=&m;break;}
     Status status=Invalid;
     if(found){
-        status=s.fault?Stale:s.check();if(status!=OK)s.fault=true;
+        // unmapBatched keeps the full audit at State::sync before TLBSYNC.
+        // No lease or descriptor is released unless that commit succeeds.
+        status=s.fault?Stale:OK;
         if(status==OK){status=s.ledger.beginUnmap(found->lease.identity,reinterpret_cast<uintptr_t>(memory),reinterpret_cast<uintptr_t>(command),address,bytes);
             if(status==OK){status=s.tables.unmapBatched(address&~4095ULL,unsigned(bytes/4096));status=s.ledger.finishUnmap(found->lease.identity,status);}}
         if(status==OK){*found={};command->release();memory->release();}else{s.ledger.quarantine(found->lease.identity);s.fault=true;}
