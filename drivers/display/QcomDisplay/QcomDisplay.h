@@ -91,6 +91,7 @@ private:
     void recordLease(Display::LeasePhase,void *request=nullptr);
     static IOReturn leaseHistoryAction(OSObject *,void *,void *,void *,void *);
     bool scanoutCaptureEnabled, nativeTraceEnabled;
+    bool scanoutCapturePending=false;
     bool nativeStarted, resourcesReady, opened, panelOpened;
     bool pmStarted;
     bool interruptAdded, timerAdded, gateAdded, irqEnabled;
@@ -137,7 +138,7 @@ private:
     void preparePendingSwap();
     void finishScanout(bool displayed);
     bool clearScanout(uint64_t offset);
-    IOReturn captureScanoutGated();
+    IOReturn captureScanoutGated(bool completedTransfer=false);
     static IOReturn captureScanoutAction(OSObject *, void *, void *, void *, void *);
     void releaseResources();
     void stopPowerManagement();

@@ -1544,7 +1544,15 @@ static int captureScanout(const char *outputPrefix, bool stream = false,const ch
     }
     status = IORegistryEntrySetCFProperties(service, (__bridge CFTypeRef)@{@"DisplayScanoutCapture": @YES});
     printf("SCANOUT request_result=0x%x\n", status);
-    CFTypeRef property = status ? nullptr : IORegistryEntryCreateCFProperty(service, CFSTR("DisplayScanoutSnapshot"), nullptr, 0);
+    // Command-mode capture is published by the next PP_DONE, before the
+    // display releases that frame's IOSurface read fence. Never read an old
+    // front buffer after ownership has returned to a producer.
+    CFTypeRef property=nullptr;
+    for(unsigned attempt=0;!status && attempt<40;++attempt) {
+        property=IORegistryEntryCreateCFProperty(service,CFSTR("DisplayScanoutSnapshot"),nullptr,0);
+        if(property)break;
+        usleep(50000);
+    }
     IOObjectRelease(service);
     NSDictionary *snapshot = property && CFGetTypeID(property) == CFDictionaryGetTypeID() ? (__bridge NSDictionary *)property : nil;
     NSData *pixels = [snapshot[@"Pixels"] isKindOfClass:[NSData class]] ? snapshot[@"Pixels"] : nil;
@@ -1577,12 +1585,13 @@ static int captureScanout(const char *outputPrefix, bool stream = false,const ch
             (unsigned long long)[snapshot[@"SourceAddressAfter"] unsignedIntValue], [snapshot[@"HardwareVBLCount"] unsignedLongLongValue],
             prefix.UTF8String, error ? error.description.UTF8String : "none");
         if (stream) {
-            printf("SCANOUT_TRANSPORT valid=%u direct=%u mapper_available=%u direct_frames=%llu quarantined=%u surface=%u mapper_capture=%u\n",
+            printf("SCANOUT_TRANSPORT valid=%u direct=%u mapper_available=%u direct_frames=%llu quarantined=%u surface=%u mapper_capture=%u read_lease=%u\n",
                 snapshot[@"DirectScanout"] != nil, [snapshot[@"DirectScanout"] unsignedIntValue],
                 [snapshot[@"DirectScanoutMapperAvailable"] unsignedIntValue],
                 [snapshot[@"DirectScanoutFrames"] unsignedLongLongValue],
                 [snapshot[@"DirectScanoutQuarantined"] unsignedIntValue], [snapshot[@"SurfaceID"] unsignedIntValue],
-                [snapshot[@"MapperCaptureStatus"] unsignedIntValue]);
+                [snapshot[@"MapperCaptureStatus"] unsignedIntValue],
+                [snapshot[@"CompletedTransferReadLease"] unsignedIntValue]);
             printf("SCANOUT_STATE completed=%u displayed=%u pending=%u active=%u queued=%u\n",
                 [snapshot[@"NativeLastCompletedSwap"] unsignedIntValue], [snapshot[@"NativeLastDisplayedSwap"] unsignedIntValue],
                 [snapshot[@"SwapPending"] unsignedIntValue], [snapshot[@"NativeActiveRequestPresent"] unsignedIntValue],
@@ -2510,7 +2519,7 @@ static int setupCycles(unsigned count,const char *prefix) {
     }
     printf("SETUP_CYCLES_END count=%u absolute=%llu\n",count,mach_absolute_time());return 0;
 }
-static const char displayUsage[] = "displayctl timeline-binary | timeline | sample-display-state SECONDS | hold-display-on SECONDS | lease-history | frame-stats [raw] | wake-ui | display-on | display-off | backlight | brightness 0..4095 | native-brightness [NITS] | brightness-path | edr-state | gpu-state | setup-cycles COUNT driver [setup-NAME] | setup-button home|power | logical-image /private/var/tmp/setup-NAME.png | diagnostic-file /private/var/tmp/setup-NAME.txt | diagnostic-image /private/var/tmp/setup-NAME.png | scanout|validate-scanout|validate-window|validate-retirement /private/var/tmp/PREFIX | stacks-pid PID | scanout-live | scanout-samples COUNT INTERVAL_MS | native-exception-window | registry | framebuffer | swap-test | swap-gpu | displays | displays-system | display-link | progress-ui | layer-test | layer-animation | identity | display-identities | display-apis | render-info | display-state | prepare-executable | bootstrap | screen-info | device-identity | invalidate-device-identity-cache | ui-scene | keybag-state | invalidate-gestalt-cache | tasks | stacks | stacks-all | jobs | containers | initialize-persona | reboot\n";
+static const char displayUsage[] = "displayctl timeline-binary | timeline | sample-display-state SECONDS | hold-display-on SECONDS | lease-history | frame-stats [raw] | wake-ui | display-on | display-off | backlight | brightness 0..4095 | native-brightness [NITS] | brightness-path | edr-state | gpu-state | setup-cycles COUNT driver [setup-NAME] | setup-button home|power | logical-image /private/var/tmp/setup-NAME.png | scanout-image /private/var/tmp/setup-NAME.png | diagnostic-file /private/var/tmp/setup-NAME.txt | diagnostic-image /private/var/tmp/setup-NAME.png | scanout|validate-scanout|validate-window|validate-retirement /private/var/tmp/PREFIX | stacks-pid PID | scanout-live | scanout-samples COUNT INTERVAL_MS | native-exception-window | registry | framebuffer | swap-test | swap-gpu | displays | displays-system | display-link | progress-ui | layer-test | layer-animation | identity | display-identities | display-apis | render-info | display-state | prepare-executable | bootstrap | screen-info | device-identity | invalidate-device-identity-cache | ui-scene | keybag-state | invalidate-gestalt-cache | tasks | stacks | stacks-all | jobs | containers | initialize-persona | reboot\n";
 
 int main(int argc, char **argv) {
     setbuf(stdout, nullptr);
@@ -2542,6 +2551,7 @@ int main(int argc, char **argv) {
             return sampleScanout(unsigned(count),unsigned(interval));
         }
         if (argc == 3 && !strcmp(argv[1], "scanout")) return captureScanout(argv[2]);
+        if (argc == 3 && !strcmp(argv[1], "scanout-image")) return captureScanout(argv[2],true,argv[2]);
         if (argc == 3 && !strcmp(argv[1], "validate-scanout")) return validateScanout(argv[2]);
         if (argc == 3 && !strcmp(argv[1], "validate-window")) return validateWindow(argv[2]);
         if (argc == 3 && !strcmp(argv[1], "validate-retirement")) return validateScanout(argv[2], true);

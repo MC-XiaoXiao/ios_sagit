@@ -443,7 +443,6 @@ IOReturn QcomDisplay::setProperties(OSObject *object) {
             reinterpret_cast<void *>(uintptr_t(value->unsigned32BitValue()))) : kIOReturnNotReady;
     }
     if (!properties || !properties->getObject("DisplayScanoutCapture")) return super::setProperties(object);
-    if (!scanoutCaptureEnabled) return kIOReturnUnsupported;
     if (properties->getCount() != 1 || properties->getObject("DisplayScanoutCapture") != kOSBooleanTrue)
         return kIOReturnBadArgument;
     if (IOUserClient::clientHasPrivilege(current_task(), kIOClientPrivilegeAdministrator) != kIOReturnSuccess)
@@ -452,7 +451,15 @@ IOReturn QcomDisplay::setProperties(OSObject *object) {
     return gate->runAction(captureScanoutAction);
 }
 IOReturn QcomDisplay::captureScanoutAction(OSObject *owner, void *, void *, void *, void *) {
-    return static_cast<QcomDisplay *>(owner)->captureScanoutGated();
+    auto *self=static_cast<QcomDisplay *>(owner);
+    if(self->commandSingleTransfer) {
+        // A completed command-mode front can already belong to a producer.
+        // Arm one copy at PP_DONE while the next frame's read fence is held.
+        self->removeProperty("DisplayScanoutSnapshot");
+        self->scanoutCapturePending=true;
+        return kIOReturnSuccess;
+    }
+    return self->captureScanoutGated();
 }
 IOReturn QcomDisplay::swapStatisticsAction(OSObject *owner,void *,void *,void *,void *) {
     auto *self=static_cast<QcomDisplay *>(owner);
@@ -590,22 +597,23 @@ IOReturn QcomDisplay::leaseHistoryAction(OSObject *owner,void *,void *,void *,vo
     if(ok)ok=self->setProperty("DisplayLeaseHistory",data);
     data->release();return ok?kIOReturnSuccess:kIOReturnNoMemory;
 }
-IOReturn QcomDisplay::captureScanoutGated() {
+IOReturn QcomDisplay::captureScanoutGated(bool completedTransfer) {
     // Read the retained mapping selected by the actual source register. A
     // direct front must be stable; its IOVA is never treated as a physical PA.
     // This diagnostic never writes pixels, routing or queue state.
-    if (!scanoutCaptureEnabled || !resourcesReady || !scanoutMap || !irqEnabled) return kIOReturnNotReady;
+    if (!resourcesReady || !scanoutMap || !irqEnabled) return kIOReturnNotReady;
     uint32_t source = contract.source == 0 ? 0x4000 : 0x24000;
     uint32_t address = regs.read(source + 0x14);
     uint32_t sourceSize = regs.read(source), outputSize = regs.read(source + 0x0c);
     uint32_t stride = regs.read(source + 0x24) & 0xffff;
     uint32_t format = regs.read(source + 0x30), unpack = regs.read(source + 0x34), operation = regs.read(source + 0x38);
     uint64_t bytes = uint64_t(stride) * mode.height;
-    bool mapped = frontSurface && frontSurface->matches(address, stride);
-    if ((frontSurface || stagedSurface) && (swapPending || stagedExposed)) return kIOReturnBusy;
+    auto *selected=completedTransfer?stagedSurface:frontSurface;
+    bool mapped = selected && selected->matches(address, stride);
+    if (!completedTransfer && (frontSurface || stagedSurface) && (swapPending || stagedExposed)) return kIOReturnBusy;
     // The panel now owns the completed raster. Its former IOSurface can have
     // been reused by a producer, so reading that buffer is not a screenshot.
-    if (mapped && commandSingleTransfer) return kIOReturnNotReady;
+    if (mapped && commandSingleTransfer && !completedTransfer) return kIOReturnNotReady;
     if (sourceSize != (mode.width | mode.height << 16) || outputSize != sourceSize ||
             !Display::linearBGRA(format, unpack, operation) || !bytes || bytes > 16 * 1024 * 1024) return kIOReturnUnsupported;
     uint64_t offset = 0;
@@ -621,7 +629,7 @@ IOReturn QcomDisplay::captureScanoutGated() {
     uint32_t mapperCapture = 0;
     displayProperty32(getProvider(), Display::MMU::StatusProperty, mapperCapture);
     __asm__ volatile("dsb osh" ::: "memory");
-    auto pixels = mapped ? frontSurface->copyPixels() :
+    auto pixels = mapped ? selected->copyPixels() :
         OSData::withBytes(reinterpret_cast<const uint8_t *>(scanoutMap->getVirtualAddress()) + offset, unsigned(bytes));
     uint32_t addressAfter = regs.read(source + 0x14), flushAfter = regs.read(0x1018);
     bool ok = pixels && snapshot->setObject("Pixels", pixels) &&
@@ -636,7 +644,8 @@ IOReturn QcomDisplay::captureScanoutGated() {
         number(snapshot, "DirectScanoutMapperAvailable", directReady, 32) &&
         number(snapshot, "DirectScanoutQuarantined", directQuarantined, 32) &&
         number(snapshot, "MapperCaptureStatus", mapperCapture, 32) &&
-        number(snapshot, "SurfaceID", mapped ? frontSurface->surface()->nativeID() : 0, 32) &&
+        number(snapshot, "SurfaceID", mapped ? selected->surface()->nativeID() : 0, 32) &&
+        number(snapshot, "CompletedTransferReadLease", completedTransfer && mapped, 32) &&
         number(snapshot, "Timestamp", timestamp) &&
         number(snapshot, "HardwareVBLCount", frames) && number(snapshot, "SourcePipe", contract.source, 32) &&
         number(snapshot, "SourceFormat", format, 32) && number(snapshot, "SourceUnpack", unpack, 32) &&
@@ -1292,6 +1301,13 @@ bool QcomDisplay::retireCommandRead(void *request) {
         // existing error instead of converting a cancelled read to success.
         const auto access=fence->nativeAccessObservation(false);
         if (access.state==GPU::Native::SurfaceAccessState::Failed) return false;
+        if(scanoutCapturePending && !fence->nativeCompleted()) {
+            // transfer.idle() proved PP_DONE and drained DMA above. The
+            // producer remains excluded until this very read fence signals.
+            scanoutCapturePending=false;
+            auto capture=captureScanoutGated(true);
+            setProperty("DisplayScanoutCaptureResult",uint32_t(capture),32);
+        }
         const auto result=fence->nativeCompleted()?kIOReturnSuccess:QcomIOFenceSignal(fence,kIOReturnSuccess);
         if (result!=kIOReturnSuccess) {
             IOLog("QcomDisplay: completed transfer read retirement failed layer=%u result=%x\n",layer,result);
