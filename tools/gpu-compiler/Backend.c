@@ -1006,7 +1006,13 @@ static bool compile_variant(struct qgpu_prepared_shader *prepared, unsigned kind
         nir_validate_shader(nir,"after zero-weight texture contributions");
     }
     if(kind==2 && qgpu_fold_packed_integers(nir))NIR_PASS_V(nir,nir_opt_dce);
-    shader=ir3_shader_from_nir(compiler,nir,&(struct ir3_shader_options){.num_reserved_user_consts=qgpu_memory_constants(description)/4},NULL);
+    // A zero-initialized real_wavesize means SINGLE_ONLY, not automatic.
+    // Let IR3 choose the A540 fragment wave from register/branch pressure.
+    // Keep the existing API subgroup lowering and other stages unchanged.
+    shader=ir3_shader_from_nir(compiler,nir,&(struct ir3_shader_options){
+        .num_reserved_user_consts=qgpu_memory_constants(description)/4,
+        .api_wavesize=IR3_SINGLE_ONLY,
+        .real_wavesize=kind==2?IR3_SINGLE_OR_DOUBLE:IR3_SINGLE_ONLY},NULL);
     if (!shader) goto done;
     nir=NULL; // shader owns it now
 variant:
@@ -1031,7 +1037,10 @@ variant:
     QGPUProgramDescription *p=description;
     p->stage=kind;p->codeWords=v->info.size/4;p->instrlen=v->instrlen;p->constlen=v->constlen;
     p->fullRegs=v->info.max_reg<0?1:v->info.max_reg+1;p->halfRegs=v->info.max_half_reg+1;
-    p->branchStack=ir3_shader_branchstack_hw(v);p->threadSize=v->info.double_threadsize;p->subgroupSize=v->info.subgroup_size;
+    p->branchStack=ir3_shader_branchstack_hw(v);p->threadSize=v->info.double_threadsize;
+    // ir3_info hardcodes the a6xx 64/128 widths. A540 uses 32/64.
+    // Fragment widths have no compute dispatch/Metal execution-width effect.
+    p->subgroupSize=kind==2?compiler->threadsize_base*(p->threadSize?2:1):v->info.subgroup_size;
     p->immediateBase=c->immediates_count?c->offsets.immediate*4:0;p->immediateCount=c->immediates_count;
     p->driverBase=v->need_driver_params?c->offsets.driver_param*4:0;p->driverCount=v->need_driver_params?c->num_driver_params:0;
     p->localID=ir3_find_sysval_regid(v,SYSTEM_VALUE_LOCAL_INVOCATION_ID);p->groupID=ir3_find_sysval_regid(v,SYSTEM_VALUE_WORKGROUP_ID);
@@ -1123,6 +1132,12 @@ static int qgpu_check_msaa_reuse(void) {
         for(unsigned full=0;ok && full<(cases[i].window?2u:1u);++full) {
             QGPUProgramVariant base={0},independent={0},pairedBase={0},pairedMSAA={0};bool invariant=false;
             ok=compile_variant(&p,2,&base.info,base.code,base.immediates,false,full,error,sizeof(error),&invariant,NULL);
+            // These low-pressure fragments must reach FOUR_QUADS through
+            // IR3's normal selection, including independent MSAA/window forms.
+            if(ok && (!base.info.threadSize || base.info.subgroupSize!=64)) {
+                snprintf(error,sizeof(error),"fragment wave=%u width=%u expected FOUR_QUADS/64",
+                    base.info.threadSize,base.info.subgroupSize);ok=false;
+            }
             if(ok && invariant!=cases[i].reusable)
                 snprintf(error,sizeof(error),"reuse decision=%u expected=%u",invariant,cases[i].reusable);
             ok=ok && invariant==cases[i].reusable &&
@@ -1133,7 +1148,7 @@ static int qgpu_check_msaa_reuse(void) {
         destroy_prepared_shader(&p,2);
         if(!ok){fprintf(stderr,"MSAA reuse case %u failed: %s\n",i,error);return 0;}
     }
-    printf("MSAA reuse: exact independent output, pixel center, sample/centroid exclusions and full windows passed\n");
+    printf("MSAA reuse: FOUR_QUADS selection, exact independent output, pixel center, sample/centroid exclusions and full windows passed\n");
     return 1;
 }
 #endif
