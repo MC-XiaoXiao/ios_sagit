@@ -2462,6 +2462,25 @@ public:
         return delivered;
     }
 };
+static int enterDesktop() {
+    SetupInput input;if(!input.open())return 1;
+    // One Home wakes a locked display; a later Home opens the passcode-free
+    // lock screen. Give SpringBoard time to finish each transition.
+    for(unsigned attempt=0;attempt<2;++attempt) {
+        if(!input.pulse(true,attempt,"desktop-home"))return 1;
+        usleep(2000000);
+        uint8_t locked=0xff,passcode=0xff;
+        kern_return_t status=springBoardScreenLock(locked,passcode);
+        uint32_t reply[272]{};
+        kern_return_t front=springBoardQuerySymbol("SBFrontmostApplicationDisplayIdentifier",0x1a200)?
+            springBoardQuery(501,"com.apple.springboard.backgroundappservices",200004,reply):KERN_NOT_SUPPORTED;
+        const bool desktop=!front && reply[10]<=1 && reply[1]==44+((reply[10]+3)&~3u) && !reinterpret_cast<const char *>(reply+11)[0];
+        printf("UI_DESKTOP attempt=%u lock_result=0x%x locked=%u passcode=%u front_result=0x%x home=%u\n",attempt,status,locked,passcode,front,desktop);
+        if(status || passcode || front)return 1;
+        if(!locked && desktop)return 0;
+    }
+    return 1;
+}
 static void setupInputState(unsigned cycle,const char *phase) {
     uint8_t locked=0xff,passcode=0xff;
     kern_return_t status=springBoardScreenLock(locked,passcode);
@@ -2519,7 +2538,7 @@ static int setupCycles(unsigned count,const char *prefix) {
     }
     printf("SETUP_CYCLES_END count=%u absolute=%llu\n",count,mach_absolute_time());return 0;
 }
-static const char displayUsage[] = "displayctl timeline-binary | timeline | sample-display-state SECONDS | hold-display-on SECONDS | lease-history | frame-stats [raw] | wake-ui | display-on | display-off | backlight | brightness 0..4095 | native-brightness [NITS] | brightness-path | edr-state | gpu-state | setup-cycles COUNT driver [setup-NAME] | setup-button home|power | logical-image /private/var/tmp/setup-NAME.png | scanout-image /private/var/tmp/setup-NAME.png | diagnostic-file /private/var/tmp/setup-NAME.txt | diagnostic-image /private/var/tmp/setup-NAME.png | scanout|validate-scanout|validate-window|validate-retirement /private/var/tmp/PREFIX | stacks-pid PID | scanout-live | scanout-samples COUNT INTERVAL_MS | native-exception-window | registry | framebuffer | swap-test | swap-gpu | displays | displays-system | display-link | progress-ui | layer-test | layer-animation | identity | display-identities | display-apis | render-info | display-state | prepare-executable | bootstrap | screen-info | device-identity | invalidate-device-identity-cache | ui-scene | keybag-state | invalidate-gestalt-cache | tasks | stacks | stacks-all | jobs | containers | initialize-persona | reboot\n";
+static const char displayUsage[] = "displayctl timeline-binary | timeline | sample-display-state SECONDS | hold-display-on SECONDS | lease-history | frame-stats [raw] | wake-ui | display-on | display-off | backlight | brightness 0..4095 | native-brightness [NITS] | brightness-path | edr-state | gpu-state | setup-cycles COUNT driver [setup-NAME] | setup-button home|power | logical-image /private/var/tmp/setup-NAME.png | scanout-image /private/var/tmp/setup-NAME.png | diagnostic-file /private/var/tmp/setup-NAME.txt | diagnostic-image /private/var/tmp/setup-NAME.png | scanout|validate-scanout|validate-window|validate-retirement /private/var/tmp/PREFIX | stacks-pid PID | scanout-live | scanout-samples COUNT INTERVAL_MS | native-exception-window | registry | framebuffer | swap-test | swap-gpu | displays | displays-system | display-link | progress-ui | layer-test | layer-animation | identity | display-identities | display-apis | render-info | display-state | prepare-executable | bootstrap | screen-info | device-identity | invalidate-device-identity-cache | ui-scene | enter-desktop | keybag-state | invalidate-gestalt-cache | tasks | stacks | stacks-all | jobs | containers | initialize-persona | reboot\n";
 
 int main(int argc, char **argv) {
     setbuf(stdout, nullptr);
@@ -2599,6 +2618,7 @@ int main(int argc, char **argv) {
         if (!strcmp(argv[1], "device-identity")) return deviceIdentity();
         if (!strcmp(argv[1], "invalidate-device-identity-cache")) return deviceIdentity(true);
         if (!strcmp(argv[1], "keybag-state")) return boundedProbe(keybagWorker, &keybagState, &keybagResult, "KEYBAG_STATE");
+        if(!strcmp(argv[1],"enter-desktop"))return enterDesktop();
         if (!strcmp(argv[1], "ui-scene")) return boundedProbe(uiSceneWorker, &uiSceneState, &uiSceneResult, "UI_SCENE");
         if (!strcmp(argv[1], "invalidate-gestalt-cache")) return invalidateGestaltCache();
         if (!strcmp(argv[1], "framebuffer")) return boundedProbe(framebufferWorker, &framebufferState, &framebufferResult, "IOMFB");
