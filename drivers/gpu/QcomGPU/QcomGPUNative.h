@@ -124,10 +124,10 @@ public:
     GPU::Native::ResponsibleTaskInfo responsibleTasks{};
     IOGPUResource *resources[GPU::Native::Memory::ResourcesPerJob] = {};
     UInt32 resourceCount = 0;
-    UInt64 surfaceWrites = 0;
+    GPU::Native::Memory::ResourceMask surfaceWrites{};
     IOFence *surfaceFences[GPU::Native::Memory::ResourcesPerJob] = {};
     UInt32 surfaceFenceCount=0;
-    UInt64 surfaceInitiallyReady=0;
+    GPU::Native::Memory::ResourceMask surfaceInitiallyReady{};
     bool surfaceFencesFinished=false;
     IOReturn prepareSurfaceFences(UInt32 accelerator,UInt32 &deferred);
     GPU::Native::SurfaceAccessObservation surfaceAccess() const;

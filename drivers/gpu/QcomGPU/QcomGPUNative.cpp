@@ -418,7 +418,7 @@ IOReturn QcomGPUNativeSubmission::prepareSurfaceFences(UInt32 accelerator,UInt32
             auto *other=OSDynamicCast(QcomGPUResource,resources[n]);
             if(other && other->surface()==surface) {
                 if(n<i)seen=true;
-                write|=(surfaceWrites&GPU::Native::Memory::writeBit(n))!=0;
+                write|=surfaceWrites.test(n);
             }
         }
         if(seen)continue;
@@ -429,7 +429,7 @@ IOReturn QcomGPUNativeSubmission::prepareSurfaceFences(UInt32 accelerator,UInt32
             surfaceFenceReady,nullptr,0,0);
         if(!native)return kIOReturnNoMemory;
         const auto index=surfaceFenceCount++;surfaceFences[index]=native;
-        if(ready)surfaceInitiallyReady|=GPU::Native::Memory::writeBit(index);
+        if(ready)surfaceInitiallyReady.set(index);
         else ++deferred;
     }
     return kIOReturnSuccess;
@@ -440,7 +440,7 @@ GPU::Native::SurfaceAccessObservation QcomGPUNativeSubmission::surfaceAccess() c
     if(surfaceFencesFinished)return {SurfaceAccessState::Failed,UInt32(kIOReturnAborted)};
     return surfaceAccesses(surfaceFenceCount,[&](unsigned i) {
         return surfaceFences[i]?surfaceFences[i]->nativeAccessObservation(
-            (surfaceInitiallyReady&Memory::writeBit(i))!=0):SurfaceAccessObservation{SurfaceAccessState::Failed,UInt32(kIOReturnAborted)};
+            surfaceInitiallyReady.test(i)):SurfaceAccessObservation{SurfaceAccessState::Failed,UInt32(kIOReturnAborted)};
     });
 }
 bool QcomGPUNativeSubmission::finishSurfaceFences(IOReturn status)
@@ -481,7 +481,7 @@ void QcomGPUNativeSubmission::logSurfaceFenceWait(unsigned jobOffset,QcomGPUSurf
     struct Record {void *fence=nullptr,*transaction=nullptr,*callback=nullptr,*context=nullptr,*cookie=nullptr;UInt64 created=0;UInt32 accelerator=0,direction=0,status=0,completed=0,flags=0;};
     for(UInt32 i=0;i<surfaceFenceCount;++i) {
         auto *own=surfaceFences[i];
-        if(!own || (surfaceInitiallyReady&GPU::Native::Memory::writeBit(i)) || own->nativeReady())continue;
+        if(!own || surfaceInitiallyReady.test(i) || own->nativeReady())continue;
         auto *surface=pointer(own,16);if(!surface)continue;
         auto *lock=static_cast<IOLock *>(pointer(surface,80));if(!lock)continue;
         Record records[17]{};unsigned used=1,counts[2]{},more[2]{};UInt32 surfaceID=0;
@@ -1100,7 +1100,7 @@ bool QcomGPU::nativeCPUReadBlocked(const QcomGPUBuffer *buffer,UInt32 ownUses) c
         for(UInt32 n=0;n<job.bufferCount;++n) {
             const auto *pending=job.buffers[n];if(!pending)return true;
             if(job.native && n>=job.native->resourceCount)return true;
-            const bool written=!job.native || (job.native->surfaceWrites&GPU::Native::Memory::writeBit(n));
+            const bool written=!job.native || job.native->surfaceWrites.test(n);
             // synchronize() flushes the entire backing descriptor, not just
             // the index/layout span. Check its full range against GPU writes.
             const auto *pendingRoot=pending->backing();
@@ -1644,7 +1644,7 @@ IOReturn QcomGPU::submitNative(QcomGPUCommandQueue *queue, IOGPUDevice *device,
             auto *buffer=job.buffers[n];
             if(write && !buffer->gpuWritable())return nullptr;
             if(out)*out=resource;
-            if(write)ticket->surfaceWrites|=GPU::Native::Memory::writeBit(n);
+            if(write)ticket->surfaceWrites.set(n);
             return buffer;
         }
         auto *native = id ? device->copyResource(id) : nullptr;
@@ -1660,16 +1660,15 @@ IOReturn QcomGPU::submitNative(QcomGPUCommandQueue *queue, IOGPUDevice *device,
             ticket->resources[ticket->resourceCount++] = native;
             buffer->retain(); buffer->beginGPUUse(); job.buffers[job.bufferCount++] = buffer;
         } else native->release();
-        if (write) ticket->surfaceWrites|=GPU::Native::Memory::writeBit(n);
+        if (write) ticket->surfaceWrites.set(n);
         return buffer;
     };
-    UInt64 synchronizedIndexRoots=0;
+    GPU::Native::Memory::ResourceMask synchronizedIndexRoots{};
     auto synchronizeIndices=[&](const QcomGPUBuffer *buffer) {
         for(UInt32 n=0;n<job.bufferCount;++n)if(job.buffers[n]->backing()==buffer->backing()) {
-            const auto bit=GPU::Native::Memory::writeBit(n);
-            if(synchronizedIndexRoots&bit)return true;
+            if(synchronizedIndexRoots.test(n))return true;
             if(!buffer->synchronize())return false;
-            synchronizedIndexRoots|=bit;return true;
+            synchronizedIndexRoots.set(n);return true;
         }
         return false;
     };
@@ -1864,7 +1863,7 @@ IOReturn QcomGPU::submitNative(QcomGPUCommandQueue *queue, IOGPUDevice *device,
             if(pipeline.nextIndirectBuffer(allocator)!=GPU::Result::Success){result=kIOReturnNoResources;break;}
             ibAddress=pipeline.address();
         }
-        const UInt64 previousWrites=ticket->surfaceWrites;
+        const auto previousWrites=ticket->surfaceWrites;
         const auto &command = commands[i];
         if(command.opcode!=GPU::ShaderDraw)pipeline.invalidateRasterInputCache();
         auto *operation=operationRecords?&operationRecords[i]:nullptr;
@@ -1951,7 +1950,7 @@ IOReturn QcomGPU::submitNative(QcomGPUCommandQueue *queue, IOGPUDevice *device,
                 // It cannot consume an earlier shader's GPU-produced layout.
                 bool producer=false;
                 if(parameterBuffer)for(UInt32 n=0;n<ticket->resourceCount;++n)
-                    if((previousWrites&GPU::Native::Memory::writeBit(n)) &&
+                    if(previousWrites.test(n) &&
                         parameterBuffer->overlaps(job.buffers[n],parameters.offset,parameterBytes,0,job.buffers[n]->length))producer=true;
                 if(producer){result=kIOReturnBadArgument;break;}
                 if(fPipelinedAdmission && parameterBuffer && cpuReadBlocked(parameterBuffer)){result=kIOReturnBusy;break;}
@@ -2113,7 +2112,7 @@ IOReturn QcomGPU::submitNative(QcomGPUCommandQueue *queue, IOGPUDevice *device,
                 if (!synchronizeIndices(indexBuffer)) {result=kIOReturnIOError;break;}
                 if(!job.indices || !GPU::range(job.indices->length,indexOffsets[i],d.indices.bytes) ||
                     !snapshot.indices || !GPU::range(snapshot.indices->getLength(),indexOffsets[i],d.indices.bytes)) {result=kIOReturnNoResources;break;}
-                for(UInt32 n=0;n<ticket->resourceCount;++n)if(previousWrites&GPU::Native::Memory::writeBit(n))
+                for(UInt32 n=0;n<ticket->resourceCount;++n)if(previousWrites.test(n))
                     if(indexBuffer->overlaps(job.buffers[n],d.indices.offset,d.indices.bytes,0,job.buffers[n]->length))busy=true;
                 if(busy){result=kIOReturnBadArgument;break;} // CPU snapshot must not precede a batch GPU producer
                 const auto indexSnapshotBegin=mach_absolute_time();

@@ -632,7 +632,7 @@ static kern_return_t nativeFillTest(GPU::NativeConnection &gpu,bool batch=false,
 {
     GPU::Native::QueueData queue{};
     GPU::Native::ResourceData resources[GPU::Native::Memory::ResourcesPerJob]{};
-    const unsigned resourceCount=batch?GPU::Native::Memory::ResourcesPerJob:1;
+    const unsigned resourceCount=batch?GPU::MaxCommands:1;
     GPU::Native::ShmemData shmem{};
     GPU::Native::NotificationData notifications{};
     mach_port_t notificationPort=MACH_PORT_NULL;

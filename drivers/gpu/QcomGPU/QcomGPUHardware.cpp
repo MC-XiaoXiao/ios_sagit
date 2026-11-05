@@ -743,7 +743,7 @@ bool QcomGPU::finishJob(Job &job, bool success)
     if (!coherent) {success=false;fRecoveryFailed=true;}
     detail(GPU::Diagnostics::RetireCoherence);
     if (issued && coherent && native) for (UInt32 i=0;i<native->resourceCount;++i)
-        if (native->surfaceWrites&GPU::Native::Memory::writeBit(i)) if (auto *resource=OSDynamicCast(QcomGPUResource,native->resources[i]))
+        if (native->surfaceWrites.test(i)) if (auto *resource=OSDynamicCast(QcomGPUResource,native->resources[i]))
             resource->markSurfaceWritten();
     detail(GPU::Diagnostics::RetireSurfacePublish);
     if (client) if (auto *queue = client->fSession.queues.find(job.queue)) {
@@ -852,7 +852,7 @@ bool QcomGPU::finishJob(Job &job, bool success)
         activity.pid=job.diagnosticPID;activity.indexBytes=job.indexBytes;
         activity.gmemTiles=job.gmemTiles;activity.gmemSamples=gmemSamples;
         activity.gmemLoadTicks=gmemTicks[0];activity.gmemDrawTicks=gmemTicks[1];activity.gmemStoreTicks=gmemTicks[2];
-        for(unsigned i=0;i<native->resourceCount;++i)if(native->surfaceWrites&GPU::Native::Memory::writeBit(i)) {
+        for(unsigned i=0;i<native->resourceCount;++i)if(native->surfaceWrites.test(i)) {
             const auto *resource=OSDynamicCast(QcomGPUResource,native->resources[i]);
             const auto *info=resource?resource->surfaceInfo():nullptr;
             if(!info)continue;
@@ -1190,8 +1190,8 @@ bool QcomGPU::dispatchBlocked(unsigned candidate) const
         for(unsigned i=0;i<left.bufferCount;++i)for(unsigned j=0;j<right.bufferCount;++j) {
             if(!left.buffers[i] || !right.buffers[j])return true;
             const bool writes=!left.native || !right.native ||
-                (left.native->surfaceWrites&GPU::Native::Memory::writeBit(i)) ||
-                (right.native->surfaceWrites&GPU::Native::Memory::writeBit(j));
+                (left.native->surfaceWrites.test(i)) ||
+                (right.native->surfaceWrites.test(j));
             if(!writes)continue;
             const auto *x=left.buffers[i]->backing(),*y=right.buffers[j]->backing();
             if(x->overlaps(y,0,x->length,0,y->length))return true;

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause
 #pragma once
 #include "GPUUserProtocol.h"
+#include "GPUNativeMemory.h"
 #include "GPUDiagnostics.h"
 
 namespace GPU { namespace MappingBounds {
@@ -9,19 +10,19 @@ struct PageSpan {uint64_t first=0,end=0;};
 // stack or an in-flight GPU descriptor. Overflow retains the prior whole-root
 // mapping for affected resources; it never rejects otherwise valid work.
 template<unsigned Capacity> struct Ranges {
-    uint64_t knownMask=0,overflowMask=0,fullMask=0;
+    Native::Memory::ResourceMask knownMask{},overflowMask{},fullMask{};
     unsigned count=0;
     PageSpan spans[Capacity]{};
     template<class Buffer> bool recordAddress(Buffer *const *buffers,unsigned bufferCount,uint64_t address,uint64_t bytes,bool fullRoot=false) {
-        if(!buffers || !bytes || bufferCount>64 || bytes>UINT64_MAX-address)return false;
-        uint64_t matched=0;
+        if(!buffers || !bytes || bufferCount>Native::Memory::ResourcesPerJob || bytes>UINT64_MAX-address)return false;
+        Native::Memory::ResourceMask matched{};
         for(unsigned i=0;i<bufferCount;++i) {
             const auto *buffer=buffers[i];if(!buffer || buffer->length>UINT64_MAX-buffer->address)return false;
-            if(address>=buffer->address && GPU::range(buffer->length,address-buffer->address,bytes))matched|=uint64_t(1)<<i;
+            if(address>=buffer->address && GPU::range(buffer->length,address-buffer->address,bytes))matched.set(i);
         }
-        if(!matched || address+bytes>UINT64_MAX-4095)return false;
-        knownMask|=matched;
-        if(fullRoot)fullMask|=matched;
+        if(!matched.any() || address+bytes>UINT64_MAX-4095)return false;
+        knownMask.add(matched);
+        if(fullRoot)fullMask.add(matched);
         PageSpan next{address&~uint64_t(4095),(address+bytes+4095)&~uint64_t(4095)};
         unsigned first=0;
         while(first<count && spans[first].end<next.first)++first;
@@ -32,7 +33,7 @@ template<unsigned Capacity> struct Ranges {
             ++last;
         }
         if(first==last) {
-            if(count==Capacity){overflowMask|=matched;return true;}
+            if(count==Capacity){overflowMask.add(matched);return true;}
             for(unsigned i=count;i>first;--i)spans[i]=spans[i-1];
             ++count;
         } else {
@@ -42,13 +43,13 @@ template<unsigned Capacity> struct Ranges {
         }
         spans[first]=next;return true;
     }
-    bool known(unsigned i) const {return i<64 && (knownMask&(uint64_t(1)<<i));}
-    bool overflow(unsigned i) const {return i<64 && (overflowMask&(uint64_t(1)<<i));}
-    bool full(unsigned i) const {return i<64 && (fullMask&(uint64_t(1)<<i));}
+    bool known(unsigned i) const {return i<Native::Memory::ResourcesPerJob && knownMask.test(i);}
+    bool overflow(unsigned i) const {return i<Native::Memory::ResourcesPerJob && overflowMask.test(i);}
+    bool full(unsigned i) const {return i<Native::Memory::ResourcesPerJob && fullMask.test(i);}
     bool valid(unsigned bufferCount) const {
-        if(bufferCount>64 || count>Capacity || ((overflowMask|fullMask)&~knownMask))return false;
-        const uint64_t mask=bufferCount==64?UINT64_MAX:(uint64_t(1)<<bufferCount)-1;
-        if(knownMask&~mask)return false;
+        if(bufferCount>Native::Memory::ResourcesPerJob || count>Capacity || (!overflowMask.subsetOf(knownMask) || !fullMask.subsetOf(knownMask)))return false;
+        const auto mask=Native::Memory::ResourceMask::prefix(bufferCount);
+        if(!knownMask.subsetOf(mask))return false;
         for(unsigned i=0;i<count;++i)
             if(!spans[i].first || (spans[i].first&4095) || (spans[i].end&4095) || spans[i].first>=spans[i].end ||
                 (i && spans[i-1].end>=spans[i].first))return false;
@@ -78,7 +79,7 @@ struct RootSelection {
 // Keep logical authorization separate from the retained backing's PTE coverage.
 template<unsigned Capacity,class Buffer> bool selectRoot(const Ranges<Capacity> *plan,Buffer *const *buffers,
     unsigned count,unsigned index,RootSelection &out) {
-    out={};if(!buffers || count>64 || index>=count || !buffers[index])return false;
+    out={};if(!buffers || count>Native::Memory::ResourcesPerJob || index>=count || !buffers[index])return false;
     const auto *root=buffers[index]->backing();if(!root)return false;
     out={root->address,root->length,!plan,false};
     for(unsigned i=0;i<count;++i) {

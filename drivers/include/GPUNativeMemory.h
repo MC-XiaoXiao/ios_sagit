@@ -3,7 +3,7 @@
 #include "GPUUserProtocol.h"
 
 namespace GPU { namespace Native { namespace Memory {
-constexpr uint32_t Version=1,ResourcesPerClient=1024,ResourcesPerJob=64;
+constexpr uint32_t Version=2,ResourcesPerClient=1024,ResourcesPerJob=128;
 constexpr uint32_t GlobalResources=2048,MappingSlots=4096,TablePages=512;
 constexpr uint64_t ClientBytes=256ULL*1024*1024,GlobalBytes=384ULL*1024*1024;
 struct Limits {
@@ -26,7 +26,18 @@ inline bool validLimits(const Limits &v) {
         v.resourceBytes==expected.resourceBytes && v.clientBytes==expected.clientBytes && v.globalBytes==expected.globalBytes &&
         v.globalResources==expected.globalResources && v.mappingSlots==expected.mappingSlots && v.tablePages==expected.tablePages;
 }
-inline uint64_t writeBit(unsigned index) {return index<ResourcesPerJob?uint64_t(1)<<index:0;}
+struct ResourceMask {
+    uint64_t words[2]{};
+    bool test(unsigned index) const {return (words[index/64]>>(index%64))&1;}
+    void set(unsigned index) {words[index/64]|=uint64_t(1)<<(index%64);}
+    bool any() const {return (words[0]|words[1])!=0;}
+    void add(const ResourceMask &other) {words[0]|=other.words[0];words[1]|=other.words[1];}
+    bool subsetOf(const ResourceMask &other) const {return !(words[0]&~other.words[0]) && !(words[1]&~other.words[1]);}
+    static ResourceMask prefix(unsigned count) {
+        return {{count<64?(count?(uint64_t(1)<<count)-1:0):UINT64_MAX,
+            count<=64?0:count<128?(uint64_t(1)<<(count-64))-1:UINT64_MAX}};
+    }
+};
 struct Usage {
     uint64_t clients=0,resources=0,bytes=0;
     bool addClient(){if(clients>=MaxClients)return false;++clients;return true;}
@@ -70,5 +81,5 @@ struct Snapshot {
     Limits limits{};Usage native{};MappingUsage mappings{};
 };
 static_assert(sizeof(Limits)==64 && sizeof(Usage)==24 && sizeof(Snapshot)==136,"native memory registry data ABI");
-static_assert(ResourcesPerJob==64,"surface write mask width");
+static_assert(ResourcesPerJob==128 && sizeof(ResourceMask)==16,"resource mask width");
 } } }
