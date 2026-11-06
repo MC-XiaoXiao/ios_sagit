@@ -20,7 +20,7 @@ public:
         unsigned level=0;
     };
 private:
-    struct Page { RetainedTablePage memory{};volatile uint64_t *parent=nullptr;bool owned=false; } pages[Capacity]{};
+    struct Page { RetainedTablePage memory{};volatile uint64_t *parent=nullptr;bool owned=false,dirty=false; } pages[Capacity]{};
     API &api;
     unsigned count=0,firstLevel=0,paBits=0,inputBits=0,mapped=0;
     unsigned walkPages[4]={};
@@ -40,7 +40,7 @@ private:
         }
         index=count++;pages[index].memory=p;return OK;
     }
-    Status locate(uint64_t va,bool create,volatile uint64_t *&entry,unsigned &level,TranslationCursor *cursor=nullptr) {
+    Status locate(uint64_t va,bool create,volatile uint64_t *&entry,unsigned &level,TranslationCursor *cursor=nullptr,bool writing=false) {
         unsigned current=0;entry=nullptr;uint64_t visited[4]={};
         if(cursor)*cursor={};
         for (level=firstLevel;level<=3;++level) {
@@ -48,7 +48,7 @@ private:
             visited[level]=pages[current].memory.physical;
             auto &pte=pages[current].memory.entries[(va>>shift(level))&511];auto value=pte;
             if(cursor){cursor->parents[level]=&pte;cursor->descriptors[level]=value;}
-            if (level==3) {entry=&pte;return OK;}
+            if (level==3) {entry=&pte;if(create || writing)pages[current].dirty=true;return OK;}
             if (!value) {
                 if (!create) return OK;
                 if (count==Capacity) return NotReady;
@@ -58,8 +58,8 @@ private:
                 }
                 for (unsigned i=0;i<count;++i) if (pages[i].memory.physical==p.physical) {pages[count++]={p,nullptr,true};return unhealthy(Failed);}
                 for (unsigned i=0;i<512;++i) p.entries[i]=0;
-                api.barrier();pte=p.physical|3;
-                current=count;pages[count++]={p,&pte,true};
+                api.barrier();pages[current].dirty=true;pte=p.physical|3;
+                current=count;pages[count++]={p,&pte,true,true};
             } else if ((value&3)==3) {
                 // Table permission restrictions would override our leaf AP.
                 if (create && (value&(3ULL<<61))) return Unsupported;
@@ -182,7 +182,7 @@ public:
         if (written!=n) {
             for (unsigned i=0;i<written;++i) {
                 volatile uint64_t *entry=nullptr;unsigned level=0;
-                auto s=locate(address+uint64_t(i)*4096,false,entry,level);
+                auto s=locate(address+uint64_t(i)*4096,false,entry,level,nullptr,true);
                 if (s!=OK || !entry || level!=3) return unhealthy(Failed);
                 *entry=0;--mapped;
             }
@@ -199,7 +199,7 @@ public:
             if (s!=OK || !entry || level!=3 || !*entry) return Invalid;
         }
         for (unsigned i=0;i<n;++i) {
-            volatile uint64_t *entry=nullptr;unsigned level=0;auto s=locate(address+uint64_t(i)*4096,false,entry,level);
+            volatile uint64_t *entry=nullptr;unsigned level=0;auto s=locate(address+uint64_t(i)*4096,false,entry,level,nullptr,true);
             if (s!=OK || !entry) return unhealthy(Failed);
             *entry=0;--mapped;
         }
@@ -279,7 +279,7 @@ private:
     Status clearBatched(uint64_t address,unsigned n) {
         for(unsigned i=0;i<n;) {
             const auto va=address+uint64_t(i)*4096;const auto span=leafSpan(va,n-i);
-            volatile uint64_t *entry=nullptr;unsigned level=0;auto s=locate(va,false,entry,level);
+            volatile uint64_t *entry=nullptr;unsigned level=0;auto s=locate(va,false,entry,level,nullptr,true);
             if(s!=OK || !entry || level!=3)return Failed;
             for(unsigned j=0;j<span;++j){entry[j]=0;--mapped;}
             i+=span;
@@ -287,6 +287,16 @@ private:
         return OK;
     }
 public:
+    // The GPU's owned tables use one cacheable CPU mapping. Publish them
+    // before the original hardware audit/TLBSYNC; borrowed boot tables keep
+    // their original mapping and are never included here.
+    Status publishOwned() {
+        for(unsigned i=0;i<count;++i)if(pages[i].owned && pages[i].dirty) {
+            auto s=api.publish(pages[i].memory);if(s!=OK)return s;
+            pages[i].dirty=false;
+        }
+        return OK;
+    }
     Status destroy() {
         ++epoch;
         if (!count) {first=end=0;firstLevel=paBits=inputBits=0;return OK;}
@@ -300,6 +310,12 @@ public:
         for (unsigned i=count;i--;) if (pages[i].owned) {
             for (unsigned j=0;j<512;++j) if (pages[i].memory.entries[j]) return unhealthy(Stale);
             if (!pages[i].parent || *pages[i].parent!=(pages[i].memory.physical|3)) return unhealthy(Stale);
+            // Shutdown also changes a parent table, which may be cacheable.
+            const auto parent=reinterpret_cast<uintptr_t>(pages[i].parent);
+            for(unsigned j=0;j<count;++j) {
+                const auto first=reinterpret_cast<uintptr_t>(pages[j].memory.entries);
+                if(parent>=first && parent-first<4096){pages[j].dirty=true;break;}
+            }
             *pages[i].parent=0;
         }
         s=sync();if (s!=OK) return s;

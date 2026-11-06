@@ -66,8 +66,8 @@ struct QcomGPUMapper::State {
     bool ready=false,fault=false,interruptAdded=false,bound=false,faultReported=false;
     SMMU::ContextTLB<State> tlb{*this};
     Adreno::RetainedPageTables<State,GPU::Native::Memory::TablePages> tables{*this};
-    // Private job tables have one cacheable CPU mapping. Retained/borrowed
-    // kernel tables keep their original NC mapping and allocator unchanged.
+    // Owned table pages have one cacheable CPU mapping. Borrowed firmware
+    // tables keep their original NC mapping; each owner publishes its writes.
     struct PrivateTableStorage {
         State &hardware;
         Status allocate(Adreno::MMUTablePage &out) {return hardware.allocatePage(out,kIOMapCopybackCache);}
@@ -201,7 +201,8 @@ struct QcomGPUMapper::State {
         return OK;
     }
     Status sync() {
-        auto status=check();
+        auto status=tables.publishOwned();
+        if(status==QcomPower::OK)status=check();
         // The bank is exclusively owned, but another registered job ASID may
         // currently be selected. Invalidate the kernel ASID explicitly.
         if(status==QcomPower::OK)status=SMMU::synchronizeContext(*this,bank,contract.asid);
@@ -214,7 +215,12 @@ struct QcomGPUMapper::State {
         if (!p->map || p->map->getLength()!=4096) {OSSafeReleaseNULL(p->map);OSSafeReleaseNULL(p->memory);delete p;return QcomPower::Failed;}
         out={p,reinterpret_cast<volatile uint64_t *>(p->map->getVirtualAddress()),physical};return QcomPower::OK;
     }
-    Status allocate(Adreno::MMUTablePage &out) {return allocatePage(out,kIOMapWriteCombineCache);}
+    Status allocate(Adreno::MMUTablePage &out) {return allocatePage(out,kIOMapCopybackCache);}
+    Status publish(const Adreno::MMUTablePage &page) {
+        auto *memory=static_cast<IOBufferMemoryDescriptor *>(page.owner);
+        return memory->performOperation(kIOMemoryIncoherentIOStore,0,4096)==kIOReturnSuccess?
+            QcomPower::OK:QcomPower::Failed;
+    }
     Status allocatePage(Adreno::MMUTablePage &out,IOOptionBits cache) {
         uint64_t mask=((1ULL<<contract.outputBits)-1)&~4095ULL;
         auto *memory=IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
