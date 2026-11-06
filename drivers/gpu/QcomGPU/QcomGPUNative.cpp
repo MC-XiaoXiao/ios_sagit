@@ -1366,14 +1366,28 @@ __attribute__((minsize)) IOBufferMemoryDescriptor *QcomGPU::createBufferMemoryDe
     // Pageable Buffer MDs allocated in a user task can return a user VA from
     // getBytesNoCopy(). Clear through a kernel mapping, never dereference that
     // user pointer under PAN or pass it to a kernel bzero.
-    auto *mapping = memory->createMappingInTask(kernel_task, 0, kIOMapAnywhere, 0, 0);
+    // Bulk UPL zero-fill uses the physical CPU mapping before applying NC
+    // attributes. Publish that initialization through the prepared descriptor
+    // before the NC clear and before Family exposes the allocation.
+    const bool pageable=(options & kIOMemoryPageable)!=0;
+    if(pageable) {
+        if(memory->prepare()!=kIOReturnSuccess){memory->release();return nullptr;}
+        if(memory->performOperation(kIOMemoryIncoherentIOFlush,0,bytes)!=kIOReturnSuccess) {
+            memory->complete();memory->release();return nullptr;
+        }
+    }
+    auto *mapping = memory->createMappingInTask(kernel_task, 0,
+        kIOMapAnywhere|(pageable?kIOMapPrefault:0), 0, 0);
     if(trace)marks[2]=mach_absolute_time();
     if (!mapping || !mapping->getVirtualAddress()) {
-        if (mapping) mapping->release(); memory->release(); return nullptr;
+        if (mapping) mapping->release();
+        if(pageable)memory->complete();
+        memory->release(); return nullptr;
     }
     bzero(reinterpret_cast<void *>(mapping->getVirtualAddress()), bytes);
     if(trace)marks[3]=mach_absolute_time();
     mapping->release();
+    if(pageable && memory->complete()!=kIOReturnSuccess){memory->release();return nullptr;}
     if(trace) {
         marks[4]=mach_absolute_time();
         GPU::MetalTiming::Record record{};record.stage=GPU::MetalTiming::KernelAllocation;

@@ -21,8 +21,9 @@ enum PreparationKind : uint32_t { Encoder=0,ClientBufferImport,BufferAllocation,
 // KernelAllocation (stage19): one successful descriptor construction. PID is
 // the caller; compositor is unclassified. identity: bytes[0:31], IOBuffer
 // options[32:63]. detail: allocation ticks[0:31], kernel-map ticks[32:63].
-// argument: clear ticks[0:31], kernel-unmap ticks[32:63]. begin/end enclose
-// these four phases. Each packed duration is an unsigned32 Mach-tick count.
+// Pageable allocations include temporary UPL prepare/IOFlush/prefault in the
+// map slot, and complete in the unmap slot. argument: full-clear ticks[0:31],
+// unmap/complete ticks[32:63]. begin/end enclose all four phases, each uint32.
 // KernelMapping (stage20): one successful native descriptor DMA mapping.
 // identity: bytes[0:31], shared-cache backing[32]. detail: descriptor-prepare
 // ticks[0:31], DMA command construction/map/segment ticks[32:63]. argument:
