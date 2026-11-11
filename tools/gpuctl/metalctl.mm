@@ -393,7 +393,10 @@ static int mixedBatch(id<MTLDevice> device) {
     constexpr unsigned dispatchCount=GPU::Native::MaxBatchCommands&~1u; // final ping-pong result remains in readback
     static_assert(dispatchCount>256,"exercise the former CPU command cap");
     auto tailFence=[device newFence];auto tailEvent=[device newSharedEvent];
-    if(!tailFence || !tailEvent || ![(id)cb respondsToSelector:@selector(setResponsibleTaskIDs:count:)])return 1;
+    if(!tailFence || !tailEvent || ![(id)cb respondsToSelector:@selector(setResponsibleTaskIDs:count:)]) {
+        fprintf(stderr,"GPU_MIXED_BATCH stage=tail-setup fence=%u shared_event=%u command_buffer=%u attribution=%u\n",
+            tailFence!=nil,tailEvent!=nil,cb!=nil,[(id)cb respondsToSelector:@selector(setResponsibleTaskIDs:count:)]);return 1;
+    }
     for(unsigned i=0;i<dispatchCount;++i)
         recordCompute(cb,i?((i&1)?intermediate:readback):input,(i&1)?readback:intermediate,count,i+1==dispatchCount?tailFence:nil);
     [(id<QcomCommandAttribution>)cb setResponsibleTaskIDs:nullptr count:0];
@@ -948,14 +951,21 @@ static int fences(id<MTLDevice> device) {
     id<MTLFence> first=[device newFence],second=[device newFence];id<MTLEvent> event=[device newEvent];
     auto target=dispatch_queue_create("metalctl.submission",DISPATCH_QUEUE_SERIAL);
     if(!producer || !consumer || !first || !second || !event ||
-        ![producer respondsToSelector:@selector(setSubmissionQueue:)] || ![consumer respondsToSelector:@selector(setSubmissionQueue:)])return 1;
+        ![producer respondsToSelector:@selector(setSubmissionQueue:)] || ![consumer respondsToSelector:@selector(setSubmissionQueue:)]) {
+        fprintf(stderr,"GPU_FENCE_TEST stage=queue-setup producer=%u consumer=%u first_fence=%u second_fence=%u event=%u producer_submission=%u consumer_submission=%u\n",
+            producer!=nil,consumer!=nil,first!=nil,second!=nil,event!=nil,
+            [producer respondsToSelector:@selector(setSubmissionQueue:)],[consumer respondsToSelector:@selector(setSubmissionQueue:)]);return 1;
+    }
     [(id<QcomMTLSubmissionControl>)producer setSubmissionQueue:target];[(id<QcomMTLSubmissionControl>)consumer setSubmissionQueue:target];
     // A real first fill must not schedule a buffer whose later operations
     // still wait on a future event. QuartzCore may recycle encoded inputs
     // from the scheduled callback, before the completed callback runs.
     auto reached=[device newSharedEvent],gate=[device newSharedEvent];
     auto probe=[producer commandBuffer];auto probeBytes=[device newBufferWithLength:64 options:MTLResourceStorageModeShared];
-    if(!reached || !gate || !probe || !probeBytes)return 1;
+    if(!reached || !gate || !probe || !probeBytes) {
+        fprintf(stderr,"GPU_FENCE_TEST stage=probe-setup reached_shared_event=%u gate_shared_event=%u command_buffer=%u buffer=%u\n",
+            reached!=nil,gate!=nil,probe!=nil,probeBytes!=nil);return 1;
+    }
     __block NSUInteger scheduled=0;[probe addScheduledHandler:^(id<MTLCommandBuffer> commands){(void)commands;++scheduled;}];
     auto firstFill=[probe blitCommandEncoder];[firstFill fillBuffer:probeBytes range:NSMakeRange(0,64) value:0x11];[firstFill endEncoding];
     [probe encodeSignalEvent:reached value:1];[probe encodeWaitForEvent:gate value:1];
