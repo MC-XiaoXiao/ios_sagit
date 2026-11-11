@@ -172,6 +172,7 @@ class QcomGPU : public IOGPU {
     bool fDeviceDependencies=false;
     UInt64 fDeviceDependencyJobs=0,fDeviceDependencySources=0;
     bool fFenceDependencies=false;
+    bool fLocalEventDependencies=false;
     UInt64 fFenceDependencyBarriers=0,fFenceDependencyGPUWaits=0;
     bool fCompactIndirectBuffers=false;
     bool fCompletionNotifications=false;
@@ -216,7 +217,7 @@ class QcomGPU : public IOGPU {
     bool deviceDependenciesBlocked(unsigned,Adreno::ExecutionToken *,unsigned &) const;
     bool deviceOnlyJob(const Job &) const;
     IOReturn retainNativeDependencies(QcomGPUNativeSubmission *,const GPU::Command *,unsigned);
-    IOReturn resolveNativeDependency(IOGPUDevice *,const GPU::Native::Dependencies::Reference &,QcomGPUNativeSubmission *&);
+    IOReturn resolveNativeDependency(IOGPUDevice *,const GPU::Native::Dependencies::Reference &,QcomGPUNativeSubmission *&,bool submittedOnly=false);
     bool cancelFailedSurfaceAccess();
     QcomGPUBuffer *acquireIndirectBuffer();
     void recycleIndirectBuffer(QcomGPUBuffer *&);

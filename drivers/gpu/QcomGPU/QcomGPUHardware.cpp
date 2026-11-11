@@ -152,6 +152,7 @@ bool QcomGPU::publishHardwareState()
     setProperty("IOGPUNativeRingPipelineVersion",fRingPipeline?1:0,32);
     setProperty("GPUDeviceDependencyVersion",fDeviceDependencies?1:0,32);
     setProperty("IOGPUNativeFenceDependencyVersion",fFenceDependencies?1:0,32);
+    setProperty("IOGPUNativeLocalEventDependencyVersion",fLocalEventDependencies?1:0,32);
     setProperty("IOGPUNativeCompletionNotificationVersion",fCompletionNotifications?1:0,32);
     setProperty("IOGPUNativeSurfaceFenceVersion",fNativeSurfaceFences?1:0,32);
     publishStatistics();
@@ -523,6 +524,8 @@ IOReturn QcomGPU::configureHardware(IOService *provider)
     fDeviceDependencies=fRingPipeline && dependencies==1;
     UInt32 fenceDependencies=0;PE_parse_boot_argn("gpu-fence-deps",&fenceDependencies,sizeof(fenceDependencies));
     fFenceDependencies=fDeviceDependencies && fenceDependencies==1;
+    UInt32 localEvents=0;PE_parse_boot_argn("gpu-local-events",&localEvents,sizeof(localEvents));
+    fLocalEventDependencies=fFenceDependencies && localEvents==1;
     fCompactIndirectBuffers=pipe>=4 && pipe<=6;setProperty("GPUCompactIndirectBuffers",fCompactIndirectBuffers);
     fCompletionNotifications=pipe==5 || pipe==6;fNativeSurfaceFences=pipe==6;
     setProperty("GPUPipelinedAdmission",fPipelinedAdmission);setProperty("GPURingPipeline",fRingPipeline);

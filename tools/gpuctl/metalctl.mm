@@ -981,7 +981,11 @@ static bool packedClearGuards(id<MTLDevice> device) {
 - (NSDictionary *)qcomFenceDependencyStatistics;
 @end
 
-static int fenceDependencies(id<MTLDevice> device) {
+@protocol QcomLocalEventDiagnostics
+- (NSDictionary *)qcomLocalEventStatistics;
+@end
+
+static int fenceDependencies(id<MTLDevice> device,bool events=false) {
     NSError *error=nil;
     auto library=[device newLibraryWithSource:@"#include <metal_stdlib>\nusing namespace metal;\n"
         "kernel void dependency_store(device uint *o [[buffer(0)]],constant uint &seed [[buffer(1)]],uint i [[thread_position_in_grid]]) {o[i]=((i*17u)^305419896u)+seed;}\n"
@@ -993,13 +997,22 @@ static int fenceDependencies(id<MTLDevice> device) {
     }
     auto before=[(id<QcomFenceDependencyDiagnostics>)consumer qcomFenceDependencyStatistics];
     if(!before)return 1;
+    auto event=events?[device newEvent]:nil;
+    if(events && (!event || ![(id)event respondsToSelector:@selector(qcomLocalEventStatistics)]))return 1;
+    if(events) {
+        auto empty=[producer commandBuffer];[empty encodeSignalEvent:event value:7];
+        if(!completed(empty))return 1;
+        auto state=[(id<QcomLocalEventDiagnostics>)event qcomLocalEventStatistics];
+        if(!state || [state[@"published"] unsignedLongLongValue]!=7 || [state[@"pending"] unsignedLongLongValue])return 1;
+    }
     constexpr NSUInteger words=262144,rounds=4,repeats=256;const NSUInteger guard=getpagesize(),bytes=words*4+guard*2;
     auto source=[device newBufferWithLength:bytes options:MTLResourceStorageModePrivate|MTLResourceHazardTrackingModeUntracked];
     auto readback=[device newBufferWithLength:bytes options:MTLResourceStorageModeShared|MTLResourceHazardTrackingModeUntracked];
     if(!source || !readback.contents)return 1;
     for(NSUInteger round=0;round<rounds;++round) {@autoreleasepool {
-        auto fence=[device newFence];auto a=[producer commandBuffer],b=[consumer commandBuffer];
-        if(!fence || !a || !b)return 1;
+        auto fence=events?nil:[device newFence];auto a=[producer commandBuffer],b=[consumer commandBuffer];
+        if((!events && !fence) || !a || !b)return 1;
+        const uint64_t value=(uint64_t(1)<<63)+round*8+4;
         memset(readback.contents,0xcc,bytes);
         auto fill=[a blitCommandEncoder];[fill fillBuffer:source range:NSMakeRange(0,bytes) value:0xa5];[fill endEncoding];
         auto compute=[a computeCommandEncoder];if(!fill || !compute)return 1;
@@ -1009,10 +1022,30 @@ static int fenceDependencies(id<MTLDevice> device) {
         // admission is published. The consumer must not wait for a CPU finish
         // callback before posting the explicit barrier on its own queue.
         for(NSUInteger i=0;i<repeats;++i)[compute dispatchThreads:MTLSizeMake(words,1,1) threadsPerThreadgroup:MTLSizeMake(64,1,1)];
-        [compute updateFence:fence];[compute endEncoding];
+        if(!events)[compute updateFence:fence];[compute endEncoding];
+        if(events) {
+            [a encodeSignalEvent:event value:value-1];[a encodeSignalEvent:event value:value+1]; // same source coalesces, higher value satisfies >=
+            [b encodeWaitForEvent:event value:value];
+        }
         auto copy=[b blitCommandEncoder];if(!copy)return 1;
-        [copy waitForFence:fence];[copy copyFromBuffer:source sourceOffset:0 toBuffer:readback destinationOffset:0 size:bytes];[copy endEncoding];
-        [a commit];[b commit];[b waitUntilCompleted];[a waitUntilCompleted];
+        if(!events)[copy waitForFence:fence];
+        [copy copyFromBuffer:source sourceOffset:0 toBuffer:readback destinationOffset:0 size:bytes];[copy endEncoding];
+        if(events) {
+            [b commit];[NSThread sleepForTimeInterval:0.02];
+            if(b.status!=MTLCommandBufferStatusCommitted){fputs("Unannounced future event scheduled prematurely\n",stderr);return 1;}
+            if(round==1) {
+                auto lower=[producer commandBuffer];[lower encodeSignalEvent:event value:value-1];
+                if(!completed(lower) || b.status!=MTLCommandBufferStatusCommitted)return 1;
+                auto state=[(id<QcomLocalEventDiagnostics>)event qcomLocalEventStatistics];
+                if(!state || [state[@"published"] unsignedLongLongValue]>=value)return 1;
+            }
+            [a commit];
+        } else {[a commit];[b commit];}
+        [b waitUntilCompleted];[a waitUntilCompleted];
+        if(events) {
+            auto state=[(id<QcomLocalEventDiagnostics>)event qcomLocalEventStatistics];
+            if(!state || [state[@"published"] unsignedLongLongValue]<value+1 || [state[@"pending"] unsignedLongLongValue])return 1;
+        }
         if(a.status!=MTLCommandBufferStatusCompleted || b.status!=MTLCommandBufferStatusCompleted) {
             fprintf(stderr,"Fence dependency completion failed: %s / %s\n",a.error.localizedDescription.UTF8String,b.error.localizedDescription.UTF8String);return 1;
         }
@@ -1029,9 +1062,34 @@ static int fenceDependencies(id<MTLDevice> device) {
         [after[@"gpu_waits"] unsignedLongLongValue]<[before[@"gpu_waits"] unsignedLongLongValue])return 1;
     const auto barriers=[after[@"barriers"] unsignedLongLongValue]-[before[@"barriers"] unsignedLongLongValue];
     const auto waits=[after[@"gpu_waits"] unsignedLongLongValue]-[before[@"gpu_waits"] unsignedLongLongValue];
-    printf("METAL_FENCE_DEPENDENCY rounds=%lu dispatches_per_producer=%lu checked_words=%lu barriers=%llu gpu_waits=%llu scope=owned-consumer-queue\n",
-        (unsigned long)rounds,(unsigned long)repeats,(unsigned long)(rounds*words),barriers,waits);
-    return barriers>=rounds && waits && waits<=barriers?0:1;
+    printf("%s rounds=%lu dispatches_per_producer=%lu checked_words=%lu barriers=%llu gpu_waits=%llu scope=owned-consumer-queue\n",
+        events?"METAL_LOCAL_EVENT_DEPENDENCY":"METAL_FENCE_DEPENDENCY",(unsigned long)rounds,(unsigned long)repeats,(unsigned long)(rounds*words),barriers,waits);
+    if(barriers<rounds || !waits || waits>barriers)return 1;
+    if(events) {
+        auto fifoBefore=[(id<QcomFenceDependencyDiagnostics>)producer qcomFenceDependencyStatistics];
+        const uint64_t value=(uint64_t(1)<<63)+rounds*8+4;
+        auto fifo=[producer commandBuffer];[fifo encodeSignalEvent:event value:value];[fifo encodeWaitForEvent:event value:value];
+        auto fill=[fifo blitCommandEncoder];[fill fillBuffer:readback range:NSMakeRange(0,64) value:0x6b];[fill endEncoding];
+        if(!completed(fifo))return 1;
+        auto fifoAfter=[(id<QcomFenceDependencyDiagnostics>)producer qcomFenceDependencyStatistics];
+        if(!fifoBefore || !fifoAfter || ![fifoBefore isEqualToDictionary:fifoAfter])return 1;
+        for(unsigned i=0;i<64;++i)if(static_cast<const uint8_t *>(readback.contents)[i]!=0x6b)return 1;
+        auto cycleA=[device newEvent],cycleB=[device newEvent];auto a=[producer commandBuffer],b=[consumer commandBuffer];
+        if(!cycleA || !cycleB || !a || !b)return 1;
+        [a encodeWaitForEvent:cycleB value:1];[a encodeSignalEvent:cycleA value:1];
+        [b encodeWaitForEvent:cycleA value:1];[b encodeSignalEvent:cycleB value:1];
+        [a commit];[b commit];[a waitUntilCompleted];[b waitUntilCompleted];
+        if(a.status!=MTLCommandBufferStatusError || b.status!=MTLCommandBufferStatusError)return 1;
+        for(id<MTLEvent> cycle in @[cycleA,cycleB]) {
+            auto state=[(id<QcomLocalEventDiagnostics>)cycle qcomLocalEventStatistics];
+            if(!state || [state[@"published"] unsignedLongLongValue] || [state[@"pending"] unsignedLongLongValue])return 1;
+        }
+        auto healthy=[producer commandBuffer];auto check=[healthy blitCommandEncoder];
+        [check fillBuffer:readback range:NSMakeRange(0,64) value:0x7c];[check endEncoding];if(!completed(healthy))return 1;
+        for(unsigned i=0;i<64;++i)if(static_cast<const uint8_t *>(readback.contents)[i]!=0x7c)return 1;
+        puts("METAL_LOCAL_EVENT_BOUNDARIES full64=pass future_and_lower_values=pass same_queue_fifo=pass cyclic_timeouts=2 no_false_publication=pass post_timeout_gpu=pass");
+    }
+    return 0;
 }
 
 static int fences(id<MTLDevice> device) {
@@ -2563,8 +2621,8 @@ int main(int argc, char **argv) {
         }
         if(argc==5 && strcmp(argv[4],"iosurface"))return 64;
     }
-    if ((argc != 2 && !sized && !cornerLayout) || (strcmp(argv[1], "render-feedback-test") && strcmp(argv[1], "gmem-test") && strcmp(argv[1], "gmem-policy-test") && strcmp(argv[1], "clear-target-test") && strcmp(argv[1], "clear-tail-target-test") && strcmp(argv[1], "clear-test") && strcmp(argv[1], "word-window-test") && strcmp(argv[1], "readonly-feedback-test") && strcmp(argv[1], "astc-test") && strcmp(argv[1], "fluidity-assets") && strcmp(argv[1], "fluidity-test") && strcmp(argv[1], "rg32-test") && strcmp(argv[1], "uint-texture-test") && strcmp(argv[1], "air-nir-output-test") && strcmp(argv[1], "render-clear-test") && strcmp(argv[1], "info") && strcmp(argv[1], "cleanup-test") && strcmp(argv[1], "mixed-test") && strcmp(argv[1], "constant-window-test") && strcmp(argv[1], "shader-probe") && strcmp(argv[1], "shader-empty-probe") && strcmp(argv[1], "shader-store-probe") && strcmp(argv[1], "render-probe") && strcmp(argv[1], "ca-render-probe") && strcmp(argv[1], "ca-corner-probe") && strcmp(argv[1], "blit-test") && strcmp(argv[1], "fence-test") && strcmp(argv[1], "fence-dependency-test") && strcmp(argv[1], "pipeline-test") && strcmp(argv[1], "air-test") && strcmp(argv[1], "jit-test") && strcmp(argv[1], "render-state-test") && strcmp(argv[1], "indexed-test") && strcmp(argv[1], "varying-test") && strcmp(argv[1], "depth-stencil-test") && strcmp(argv[1], "vertex-test") && strcmp(argv[1], "vertex-air-test") && strcmp(argv[1], "surface-test") && strcmp(argv[1], "direct-drawable-test") && strcmp(argv[1], "presentation-test") && strcmp(argv[1], "inline-test"))) {
-        fprintf(stderr, "usage: metalctl [--system] info|render-feedback-test|gmem-test|gmem-policy-test|clear-test|clear-target-test|clear-tail-target-test|word-window-test|readonly-feedback-test|astc-test|fluidity-assets|fluidity-test|rg32-test|uint-texture-test|air-nir-output-test|render-clear-test|cleanup-test|mixed-test|constant-window-test|shader-probe|shader-empty-probe|shader-store-probe|render-probe|ca-render-probe|ca-corner-probe|blit-test|fence-test|fence-dependency-test|pipeline-test|air-test|jit-test|render-state-test|indexed-test|varying-test|depth-stencil-test|vertex-test|vertex-air-test|surface-test|direct-drawable-test|presentation-test|inline-test\n       metalctl [--system] ca-corner-probe [x,y,width,height,radius[,scale[,clipRadius[,borderWidth]]]]\n       metalctl [--system] ca-render-probe [width height [iosurface]]\n       metalctl [--system] render-state-test [width height]\n"); return 64;
+    if ((argc != 2 && !sized && !cornerLayout) || (strcmp(argv[1], "render-feedback-test") && strcmp(argv[1], "gmem-test") && strcmp(argv[1], "gmem-policy-test") && strcmp(argv[1], "clear-target-test") && strcmp(argv[1], "clear-tail-target-test") && strcmp(argv[1], "clear-test") && strcmp(argv[1], "word-window-test") && strcmp(argv[1], "readonly-feedback-test") && strcmp(argv[1], "astc-test") && strcmp(argv[1], "fluidity-assets") && strcmp(argv[1], "fluidity-test") && strcmp(argv[1], "rg32-test") && strcmp(argv[1], "uint-texture-test") && strcmp(argv[1], "air-nir-output-test") && strcmp(argv[1], "render-clear-test") && strcmp(argv[1], "info") && strcmp(argv[1], "cleanup-test") && strcmp(argv[1], "mixed-test") && strcmp(argv[1], "constant-window-test") && strcmp(argv[1], "shader-probe") && strcmp(argv[1], "shader-empty-probe") && strcmp(argv[1], "shader-store-probe") && strcmp(argv[1], "render-probe") && strcmp(argv[1], "ca-render-probe") && strcmp(argv[1], "ca-corner-probe") && strcmp(argv[1], "blit-test") && strcmp(argv[1], "fence-test") && strcmp(argv[1], "fence-dependency-test") && strcmp(argv[1], "local-event-dependency-test") && strcmp(argv[1], "pipeline-test") && strcmp(argv[1], "air-test") && strcmp(argv[1], "jit-test") && strcmp(argv[1], "render-state-test") && strcmp(argv[1], "indexed-test") && strcmp(argv[1], "varying-test") && strcmp(argv[1], "depth-stencil-test") && strcmp(argv[1], "vertex-test") && strcmp(argv[1], "vertex-air-test") && strcmp(argv[1], "surface-test") && strcmp(argv[1], "direct-drawable-test") && strcmp(argv[1], "presentation-test") && strcmp(argv[1], "inline-test"))) {
+        fprintf(stderr, "usage: metalctl [--system] info|render-feedback-test|gmem-test|gmem-policy-test|clear-test|clear-target-test|clear-tail-target-test|word-window-test|readonly-feedback-test|astc-test|fluidity-assets|fluidity-test|rg32-test|uint-texture-test|air-nir-output-test|render-clear-test|cleanup-test|mixed-test|constant-window-test|shader-probe|shader-empty-probe|shader-store-probe|render-probe|ca-render-probe|ca-corner-probe|blit-test|fence-test|fence-dependency-test|local-event-dependency-test|pipeline-test|air-test|jit-test|render-state-test|indexed-test|varying-test|depth-stencil-test|vertex-test|vertex-air-test|surface-test|direct-drawable-test|presentation-test|inline-test\n       metalctl [--system] ca-corner-probe [x,y,width,height,radius[,scale[,clipRadius[,borderWidth]]]]\n       metalctl [--system] ca-render-probe [width height [iosurface]]\n       metalctl [--system] render-state-test [width height]\n"); return 64;
     }
     @autoreleasepool {
         NSError *error = nil;
@@ -2612,6 +2670,7 @@ int main(int argc, char **argv) {
         if (!strcmp(argv[1], "ca-render-probe")) return nativeRendererProbe(device,width,height,argc==5);
         if (!strcmp(argv[1], "fence-test")) return fences(device);
         if (!strcmp(argv[1], "fence-dependency-test")) return fenceDependencies(device);
+        if (!strcmp(argv[1], "local-event-dependency-test")) return fenceDependencies(device,true);
         if (!strcmp(argv[1], "astc-test")) return astcTextures(device);
         if (!strcmp(argv[1], "gmem-test")) return gmemTest(device);
         if (!strcmp(argv[1], "gmem-policy-test")) return gmemTest(device,true);

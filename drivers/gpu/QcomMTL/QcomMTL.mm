@@ -2,6 +2,7 @@
 #import "QcomMTL.h"
 #import "NativeMetal.h"
 #include "MetalSync.h"
+#include "MetalEventTimeline.h"
 #include "MetalTexture.h"
 #include "MetalColor.h"
 #include "MetalHeap.h"
@@ -260,7 +261,7 @@ __attribute__((visibility("default")))
     NSLock *_compilerLock;
     NSMapTable<NSString *, id> *_libraryCache;
     uint32_t _batchVersion,_batchCommandLimit,_commandShmemBytes;
-    BOOL _jit,_batchShaders,_mixedBatchShaders,_pipelinedAdmission,_completionNotifications,_surfaceFences,_gmemSupported,_tiledMemoryless,_fenceDependencies;
+    BOOL _jit,_batchShaders,_mixedBatchShaders,_pipelinedAdmission,_completionNotifications,_surfaceFences,_gmemSupported,_tiledMemoryless,_fenceDependencies,_localEventDependencies;
     uint32_t _gmemMode;
     uint64_t _gmemPasses,_gmemDecisions[MetalGMEM::ReasonCount];
     uint32_t _acceleratorService;
@@ -454,12 +455,27 @@ public:
 @interface QcomMTLEvent : QcomMTLObject <MTLEvent> {
     QcomMTLDevice *_owner;
     NSCondition *_condition;
-    uint64_t _value;
+    MetalEvent::Timeline<> _timeline;
+    NSMapTable *_waiters; // weak command-buffer keys, callbacks never retain them
 }
 @property (atomic, copy) NSString *label;
 - (instancetype)initWithDevice:(QcomMTLDevice *)device;
 - (BOOL)waitForValue:(uint64_t)value;
 - (void)signalValue:(uint64_t)value;
+- (MetalEvent::Admission)admitValue:(uint64_t)value source:(const GPU::Native::Dependencies::Reference *)source key:(MetalEvent::Timeline<>::Key *)key;
+- (BOOL)retireSignal:(MetalEvent::Timeline<>::Key)key status:(kern_return_t)status;
+- (MetalEvent::Timeline<>::Observation)observeValue:(uint64_t)value queue:(uint64_t)queue identity:(uint64_t)identity waiter:(QcomMTLCommandBuffer *)waiter wake:(dispatch_block_t)wake;
+- (NSDictionary *)qcomLocalEventStatistics;
+@end
+
+@interface QcomMTLEventSignal : NSObject {
+@public
+    QcomMTLEvent *event;
+    MetalEvent::Timeline<>::Key key;
+    uint64_t token;
+}
+@end
+@implementation QcomMTLEventSignal
 @end
 
 @interface QcomMTLFencePoint : NSObject {
@@ -545,6 +561,7 @@ public:
     NSMutableArray<QcomMTLCommandBuffer *> *_ready;
     NSMutableArray<QcomMTLCommandBuffer *> *_retiring;
     NSMutableArray<QcomMTLFencePoint *> *_fenceUpdates; // transport lock; native retirement owns completion
+    NSMutableArray<QcomMTLEventSignal *> *_eventUpdates; // bounded CPU publication after actual native retirement
     dispatch_semaphore_t _capacity;
     BOOL _hasSubmitted,_drainScheduled,_finishScheduled;
     NSUInteger _priority,_backgroundPriority;
@@ -579,6 +596,7 @@ public:
 - (kern_return_t)submitBlit:(const GPU::Blit::ComputePlan &)plan source:(QcomMTLBuffer *)source destination:(QcomMTLBuffer *)destination;
 - (kern_return_t)execute:(QcomMTLOperation *)operation;
 - (kern_return_t)executeEvent:(QcomMTLOperation *)operation;
+- (kern_return_t)admitEventSignal:(QcomMTLOperation *)operation;
 - (kern_return_t)submitShader:(uint32_t)opcode payload:(NSData *)payload;
 - (kern_return_t)submitShaderBatch:(NSArray<QcomMTLOperation *> *)operations;
 @end
@@ -602,6 +620,7 @@ public:
     BOOL _presentationsSubmitted,_writesDrawable;
     BOOL _cleanupStarted,_cleanupFinished;
     uint64_t _completionToken,_timingIdentity;
+    uint64_t _localEventDeadline;
     NSUInteger _nextOperation;
     NSData *_executionResponsibleTasks;
     kern_return_t _eventResult;
@@ -618,6 +637,7 @@ public:
 - (BOOL)blocked;
 - (void)wake;
 - (void)resumeEvent:(kern_return_t)status;
+- (kern_return_t)waitLocalEvent:(QcomMTLOperation *)operation paused:(BOOL *)paused;
 - (NSArray *)copyResourcesAndResolveFences;
 - (void)recordBarrierWithResources:(NSArray *)resources;
 - (void)markScheduled;
@@ -1578,6 +1598,7 @@ QcomMTLLibrary *compileLibrary(QcomMTLDevice *device, NSData *data, BOOL msl, NS
     _completionNotifications=caps.flags&GPU::MetalCapabilities::Notifications;
     _surfaceFences=caps.flags&GPU::MetalCapabilities::SurfaceFences;
     _fenceDependencies=caps.flags&GPU::MetalCapabilities::FenceDependencies;
+    _localEventDependencies=caps.flags&GPU::MetalCapabilities::LocalEventDependencies;
     _metalDiagnosticsEnabled=caps.flags&GPU::MetalCapabilities::Diagnostics;
     // A540 sysmem draws are slower than the vector compute clear. Keep the
     // draw path available to the diagnostic comparison only.
@@ -2100,17 +2121,50 @@ QCOM_FALSE_QUERY(supportsPrimitiveMotionBlur)
 + (Protocol *)metalProtocol { return @protocol(MTLEvent); }
 - (instancetype)initWithDevice:(QcomMTLDevice *)device {
     if (!(self=[super init]) || !device) return nil;
-    _owner=device;_condition=[NSCondition new];return self;
+    _owner=device;_condition=[NSCondition new];_waiters=[NSMapTable weakToStrongObjectsMapTable];
+    return _condition && _waiters?self:nil;
 }
 - (id<MTLDevice>)device { return _owner; }
 - (BOOL)waitForValue:(uint64_t)value {
     NSDate *deadline=[NSDate dateWithTimeIntervalSinceNow:5.0];
     [_condition lock];
-    while (_value<value) if (![_condition waitUntilDate:deadline]) break;
-    BOOL reached=_value>=value;[_condition unlock];return reached;
+    while (_timeline.published()<value) {
+        if(_timeline.observe(value).state==MetalEvent::State::Failed || ![_condition waitUntilDate:deadline])break;
+    }
+    BOOL reached=_timeline.published()>=value;[_condition unlock];return reached;
 }
 - (void)signalValue:(uint64_t)value {
-    [_condition lock];if (value>_value) {_value=value;[_condition broadcast];}[_condition unlock];
+    [_condition lock];_timeline.publish(value);NSArray *ready=[[_waiters objectEnumerator] allObjects];[_waiters removeAllObjects];
+    [_condition broadcast];[_condition unlock];
+    for(dispatch_block_t wake in ready)dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT,0),wake);
+}
+- (MetalEvent::Admission)admitValue:(uint64_t)value source:(const GPU::Native::Dependencies::Reference *)source key:(MetalEvent::Timeline<>::Key *)key {
+    if(!source || !key)return MetalEvent::Admission::Invalid;
+    [_condition lock];const auto status=_timeline.announce(value,*source,*key);
+    NSArray *ready=nil;
+    if(status==MetalEvent::Admission::Created || status==MetalEvent::Admission::Coalesced) {
+        ready=[[_waiters objectEnumerator] allObjects];[_waiters removeAllObjects];[_condition broadcast];
+    }
+    [_condition unlock];
+    for(dispatch_block_t wake in ready)dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT,0),wake);
+    return status;
+}
+- (BOOL)retireSignal:(MetalEvent::Timeline<>::Key)key status:(kern_return_t)status {
+    [_condition lock];const BOOL retired=_timeline.complete(key,uint32_t(status));
+    NSArray *ready=retired?[[_waiters objectEnumerator] allObjects]:nil;
+    if(retired){[_waiters removeAllObjects];[_condition broadcast];}[_condition unlock];
+    for(dispatch_block_t wake in ready)dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT,0),wake);
+    return retired;
+}
+- (MetalEvent::Timeline<>::Observation)observeValue:(uint64_t)value queue:(uint64_t)queue identity:(uint64_t)identity waiter:(QcomMTLCommandBuffer *)waiter wake:(dispatch_block_t)wake {
+    [_condition lock];const auto observed=_timeline.observe(value,queue,identity);
+    if(observed.state==MetalEvent::State::Pending && waiter && wake)[_waiters setObject:[wake copy] forKey:waiter];
+    else if(waiter)[_waiters removeObjectForKey:waiter];
+    [_condition unlock];return observed;
+}
+- (NSDictionary *)qcomLocalEventStatistics {
+    if(!_owner->_metalDiagnosticsEnabled)return nil;
+    [_condition lock];NSDictionary *result=@{@"published":@(_timeline.published()),@"pending":@(_timeline.pending())};[_condition unlock];return result;
 }
 @end
 
@@ -3709,6 +3763,7 @@ static bool makeBlitDispatch(const GPU::Blit::ComputePlan &plan,GPU::Shader::Dis
     _priority=1;_backgroundPriority=2;
     _executionLock=[NSLock new];_ready=[NSMutableArray new];_retiring=[NSMutableArray new];
     _fenceUpdates=[NSMutableArray new];
+    _eventUpdates=[NSMutableArray new];
     _worker = dispatch_queue_create("QcomMTL.submit", DISPATCH_QUEUE_SERIAL);
     _callbacks = dispatch_queue_create("QcomMTL.callbacks", DISPATCH_QUEUE_SERIAL);
     _cleanup = dispatch_queue_create("QcomMTL.retired-resources", DISPATCH_QUEUE_SERIAL);
@@ -3765,6 +3820,8 @@ static bool makeBlitDispatch(const GPU::Blit::ComputePlan &plan,GPU::Shader::Dis
 - (void)dealloc {
     if(_completionSource)dispatch_source_cancel(_completionSource);
     [_owner->_transportLock lock];
+    for(QcomMTLEventSignal *update in _eventUpdates)[update->event retireSignal:update->key status:kIOReturnAborted];
+    [_eventUpdates removeAllObjects];
     if (_queue.id) _owner->_connection.deleteQueue((uint32_t)_queue.id);
     if (_blitParameters.id) {
         _owner->_connection.deleteResource(_blitParameters.id);
@@ -3975,6 +4032,8 @@ static bool makeBlitDispatch(const GPU::Blit::ComputePlan &plan,GPU::Shader::Dis
     else _owner->_nativeJobs=0;
     for(QcomMTLFencePoint *point in _fenceUpdates)[point finish:_completionError queue:0 token:0];
     [_fenceUpdates removeAllObjects];
+    for(QcomMTLEventSignal *update in _eventUpdates)[update->event retireSignal:update->key status:_completionError];
+    [_eventUpdates removeAllObjects];
 }
 - (void)armRetirement {
     if(_pollScheduled || (!_completions.pending() && !_completionError))return;
@@ -4017,6 +4076,12 @@ static bool makeBlitDispatch(const GPU::Blit::ComputePlan &plan,GPU::Shader::Dis
         _retiredToken=_completions.retired();
         for(NSUInteger i=_fenceUpdates.count;i;--i)
             if([_fenceUpdates[i-1] retireThrough:_retiredToken])[_fenceUpdates removeObjectAtIndex:i-1];
+        for(NSUInteger i=_eventUpdates.count;i;--i) {
+            QcomMTLEventSignal *update=_eventUpdates[i-1];
+            if(update->token>_retiredToken)continue;
+            if(![update->event retireSignal:update->key status:KERN_SUCCESS])status=kIOReturnIOError;
+            [_eventUpdates removeObjectAtIndex:i-1];
+        }
         if(retired)_nativeProgress=now;
         if(_completionSource) {
             if(watchdog)_watchdogRetired+=retired;else _eventRetired+=retired;
@@ -4178,6 +4243,29 @@ static bool makeBlitDispatch(const GPU::Blit::ComputePlan &plan,GPU::Shader::Dis
         auto status=[self submitCommands:batch.commands() count:batch.count()];if(status)return status;
         operation->_nativeRow=row;operation->_nativeByte=done;
     }
+    return KERN_SUCCESS;
+}
+- (kern_return_t)admitEventSignal:(QcomMTLOperation *)operation {
+    if(!_owner->_localEventDependencies || ![operation.event isKindOfClass:[QcomMTLEvent class]])return kIOReturnUnsupported;
+    // No preceding native work needs a GPU receipt. This also permits an
+    // empty first command buffer to signal an arbitrary full-width value.
+    if(_completions.issued()<=_retiredToken) {
+        [(QcomMTLEvent *)operation.event signalValue:operation.eventValue];return KERN_SUCCESS;
+    }
+    constexpr unsigned limit=GPU::MaxJobs*GPU::MaxQueues;
+    if(!_eventUpdates)return kIOReturnNoMemory;
+    if(_eventUpdates.count>=limit)return kern_return_t(GPU::Native::AdmissionDeferredStatus);
+    auto update=[QcomMTLEventSignal new];if(!update)return kIOReturnNoMemory;
+    const GPU::Native::Dependencies::Reference source{_queue.id,_queue.uniqueID,_completions.issued()};
+    auto event=(QcomMTLEvent *)operation.event;
+    const auto result=[event admitValue:operation.eventValue source:&source key:&update->key];
+    if(result==MetalEvent::Admission::Reached || result==MetalEvent::Admission::Coalesced)return KERN_SUCCESS;
+    if(result==MetalEvent::Admission::Full)return kern_return_t(GPU::Native::AdmissionDeferredStatus);
+    if(result!=MetalEvent::Admission::Created)return kIOReturnNoResources;
+    update->event=event;update->token=source.token;
+    if(update->token<=_retiredToken)return [event retireSignal:update->key status:KERN_SUCCESS]?KERN_SUCCESS:kIOReturnIOError;
+    @try {[_eventUpdates addObject:update];}
+    @catch(NSException *exception){(void)exception;[event retireSignal:update->key status:kIOReturnNoMemory];return kIOReturnNoMemory;}
     return KERN_SUCCESS;
 }
 - (kern_return_t)executeEvent:(QcomMTLOperation *)operation {
@@ -4439,6 +4527,38 @@ static bool makeBlitDispatch(const GPU::Blit::ComputePlan &plan,GPU::Shader::Dis
 - (void)resumeEvent:(kern_return_t)status {
     [_condition lock];BOOL active=_status<MTLCommandBufferStatusCompleted;
     if(active){_eventResult=status;_eventReady=YES;_blocked=NO;}[_condition unlock];if(active)[_queue abandon];
+}
+- (kern_return_t)waitLocalEvent:(QcomMTLOperation *)operation paused:(BOOL *)paused {
+    const auto now=nativeCompletionClock();if(!now)return kIOReturnIOError;
+    [_condition lock];_blocked=YES;[_condition unlock];
+    __weak QcomMTLCommandBuffer *weak=self;
+    auto event=(QcomMTLEvent *)operation.event;
+    const auto observation=[event observeValue:operation.eventValue queue:_queue->_queue.id identity:_queue->_queue.uniqueID waiter:self wake:^{[weak wake];}];
+    if(observation.state==MetalEvent::State::Pending) {
+        BOOL arm=NO;
+        [_condition lock];
+        if(!_localEventDeadline) {
+            _localEventDeadline=now>UINT64_MAX-5000000000ULL?UINT64_MAX:now+5000000000ULL;arm=YES;
+        }
+        const BOOL expired=now>=_localEventDeadline;
+        if(expired){_blocked=NO;_localEventDeadline=0;}[_condition unlock];
+        if(expired){_queue->_admissionPressureSince=0;return kIOReturnTimeout;}
+        if(arm)dispatch_after(dispatch_time(DISPATCH_TIME_NOW,5*NSEC_PER_SEC),dispatch_get_global_queue(QOS_CLASS_DEFAULT,0),^{[weak wake];});
+        // Registration and observation share the event lock. A signal which
+        // raced this return already cleared _blocked and queued another run.
+        *paused=YES;return KERN_SUCCESS;
+    }
+    [_condition lock];_blocked=NO;_localEventDeadline=0;[_condition unlock];
+    if(observation.state==MetalEvent::State::Failed) {
+        _queue->_admissionPressureSince=0;return observation.error?kern_return_t(observation.error):kIOReturnIOError;
+    }
+    if(observation.state==MetalEvent::State::Device) {
+        const auto command=GPU::Native::Dependencies::command(observation.source,true);
+        // Pre-Family admission defers this command while the source has not
+        // actually posted. A higher signal can then replace the chosen source.
+        return [_queue submitCommands:&command count:1];
+    }
+    _queue->_admissionPressureSince=0;return KERN_SUCCESS; // already published or same native FIFO
 }
 - (void)enqueue { [_queue schedule:self commit:NO]; }
 - (BOOL)canFlushDirectDrawable {
@@ -4707,6 +4827,9 @@ static bool makeBlitDispatch(const GPU::Blit::ComputePlan &plan,GPU::Shader::Dis
                         }
                         if(!status)status=kern_return_t(dependencies.error);
                     }
+                } else if(operation.event && _queue->_owner->_localEventDependencies && [operation.event isKindOfClass:[QcomMTLEvent class]]) {
+                    if(operation.signalEvent)status=[_queue admitEventSignal:operation];
+                    else {status=[self waitLocalEvent:operation paused:&paused];if(paused)break;}
                 } else if(operation.event && !operation.signalEvent) {
                     [_condition lock];BOOL ready=_eventPending && _eventReady,launch=!_eventPending;
                     if(ready){status=_eventResult;_eventPending=_eventReady=NO;}
