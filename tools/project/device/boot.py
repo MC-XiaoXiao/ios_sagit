@@ -11,7 +11,23 @@ import time
 
 from project.build.boot_format import check_efi
 from project.device.fastboot import Fastboot
-from project.device import usb_console
+from project.device import bridge, usb_console
+
+
+def wait_bridge(client: Fastboot, serial: str, timeout: float) -> None:
+    """Catch the hosted boot menu using only a read-only service query."""
+    deadline = time.monotonic() + timeout
+    probe = Fastboot(timeout=min(timeout, 1), commands=client.commands)
+    while time.monotonic() < deadline:
+        try:
+            if probe.getvar(serial, 'bridge-service') == '1':
+                return
+        except InterruptedError:
+            raise
+        except (OSError, ValueError, RuntimeError, TimeoutError):
+            pass
+        time.sleep(0.1)
+    raise TimeoutError('bridge USB service was not verified; kernel upload and console commands were not sent')
 
 
 def main(argv=None) -> int:
@@ -22,6 +38,8 @@ def main(argv=None) -> int:
     parser.add_argument('--console-serial', help='native XNU USB serial, distinct from Fastboot serial')
     parser.add_argument('--expected-sha256', help='required identity of the EFI input')
     parser.add_argument('--receipt', type=Path, help='candidate receipt containing packed_efi_sha256')
+    parser.add_argument('--kernel', type=Path, help='RAM kernel override; requires the EFI hosted bridge USB service')
+    parser.add_argument('--expected-kernel-sha256', help='required SHA256 of the kernel override')
     parser.add_argument('--timeout', type=float, default=45, help='Fastboot deadline in seconds')
     parser.add_argument('--console-seconds', type=float, default=90, help='total console readiness and command deadline')
     parser.add_argument('--command', action='append', default=[], help='root Bash command, executed once after readiness')
@@ -31,32 +49,61 @@ def main(argv=None) -> int:
         parser.error('timeouts must be finite and positive')
     if args.no_console and args.command:
         parser.error('--command requires console collection')
+    if args.expected_kernel_sha256 and not args.kernel:
+        parser.error('--expected-kernel-sha256 requires --kernel')
     try:
         expected = args.expected_sha256
+        expected_kernel = args.expected_kernel_sha256
         if args.receipt:
-            recorded = json.loads(args.receipt.read_text())['packed_efi_sha256']
+            receipt = json.loads(args.receipt.read_text())
+            if not isinstance(receipt, dict):
+                raise ValueError('candidate receipt must be a JSON object')
+            if receipt.get('external_kernel_required') and not args.kernel:
+                raise ValueError('candidate receipt requires --kernel; the EFI bundled kernel is a different candidate')
+            recorded = receipt['packed_efi_sha256']
             if not isinstance(recorded, str):
                 raise ValueError('receipt packed_efi_sha256 must be a string')
             if expected and expected.lower() != recorded.lower():
                 raise ValueError('--receipt and --expected-sha256 disagree')
             expected = recorded
-        if expected and not re.fullmatch(r'[a-fA-F0-9]{64}', expected):
-            raise ValueError('expected SHA256 must contain exactly 64 hexadecimal digits')
+            if args.kernel:
+                recorded_kernel = receipt['kernel_sha256']
+                if not isinstance(recorded_kernel, str):
+                    raise ValueError('receipt kernel_sha256 must be a string')
+                if expected_kernel and expected_kernel.lower() != recorded_kernel.lower():
+                    raise ValueError('--receipt and --expected-kernel-sha256 disagree')
+                expected_kernel = recorded_kernel
+        for required in (expected, expected_kernel):
+            if required and not re.fullmatch(r'[a-fA-F0-9]{64}', required):
+                raise ValueError('expected SHA256 must contain exactly 64 hexadecimal digits')
         data = args.efi.read_bytes()
         check_efi(data)
         digest = hashlib.sha256(data).hexdigest()
         if expected and digest != expected.lower():
             raise ValueError('EFI SHA256 differs from the expected candidate; no USB operation performed')
+        kernel_data = args.kernel.read_bytes() if args.kernel else None
+        if kernel_data is not None:
+            if not 32 <= len(kernel_data) <= 64 * 1024 * 1024 or kernel_data[:8] != bytes.fromhex('cffaedfe0c000001'):
+                raise ValueError('kernel override must be an unpacked arm64 Mach-O, at most 64 MiB')
+            kernel_digest = hashlib.sha256(kernel_data).hexdigest()
+            if expected_kernel and kernel_digest != expected_kernel.lower():
+                raise ValueError('kernel SHA256 differs from the expected candidate; no USB operation performed')
         args.output.mkdir(parents=True, exist_ok=False)
     except (OSError, ValueError, KeyError, TypeError) as error:
         parser.error(str(error))
     # Stage a private snapshot: edits to the build output cannot change this run.
     snapshot = args.output / 'payload.efi'
     snapshot.write_bytes(data)
+    kernel_snapshot = args.output / 'kernel.macho'
+    if kernel_data is not None:
+        kernel_snapshot.write_bytes(kernel_data)
     client = Fastboot(timeout=args.timeout)
     report = {'success': False, 'persistent_written': False, 'uart_used': False,
               'input': str(args.efi.resolve()), 'sha256': digest, 'bytes': len(data),
               'phase': 'prepared', 'commands': client.commands, 'console_attempts': []}
+    if kernel_data is not None:
+        report['kernel'] = {'input': str(args.kernel.resolve()), 'sha256': kernel_digest,
+                            'bytes': len(kernel_data)}
     def save():
         (args.output / 'session.json').write_text(json.dumps(report, indent=2) + '\n')
     save()
@@ -69,6 +116,19 @@ def main(argv=None) -> int:
         report['efi_started'] = True
         report['phase'] = 'efi-started'
         save()
+        if kernel_data is not None:
+            report['phase'] = 'bridge-wait'
+            save()
+            wait_bridge(client, serial, args.timeout)
+            report['phase'] = 'kernel-upload-pending'
+            save()
+            report['kernel']['upload'] = bridge.upload(client, serial, 'kernel', kernel_snapshot)
+            report['phase'] = 'kernel-verified'
+            save()
+            # No fallback to the EFI's bundled kernel after an uncertain upload.
+            client.run('continue', serial=serial)
+            report['phase'] = 'kernel-boot-requested'
+            save()
         if not args.no_console:
             deadline = time.monotonic() + args.console_seconds
             console_log = args.output / 'console.log'
