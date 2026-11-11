@@ -114,11 +114,17 @@ bool QcomGPUBuffer::gpuWritable() const
 bool QcomGPUBuffer::synchronize() const
 {
     auto *backing=root();
+    return backing->synchronizeRange(0,backing->length);
+}
+bool QcomGPUBuffer::synchronizeRange(uint64_t offset,uint64_t bytes) const
+{
+    auto *backing=root();
+    if(!GPU::range(backing->length,offset,bytes))return false;
     // The SDM835 kernel uses noncoherent ARM I/O. Flush performs cache clean
     // and invalidation to PoC through the original, prepared descriptor. Never
     // create a second CPU alias with conflicting cache attributes.
     return !backing->fShared || (backing->fPrepared && backing->fDMAPrepared &&
-        backing->fMemory->performOperation(kIOMemoryIncoherentIOFlush,0,backing->length)==kIOReturnSuccess);
+        backing->fMemory->performOperation(kIOMemoryIncoherentIOFlush,offset,bytes)==kIOReturnSuccess);
 }
 bool QcomGPUBuffer::overlaps(const QcomGPUBuffer *other,uint64_t offset,uint64_t bytes,
     uint64_t otherOffset,uint64_t otherBytes) const

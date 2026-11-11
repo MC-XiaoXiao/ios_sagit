@@ -65,6 +65,7 @@ class QcomGPU : public IOGPU {
         QcomGPUBuffer *ib = nullptr, *indices = nullptr, *scratch = nullptr, *buffers[GPU::Native::Memory::ResourcesPerJob] = {};
         OSArray *commandBuffers=nullptr;
         OSData *commandList=nullptr;
+        OSData *cachePlan=nullptr; // immutable copy of this job's authorized PTE footprint
         OSData *operationProfile=nullptr; // CPU-only trusted metadata; no client/program pointers
         QcomGPUAddressSpace *addressSpace = nullptr;
         uint32_t queue = 0, sequence = 0, bufferCount = 0,commandWords=0;
@@ -158,6 +159,7 @@ class QcomGPU : public IOGPU {
     UInt64 fStatisticsDeadline=0;
     GPU::Diagnostics::Snapshot fDiagnostics{};
     GPU::CacheMaintenance::Statistics fCachePrepare{},fCacheRetire{};
+    bool fCacheRanges=true;
     bool fSubmitTraceEnabled=false;
     bool fDirectShaderUploads=false;
     UInt32 fFramebuffer2DMode=0;
@@ -205,6 +207,7 @@ class QcomGPU : public IOGPU {
     bool stopHardware();
     void releaseHardware();
     bool finishJob(Job &, bool);
+    bool synchronizeJobBuffers(const Job &,GPU::CacheMaintenance::Statistics &,bool stopOnFailure);
     bool cancelFailedSurfaceAccess();
     QcomGPUBuffer *acquireIndirectBuffer();
     void recycleIndirectBuffer(QcomGPUBuffer *&);

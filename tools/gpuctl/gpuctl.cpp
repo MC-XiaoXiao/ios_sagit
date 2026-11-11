@@ -559,6 +559,11 @@ static int registryInfo(bool statisticsOnly=false,bool failuresOnly=false)
         "GPUSurfaceWaitSnapshot","GPUNativeSurfaceFencesCreated","GPUNativeSurfaceFencesDeferred","GPUNativeSurfaceFencesCompleted","GPUNativeSurfaceFencesFailed","GPUNativeQueuedAdmissionJobs","GPUCompositorQueuedAdmissionJobs",
         "GPUNativeAdmissionMaxDepth","GPUCompositorAdmissionMaxDepth",
         "GPUCPUReadDeferrals","GPUPipelineCapacityDeferrals",
+        "GPUCacheSelectedRanges","GPUCachePrepareOperations","GPUCachePrepareBytes",
+        "GPUCachePrepareWholeBackingBytes","GPUCachePrepareSelectedTransitions",
+        "GPUCachePrepareDuplicateOperations","GPUCachePrepareDuplicateBytes","GPUCachePrepareFailures",
+        "GPUCacheRetireOperations","GPUCacheRetireBytes","GPUCacheRetireWholeBackingBytes",
+        "GPUCacheRetireSelectedTransitions","GPUCacheRetireDuplicateOperations","GPUCacheRetireDuplicateBytes","GPUCacheRetireFailures",
         "GPURingPipeline","IOGPUNativeRingPipelineVersion","GPUNativeQueuedRingJobs","GPUCompositorQueuedRingJobs",
         "GPUNativeRingMaxDepth","GPUCompositorRingMaxDepth",
         "GPUNativeFramebufferScratchBytes","GPUCompositorFramebufferScratchBytes",
@@ -605,7 +610,7 @@ static int registryInfo(bool statisticsOnly=false,bool failuresOnly=false)
                         strcmp(key,"GPUNativeJobsCompleted") && strcmp(key,"GPUCompositorJobsSubmitted") &&
                         strcmp(key,"GPUCompositorJobsCompleted") && strcmp(key,"GPUNativeTicketsFailed") &&
                         strcmp(key,"GPUCompositorTicketsFailed"))continue;
-                    if(statisticsOnly && strcmp(key,"GPUStatistics") && strcmp(key,"GPUAddressSpaceStatistics") &&
+                    if(statisticsOnly && strncmp(key,"GPUCache",8) && strcmp(key,"GPUStatistics") && strcmp(key,"GPUAddressSpaceStatistics") &&
                         strcmp(key,"GPUPrivateTableCache") && strcmp(key,"GPUMemoryStatistics") &&
                         strcmp(key,"GPUCompletedResponsibleTaskIDs") && strncmp(key,"GPUMetal",8) &&
                         strcmp(key,"GPUTranslationCursor") && !strstr(key,"ShaderOperations") && !strstr(key,"Framebuffer") &&

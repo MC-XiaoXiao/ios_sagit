@@ -336,11 +336,15 @@ void QcomGPU::publishStatistics()
     setProperty("GPUCachePrepareDuplicateOperations",fCachePrepare.duplicateOperations,64);
     setProperty("GPUCachePrepareDuplicateBytes",fCachePrepare.duplicateBytes,64);
     setProperty("GPUCachePrepareFailures",fCachePrepare.failures,64);
+    setProperty("GPUCachePrepareWholeBackingBytes",fCachePrepare.wholeBackingBytes,64);
+    setProperty("GPUCachePrepareSelectedTransitions",fCachePrepare.selectedTransitions,64);
     setProperty("GPUCacheRetireOperations",fCacheRetire.operations,64);
     setProperty("GPUCacheRetireBytes",fCacheRetire.bytes,64);
     setProperty("GPUCacheRetireDuplicateOperations",fCacheRetire.duplicateOperations,64);
     setProperty("GPUCacheRetireDuplicateBytes",fCacheRetire.duplicateBytes,64);
     setProperty("GPUCacheRetireFailures",fCacheRetire.failures,64);
+    setProperty("GPUCacheRetireWholeBackingBytes",fCacheRetire.wholeBackingBytes,64);
+    setProperty("GPUCacheRetireSelectedTransitions",fCacheRetire.selectedTransitions,64);
     setProperty("GPUNativeJobsCompleted",fNativeCompleted,64);
     setProperty("GPUNativeTicketsFailed",fNativeFailed,64);
     setProperty("GPUCompositorJobsSubmitted",fCompositorSubmitted,64);
@@ -500,6 +504,8 @@ IOReturn QcomGPU::configureHardware(IOService *provider)
     fSecondaryIBCache=secondaryCache!=0;setProperty("GPUSecondaryIBCache",fSecondaryIBCache);
     UInt32 indexCache=1;PE_parse_boot_argn("gpu-index-cache",&indexCache,sizeof(indexCache));
     fIndexCache=indexCache!=0;setProperty("GPUIndexSnapshotCache",fIndexCache);
+    UInt32 cacheRanges=1;PE_parse_boot_argn("gpu-cache-ranges",&cacheRanges,sizeof(cacheRanges));
+    fCacheRanges=cacheRanges!=0;setProperty("GPUCacheSelectedRanges",fCacheRanges);
     UInt32 stagedChecks=1;PE_parse_boot_argn("gpu-admit-checks",&stagedChecks,sizeof(stagedChecks));
     fStagedAdmissionChecks=stagedChecks!=0;setProperty("GPUStagedAdmissionChecks",fStagedAdmissionChecks);
     kprintf("QcomGPU: staged-admission-checks=%u actual-poll/as-publication/retirement-checks=retained\n",fStagedAdmissionChecks);
@@ -722,6 +728,13 @@ void QcomGPU::recycleIndexSnapshot(QcomGPUBuffer *&buffer,bool clean)
     }
     OSSafeReleaseNULL(buffer);
 }
+bool QcomGPU::synchronizeJobBuffers(const Job &job,GPU::CacheMaintenance::Statistics &stats,bool stopOnFailure) {
+    if(job.cachePlan) {
+        const auto &plan=*static_cast<const GPU::MappingBounds::Plan *>(job.cachePlan->getBytesNoCopy());
+        return GPU::CacheMaintenance::synchronizeSelected(job.buffers,job.bufferCount,plan,stats,stopOnFailure);
+    }
+    return GPU::CacheMaintenance::synchronize(job.buffers,job.bufferCount,stats,stopOnFailure);
+}
 bool QcomGPU::finishJob(Job &job, bool success)
 {
     const auto retireBegin=job.retireStarted?job.retireStarted:mach_absolute_time();
@@ -745,7 +758,7 @@ bool QcomGPU::finishJob(Job &job, bool success)
     bool coherent=true;
     // Called only after a hardware timestamp or a proved CP/AXI drain. Make
     // GPU writes visible before publishing a successful native fence/token.
-    if (issued) coherent=GPU::CacheMaintenance::synchronize(job.buffers,job.bufferCount,fCacheRetire,false);
+    if (issued) coherent=synchronizeJobBuffers(job,fCacheRetire,false);
     // Keep the private sample cell until real completion, ASID retirement
     // and CPU coherence. Failed jobs retain it until a proved stop/restart.
     if(issued && success && coherent && job.execution.sequence && !fEngine.retireExecution(job.execution))coherent=false;
@@ -763,6 +776,7 @@ bool QcomGPU::finishJob(Job &job, bool success)
     // Private translations and their ASID are retired before any original
     // DMA mapping or descriptor can be destroyed.
     OSSafeReleaseNULL(job.addressSpace);
+    OSSafeReleaseNULL(job.cachePlan);
     for (unsigned i = 0; i < job.bufferCount; ++i) {
         job.buffers[i]->endGPUUse();
         job.buffers[i]->release();
@@ -1338,7 +1352,7 @@ bool QcomGPU::dispatchNextJob(QcomGPUNativeSubmission *selected)
         const auto *addressSpace=job.addressSpace?&context:nullptr;
         if(job.native) {
             const auto cacheBegin=mach_absolute_time();
-            if(!GPU::CacheMaintenance::synchronize(job.buffers,job.bufferCount,fCachePrepare,true)){faultHardware();return false;}
+            if(!synchronizeJobBuffers(job,fCachePrepare,true)){faultHardware();return false;}
             sampleNative(GPU::Diagnostics::CachePrepare,cacheBegin,mach_absolute_time(),job.native->compositor);
         }
         const auto depth=fEngine.lastIssued()-fEngine.lastCompleted()+1;

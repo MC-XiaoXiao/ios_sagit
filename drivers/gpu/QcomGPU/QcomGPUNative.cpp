@@ -2325,15 +2325,23 @@ IOReturn QcomGPU::submitNative(QcomGPUCommandQueue *queue, IOGPUDevice *device,
     }
     trace.mark(GPU::Diagnostics::Encoding);
     job.encodingTicks=mach_absolute_time()-encodingBegin;
-    // Whole-resource cache preparation belongs immediately before dispatch,
+    // Cache preparation belongs immediately before dispatch,
     // after overlapping GPU users have retired. This also fixes the CPU-only
     // admission mode: encoding a second job must not clean an active writer.
     if (result==kIOReturnSuccess) {
         const auto addressBegin=mach_absolute_time();
         auto *mapper=OSDynamicCast(QcomGPUMapper,fMapper);
-        job.addressSpace=mapper?mapper->createAddressSpace(fRing,job.ib,job.indices,job.scratch,job.buffers,job.bufferCount,
-            job.commandBuffers,ticket->compositor,&encodingBindings.mappingPlan):nullptr;
-        if(!job.addressSpace)result=kIOReturnNoResources;
+        if(fCacheRanges && GPU::CacheMaintenance::canReduce(job.buffers,job.bufferCount,encodingBindings.mappingPlan)) {
+            job.cachePlan=OSData::withBytes(&encodingBindings.mappingPlan,sizeof(encodingBindings.mappingPlan));
+            if(!job.cachePlan)result=kIOReturnNoMemory;
+        }
+        const auto *mappingPlan=job.cachePlan?
+            static_cast<const GPU::MappingBounds::Plan *>(job.cachePlan->getBytesNoCopy()):&encodingBindings.mappingPlan;
+        if(result==kIOReturnSuccess) {
+            job.addressSpace=mapper?mapper->createAddressSpace(fRing,job.ib,job.indices,job.scratch,job.buffers,job.bufferCount,
+                job.commandBuffers,ticket->compositor,mappingPlan):nullptr;
+            if(!job.addressSpace)result=kIOReturnNoResources;
+        }
         job.addressSpaceTicks=mach_absolute_time()-addressBegin;
         trace.mark(GPU::Diagnostics::AddressSpace);
     }

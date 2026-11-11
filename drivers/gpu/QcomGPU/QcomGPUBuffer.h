@@ -33,6 +33,7 @@ public:
     void *bytes() const { return fBytes; }
     bool copyBytes(uint64_t offset, void *destination, uint64_t bytes) const;
     bool synchronize() const;
+    bool synchronizeRange(uint64_t rootOffset,uint64_t bytes) const;
     bool gpuWritable() const;
     bool overlaps(const QcomGPUBuffer *, uint64_t, uint64_t, uint64_t, uint64_t) const;
     bool overlapsRanges(const QcomGPUBuffer *,GPU::StridedRange,GPU::StridedRange) const;
