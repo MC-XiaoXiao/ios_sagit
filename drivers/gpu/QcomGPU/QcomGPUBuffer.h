@@ -5,6 +5,8 @@
 #include <IOKit/IOMapper.h>
 #include "GPUMemoryRanges.h"
 #include <GPUMetalTiming.h>
+#include <GPUPurgeableMemory.h>
+class QcomGPU;
 class QcomGPUBuffer : public OSObject {
     OSDeclareDefaultStructors(QcomGPUBuffer);
     IOMemoryDescriptor *fMemory = nullptr;
@@ -21,6 +23,13 @@ class QcomGPUBuffer : public OSObject {
     uint32_t fPageCount = 0;
     bool fShared = false;
     bool fPrepared = false,fDMAPrepared = false,fDMAAttempted = false;
+    GPU::Purgeable::Lifecycle fPurgeable;
+    task_t fPurgeableTask=nullptr; // explicit lifetime for deferred VM operations
+    bool suspendPurgeable();
+    GPU::Purgeable::Result restorePurgeable();
+    uint32_t fPurgeableFailureStage=0,fPurgeableBackendError=0;
+    bool fPurgeableAttemptFailed=false;
+    bool purgeableStatus(GPU::Purgeable::Stage,IOReturn);
     bool mapDMA(IOMapper *, GPU::MetalTiming::Record *timing = nullptr);
     bool indexPages();
     const QcomGPUBuffer *root() const { return fParent ? fParent : this; }
@@ -40,6 +49,10 @@ public:
     void beginGPUUse() { ++pending; if (fParent) ++fParent->pending; }
     void endGPUUse() { if (pending) --pending; if (fParent && fParent->pending) --fParent->pending; }
     uint32_t pendingGPU() const { return root()->pending; }
+    bool purgeableGPUReady() const {return root()->fPurgeable.gpuReady();}
+    bool purgeablePending() const {return root()->fPurgeable.pending();}
+    uint32_t purgeableState() const {return root()->fPurgeable.state();}
+    GPU::Purgeable::Result changePurgeable(uint32_t,QcomGPU &,GPU::Purgeable::Snapshot &,task_t owner=nullptr);
     const QcomGPUBuffer *backing() const { return root(); }
     uint64_t cacheMaintenanceBytes() const { return root()->fShared?root()->length:0; }
     bool mappedBy(const IOMapper *mapper) const {

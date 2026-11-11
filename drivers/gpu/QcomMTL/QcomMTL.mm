@@ -258,6 +258,7 @@ __attribute__((visibility("default")))
     NSLock *_inlinePoolLock;
     BOOL _inlinePoolStopped;
     uint32_t _inlinePressureLevel;
+    BOOL _nativePurgeableStorage,_purgeableStorageAvailable;
     dispatch_queue_t _memoryPressureQueue;
     dispatch_source_t _memoryPressureSource;
     uint64_t _memoryPressureSerial; // pressure queue only; invalidates pending continuations
@@ -290,6 +291,7 @@ __attribute__((visibility("default")))
 - (BOOL)qcomSetUniformBuffersEnabled:(BOOL)enabled;
 - (NSDictionary *)qcomUniformBufferStatistics;
 - (BOOL)qcomSetMemoryPressure:(NSUInteger)level;
+- (BOOL)qcomEnablePurgeableStorage;
 - (NSDictionary *)qcomMemoryPressureStatistics;
 - (void)handleMemoryPressure:(GPU::MemoryPressure::Level)level;
 - (void)reportMemoryPressure:(GPU::MemoryPressure::Level)level serial:(uint64_t)serial remaining:(unsigned)remaining;
@@ -365,6 +367,8 @@ public:
 - (instancetype)initWithDevice:(QcomMTLDevice *)device bytesNoCopy:(void *)bytes length:(NSUInteger)length options:(MTLResourceOptions)options deallocator:(void (^)(void *, NSUInteger))deallocator;
 - (instancetype)initWithRoot:(QcomMTLBuffer *)root allocation:(QcomMTLHeapAllocation *)allocation length:(NSUInteger)length options:(MTLResourceOptions)options;
 - (instancetype)initWithInlineRoot:(QcomMTLBuffer *)root offset:(NSUInteger)offset length:(NSUInteger)length;
+- (BOOL)nativeNonVolatile;
+- (NSDictionary *)qcomPurgeableStorageSnapshot;
 - (NSUInteger)protectionOptions;
 @end
 
@@ -1537,6 +1541,16 @@ QcomMTLLibrary *compileLibrary(QcomMTLDevice *device, NSData *data, BOOL msl, NS
     if(status)return nil;
     return @{@"bindings":@(value.bindings),@"fallbacks":@(value.fallbacks),@"ranges":@(value.ranges),@"staged_bytes":@(value.stagedBytes)};
 }
+- (BOOL)qcomEnablePurgeableStorage {
+    if(!_metalDiagnosticsEnabled || !_purgeableStorageAvailable)return NO;
+    [_transportLock lock];
+    if(__atomic_load_n(&_nativePurgeableStorage,__ATOMIC_ACQUIRE)){[_transportLock unlock];return YES;}
+    // Diagnostic opt-in precedes allocation. Existing resources may already
+    // have a metadata-only purge state, which cannot be silently reinterpreted.
+    const auto status=_allocated?kIOReturnBusy:_connection.enablePurgeableStorage();
+    if(!status)__atomic_store_n(&_nativePurgeableStorage,YES,__ATOMIC_RELEASE);
+    [_transportLock unlock];return status==KERN_SUCCESS;
+}
 - (BOOL)qcomSetMemoryPressure:(NSUInteger)level {
     if(!_metalDiagnosticsEnabled || !_memoryPressureQueue || level>GPU::MemoryPressure::Critical)return NO;
     dispatch_sync(_memoryPressureQueue,^{[self handleMemoryPressure:GPU::MemoryPressure::Level(level)];});
@@ -1677,6 +1691,7 @@ QcomMTLLibrary *compileLibrary(QcomMTLDevice *device, NSData *data, BOOL msl, NS
     _surfaceFences=caps.flags&GPU::MetalCapabilities::SurfaceFences;
     _fenceDependencies=caps.flags&GPU::MetalCapabilities::FenceDependencies;
     _localEventDependencies=caps.flags&GPU::MetalCapabilities::LocalEventDependencies;
+    _purgeableStorageAvailable=caps.flags&GPU::MetalCapabilities::PurgeableStorage;
     _metalDiagnosticsEnabled=caps.flags&GPU::MetalCapabilities::Diagnostics;
     // A540 sysmem draws are slower than the vector compute clear. Keep the
     // draw path available to the diagnostic comparison only.
@@ -2574,6 +2589,27 @@ static void reportUnsupportedMetalCall(id object,SEL selector) {
     if(!_heapAllocation){[NSException raise:NSInvalidArgumentException format:@"Only heap resources may become aliasable"];return;}
     [_heapAllocation->_heap releaseAllocation:_heapAllocation aliasable:YES];
 }
+- (NSDictionary *)qcomPurgeableStorageSnapshot {
+    if(_allocationRoot)return [_allocationRoot qcomPurgeableStorageSnapshot];
+    if(!_owner->_metalDiagnosticsEnabled || !__atomic_load_n(&_owner->_nativePurgeableStorage,__ATOMIC_ACQUIRE))return nil;
+    GPU::Purgeable::Snapshot value;
+    [_owner->_transportLock lock];
+    const auto status=_owner->_connection.purgeableResource(_resource.id,GPU::Purgeable::KeepCurrent,value);
+    if(!status)__atomic_store_n(&_purgeableState,NSUInteger(value.current),__ATOMIC_RELEASE);
+    [_owner->_transportLock unlock];if(status)return nil;
+    return @{@"native_id":@(_resource.id),@"address":@(value.address),@"allocation_bytes":@(value.allocationBytes),
+        @"state":@(value.current),@"eligible":@((value.flags&GPU::Purgeable::Eligible)!=0),
+        @"resident_dma":@((value.flags&GPU::Purgeable::Resident)!=0),@"pending":@((value.flags&GPU::Purgeable::Pending)!=0),
+        @"untracked":@((value.flags&GPU::Purgeable::Untracked)!=0),@"faulted":@((value.flags&GPU::Purgeable::Faulted)!=0),
+        @"counts_valid":@((value.flags&GPU::Purgeable::CountsValid)!=0),@"resident_pages":@(value.residentPages),
+        @"dirty_pages":@(value.dirtyPages),@"page_bytes":@(value.pageBytes),@"epoch":@(value.epoch),
+        @"suspends":@(value.suspends),@"restores":@(value.restores),@"vm_failures":@(value.vmFailures),@"deferrals":@(value.deferrals),
+        @"last_failure_stage":@(value.lastFailureStage),@"last_backend_error":@(value.lastBackendError)};
+}
+- (BOOL)nativeNonVolatile {
+    if(_allocationRoot)return [_allocationRoot nativeNonVolatile];
+    return _surface || _clientBytes || __atomic_load_n(&_purgeableState,__ATOMIC_ACQUIRE)==MTLPurgeableStateNonVolatile;
+}
 - (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)state {
     if (state<MTLPurgeableStateKeepCurrent || state>MTLPurgeableStateEmpty) {
         [NSException raise:NSInvalidArgumentException format:@"Invalid Metal purgeable state"];return MTLPurgeableStateNonVolatile;
@@ -2585,7 +2621,33 @@ static void reportUnsupportedMetalCall(id object,SEL selector) {
     // resource requests cannot discard memory belonging to that owner.
     if (_surface || _clientBytes) return MTLPurgeableStateNonVolatile;
     NSUInteger previous=__atomic_load_n(&_purgeableState,__ATOMIC_ACQUIRE);
-    if (state==MTLPurgeableStateKeepCurrent) return MTLPurgeableState(previous);
+    if (state==MTLPurgeableStateKeepCurrent && previous==MTLPurgeableStateNonVolatile)return MTLPurgeableState(previous);
+    if(__atomic_load_n(&_owner->_nativePurgeableStorage,__ATOMIC_ACQUIRE) && !_inlinePoolPage) {
+        GPU::Purgeable::Snapshot value;kern_return_t status=KERN_SUCCESS;bool identityFailure=false;
+        for(unsigned attempt=0;attempt<2001;++attempt) {
+            [_owner->_transportLock lock];status=_owner->_connection.purgeableResource(_resource.id,uint32_t(state),value);
+            if(!status) {
+                identityFailure=value.address!=_resource.gpuAddress || value.allocationBytes!=_resource.bytes;
+                if(!identityFailure)__atomic_store_n(&_purgeableState,NSUInteger(value.current),__ATOMIC_RELEASE);
+            }
+            [_owner->_transportLock unlock];
+            if(identityFailure){[NSException raise:NSInternalInconsistencyException format:@"Purgeable allocation identity changed"];return MTLPurgeableState(previous);}
+            if(status!=kIOReturnBusy || state!=MTLPurgeableStateNonVolatile || attempt==2000)break;
+            // Busy is returned before DMA restoration begins. Release the
+            // transport lock so completion polling/retirement can make room.
+            usleep(1000);
+        }
+        if(!status)return MTLPurgeableState(state==MTLPurgeableStateKeepCurrent?value.current:value.previous);
+        if(status!=kIOReturnUnsupported) {
+            if(state==MTLPurgeableStateNonVolatile) {
+                [NSException raise:NSMallocException format:@"Purgeable backing could not be restored (0x%x)",status];return MTLPurgeableState(previous);
+            }
+            [self->_owner reportMetalFailure:GPU::Diagnostics::Resource error:transportError(status)];
+            __atomic_store_n(&_purgeableState,NSUInteger(MTLPurgeableStateEmpty),__ATOMIC_RELEASE);
+            return MTLPurgeableState(previous);
+        }
+    }
+    if (state==MTLPurgeableStateKeepCurrent)return MTLPurgeableState(previous);
     // Native DMA backing remains wired and its address stays stable. Volatile
     // permits discarding but does not require reclamation. Empty invalidates
     // content without freeing memory still referenced by native jobs/views.
@@ -2901,6 +2963,7 @@ static void reportUnsupportedMetalCall(id object,SEL selector) {
 - (MTLHazardTrackingMode)hazardTrackingMode { return _memoryless?MTLHazardTrackingMode((_memorylessOptions&MTLResourceHazardTrackingModeMask)>>MTLResourceHazardTrackingModeShift):_backing.hazardTrackingMode; }
 - (MTLResourceOptions)resourceOptions { return _memoryless?_memorylessOptions:_backing.resourceOptions; }
 - (NSUInteger)protectionOptions { return _backing.protectionOptions; }
+- (BOOL)nativeNonVolatile {return [_backing nativeNonVolatile];}
 - (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)state { return [_backing setPurgeableState:state]; }
 - (id<MTLHeap>)heap {return _backing.heap;}
 - (NSUInteger)heapOffset {return self.heap.type==MTLHeapTypePlacement?_offset:0;}
@@ -4634,7 +4697,7 @@ static bool makeBlitDispatch(const GPU::Blit::ComputePlan &plan,GPU::Shader::Dis
         BOOL valid=NO;NSArray *live=[operation copyLiveResourcesWithValidity:&valid];[commitResources addObjectsFromArray:live];
         if(!valid){if(!_error)_error=failure(@"An unretained command resource expired before commit",MTLCommandBufferErrorInvalidResource);continue;}
         for (id resource in live) if ([resource isKindOfClass:[QcomMTLBuffer class]] || [resource isKindOfClass:[QcomMTLTexture class]]) {
-            if ([resource setPurgeableState:MTLPurgeableStateKeepCurrent]!=MTLPurgeableStateNonVolatile && !_error)
+            if (![resource nativeNonVolatile] && !_error)
                 _error=failure(@"A command resource is volatile or empty at commit",MTLCommandBufferErrorInvalidResource);
         }
         if(!operation.fence)continue;

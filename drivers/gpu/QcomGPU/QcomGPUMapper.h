@@ -42,6 +42,9 @@ public:
     bool kernelContextSelected() const; // read-only check; permits a recorded non-stalled fault
     bool retainsMemory(IOMemoryDescriptor *) const;
     bool validateBufferMapping(const QcomGPUBuffer &,IOMemoryDescriptor *,IODMACommand *) const;
+    bool armPurgeableUnmap(IOMemoryDescriptor *,IODMACommand *,uint64_t,uint64_t);
+    bool parkedPurgeableMapping(IOMemoryDescriptor *,IODMACommand *,uint64_t,uint64_t) const;
+    bool releasePurgeableReservation(IOMemoryDescriptor *,IODMACommand *,uint64_t,uint64_t);
     uint64_t getPageSize() const APPLE_KEXT_OVERRIDE {return 4096;}
     IOReturn iovmMapMemory(IOMemoryDescriptor *,uint64_t,uint64_t,uint32_t,const IODMAMapSpecification *,
         IODMACommand *,const IODMAMapPageList *,uint64_t *,uint64_t *) APPLE_KEXT_OVERRIDE;

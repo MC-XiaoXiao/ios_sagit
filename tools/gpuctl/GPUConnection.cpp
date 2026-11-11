@@ -189,6 +189,20 @@ kern_return_t NativeConnection::uniformBufferStatistics(UniformBuffers::Statisti
     if(!status && (value.version!=1 || value.bytes!=sizeof(value)))return Error;
     if(!status)out=value;return status;
 }
+kern_return_t NativeConnection::enablePurgeableStorage() {
+    const uint64_t input[]={Purgeable::Version,1};
+    return call(Purgeable::PolicySelector,input,2,nullptr,0,nullptr,0);
+}
+kern_return_t NativeConnection::purgeableResource(uint32_t resource,uint32_t state,Purgeable::Snapshot &out) {
+    Purgeable::Request request;request.resource=resource;request.state=state;
+    if(!Purgeable::valid(request))return BadArgument;
+    Purgeable::Snapshot value;
+    const auto status=call(Purgeable::Selector,nullptr,0,&request,sizeof(request),&value,sizeof(value));
+    if(!status && (value.version!=Purgeable::Version || value.bytes!=sizeof(value) || value.reserved || value.lastFailureStage>uint32_t(Purgeable::Stage::PageCounts) || (value.flags&~63u) ||
+        value.previous<Purgeable::NonVolatile || value.previous>Purgeable::Empty ||
+        value.current<Purgeable::NonVolatile || value.current>Purgeable::Empty || !value.address || !value.allocationBytes))return Error;
+    if(!status)out=value;return status;
+}
 kern_return_t NativeConnection::memoryPressure(const MemoryPressure::Request &request,MemoryPressure::Snapshot &out) {
     if(!MemoryPressure::valid(request))return BadArgument;
     MemoryPressure::Snapshot value;

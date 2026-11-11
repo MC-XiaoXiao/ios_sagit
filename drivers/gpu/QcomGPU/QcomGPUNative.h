@@ -59,6 +59,7 @@ public:
     bool ownedBy(IOGPUDevice *owner) const { return fOwner == owner; }
     UInt64 chargedBytes() const { return fCharge; }
     QcomGPUBuffer *buffer() const;
+    QcomGPUBuffer *purgeableStorage() const;
     const GPU::Surface::Info *surfaceInfo() const { return fSurface ? &fSurfaceInfo : nullptr; }
     IOSurface *surface() const { return fSurface; } // borrowed while resource retained
     void markSurfaceWritten();

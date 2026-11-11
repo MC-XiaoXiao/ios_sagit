@@ -119,10 +119,15 @@ public:
         if (r->phase!=Phase::Mapped) return Busy;
         r->phase=Phase::Retiring;return OK;
     }
-    Status finishUnmap(uint64_t identity,Status status) {
+    Status finishUnmap(uint64_t identity,Status status,bool keepReservation=false) {
         auto *r=find(identity);if (!r || r->phase!=Phase::Retiring) return Invalid;
         if (status!=OK) { r->phase=Phase::Quarantined;return status==TimedOut || status==Failed ? status : Stale; }
-        clear(*r);return OK;
+        // A purgeable root can drop physical mappings while retaining its VA,
+        // guards and exact memory/command tokens. Reserved never grants DMA;
+        // the same owner must complete a new map before mapped() succeeds.
+        if(keepReservation)r->phase=Phase::Reserved;
+        else clear(*r);
+        return OK;
     }
     Status quarantine(uint64_t identity) {
         auto *r=find(identity);if (!r || r->phase==Phase::Retired) return Invalid;

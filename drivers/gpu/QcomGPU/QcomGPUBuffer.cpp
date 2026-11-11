@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: BSD-2-Clause
 #include "QcomGPUBuffer.h"
+#include "QcomGPU.h"
+#include <kern/task.h>
+#include <mach/vm_param.h>
 #include "QcomGPUMapper.h"
 #include "AdrenoSubmit.h"
 #include "GPUSurfaceProtocol.h"
@@ -169,9 +172,114 @@ bool QcomGPUBuffer::physicalPage(unsigned index,uint64_t &physical) const
     physical=page.physical;
     return physical && !(physical&(GPU::PageBytes-1));
 }
+bool QcomGPUBuffer::purgeableStatus(GPU::Purgeable::Stage stage,IOReturn status)
+{
+    if(status==kIOReturnSuccess)return true;
+    if(!fPurgeableAttemptFailed){fPurgeableFailureStage=uint32_t(stage);fPurgeableBackendError=uint32_t(status);fPurgeableAttemptFailed=true;}
+    return false;
+}
+bool QcomGPUBuffer::suspendPurgeable()
+{
+    using Stage=GPU::Purgeable::Stage;
+    auto *mapper=OSDynamicCast(QcomGPUMapper,fMapper);
+    if(fParent || fShared || !mapper || !fDMA || !fPrepared || !fDMAPrepared || !fDMAAttempted ||
+        !mapper->armPurgeableUnmap(fMemory,fDMA,address,GPU::pageSpanBytes(length)))
+        return purgeableStatus(Stage::ParkArm,kIOReturnIOError);
+    OSSafeReleaseNULL(fReadMap);
+    // Native completion can consume its metadata on error. Keep every owner
+    // on an uncertain result; Lifecycle makes that failure sticky.
+    const auto completed=fDMA->complete();fDMAPrepared=false;
+    if(!purgeableStatus(Stage::DMAComplete,completed))return false;
+    fDMAAttempted=false;
+    if(!purgeableStatus(Stage::DMAClear,fDMA->clearMemoryDescriptor(false)))return false;
+    if(!mapper->parkedPurgeableMapping(fMemory,fDMA,address,GPU::pageSpanBytes(length)))
+        return purgeableStatus(Stage::ParkProof,kIOReturnIOError);
+    const auto unwired=fMemory->complete();fPrepared=false;
+    if(!purgeableStatus(Stage::MemoryComplete,unwired))return false;
+    if(fPages){IODelete(fPages,Page,fPageCount);fPages=nullptr;}
+    if(fLogicalPages){IODelete(fLogicalPages,uint16_t,fPageCount);fLogicalPages=nullptr;}
+    fPageCount=0;return true;
+}
+GPU::Purgeable::Result QcomGPUBuffer::restorePurgeable()
+{
+    namespace P=GPU::Purgeable;using Stage=P::Stage;
+    auto *mapper=OSDynamicCast(QcomGPUMapper,fMapper);
+    if(!mapper || !fDMA || fPrepared || fDMAPrepared || fDMAAttempted ||
+        !mapper->parkedPurgeableMapping(fMemory,fDMA,address,GPU::pageSpanBytes(length))) {
+        purgeableStatus(Stage::ParkProof,kIOReturnIOError);return P::Result::Fault;
+    }
+    // Owned pageable IOBuffer MDs use IOGeneralMemoryDescriptor::prepare.
+    // Its wireVirtual abort releases partial UPLs and a failed prepare never
+    // increments wireCount. No DMA was attempted: retrying this allocation
+    // failure is safe and must not quarantine unrelated clients.
+    if(!purgeableStatus(Stage::MemoryPrepare,fMemory->prepare()))return P::Result::Deferred;
+    fPrepared=true;
+    // VM zero-fill can use a cacheable physical mapping before NC attributes
+    // are installed. Publish it before any restored GPU PTE is made usable.
+    if(!purgeableStatus(Stage::ZeroFillPublish,fMemory->performOperation(kIOMemoryIncoherentIOFlush,0,length)) ||
+        !purgeableStatus(Stage::DMASet,fDMA->setMemoryDescriptor(fMemory,false)))return P::Result::Fault;
+    fDMAAttempted=true;
+    if(!purgeableStatus(Stage::DMAPrepare,fDMA->prepare()))return P::Result::Fault;
+    fDMAPrepared=true;
+    UInt64 offset=0;UInt32 count=1;IODMACommand::Segment64 segment{};
+    if(!purgeableStatus(Stage::Segments,fDMA->gen64IOVMSegments(&offset,&segment,&count)))return P::Result::Fault;
+    if(count!=1 || offset!=length || segment.fLength!=length || segment.fIOVMAddr!=address) {
+        purgeableStatus(Stage::Segments,kIOReturnIOError);return P::Result::Fault;
+    }
+    if(!indexPages()){purgeableStatus(Stage::PhysicalIndex,kIOReturnIOError);return P::Result::Fault;}
+    if(!mapper->validateBufferMapping(*this,fMemory,fDMA)) {
+        purgeableStatus(Stage::MappingValidation,kIOReturnIOError);return P::Result::Fault;
+    }
+    return P::Result::Success;
+}
+GPU::Purgeable::Result QcomGPUBuffer::changePurgeable(uint32_t wanted,QcomGPU &gpu,GPU::Purgeable::Snapshot &out,task_t owner)
+{
+    namespace P=GPU::Purgeable;
+    out={};out.address=address;out.allocationBytes=length;fPurgeableAttemptFailed=false;
+    if(fParent || fShared || !OSDynamicCast(IOBufferMemoryDescriptor,fMemory) || (owner && fPurgeableTask && owner!=fPurgeableTask))return P::Result::Unsupported;
+    if(!fPurgeable.eligible()) {
+        IOOptionBits state=0;
+        if(!owner || !fPrepared || !fDMAPrepared || fMemory->setPurgeable(kIOMemoryPurgeableKeepCurrent,&state)!=kIOReturnSuccess ||
+            state!=kIOMemoryPurgeableNonVolatile)return P::Result::Unsupported;
+        task_reference(owner);fPurgeableTask=owner;fPurgeable.enable();
+    }
+    struct Hooks {
+        QcomGPUBuffer &buffer;QcomGPU &gpu;
+        bool idle() const {return !buffer.pendingGPU() && gpu.nativePurgeableIdle();}
+        bool ready() const {return gpu.nativeAddressSpacesReady();}
+        bool suspend() {return buffer.suspendPurgeable();}
+        P::Result restore() {return buffer.restorePurgeable();}
+        bool vm(uint32_t wanted,uint32_t &previous) {
+            IOOptionBits old=0;
+            const auto result=buffer.fMemory->setPurgeable(wanted,&old);previous=old;
+            const auto stage=wanted==P::KeepCurrent?P::Stage::VMQuery:wanted==P::NonVolatile?P::Stage::VMLock:P::Stage::VMSet;
+            return buffer.purgeableStatus(stage,result);
+        }
+    } hooks{*this,gpu};
+    uint32_t previous=0;const auto result=fPurgeable.change(wanted,hooks,previous);
+    fPurgeable.snapshot(out);out.previous=previous;out.pageBytes=PAGE_SIZE;
+    IOByteCount resident=0,dirty=0;
+    if(purgeableStatus(P::Stage::PageCounts,fMemory->getPageCounts(&resident,&dirty))) {
+        out.flags|=P::CountsValid;out.residentPages=resident;out.dirtyPages=dirty;
+    }
+    out.lastFailureStage=fPurgeableFailureStage;out.lastBackendError=fPurgeableBackendError;
+    return result;
+}
 void QcomGPUBuffer::free()
 {
     if (fParent) { OSSafeReleaseNULL(fParent); OSObject::free(); return; }
+    if(fPurgeable.phase()==GPU::Purgeable::Phase::Faulted) {
+        IOLog("QcomGPU: purgeable DMA transition unproved; backing quarantined\n");return;
+    }
+    if(fPurgeable.phase()==GPU::Purgeable::Phase::Suspended) {
+        auto *mapper=OSDynamicCast(QcomGPUMapper,fMapper);
+        if(!mapper || !mapper->releasePurgeableReservation(fMemory,fDMA,address,GPU::pageSpanBytes(length))) {
+            IOLog("QcomGPU: purgeable VA reservation release unproved; backing quarantined\n");return;
+        }
+        // suspendPurgeable already cleared this descriptor successfully. Drop
+        // the now-unmapped command without replaying native clear/completion.
+        OSSafeReleaseNULL(fDMA);
+    }
     if (fDMA) {
         auto *mapper=OSDynamicCast(QcomGPUMapper,fMapper);
         if(fDMAAttempted && !fDMAPrepared && (!mapper || mapper->retainsMemory(fMemory))) {
@@ -199,5 +307,7 @@ void QcomGPUBuffer::free()
     OSSafeReleaseNULL(fMapper);
     if (fPages) { IODelete(fPages,Page,fPageCount); fPages=nullptr; }
     if (fLogicalPages) { IODelete(fLogicalPages,uint16_t,fPageCount); fLogicalPages=nullptr; }
-    OSSafeReleaseNULL(fMemory); OSObject::free();
+    OSSafeReleaseNULL(fMemory);
+    if(fPurgeableTask){task_deallocate(fPurgeableTask);fPurgeableTask=nullptr;}
+    OSObject::free();
 }

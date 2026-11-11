@@ -286,7 +286,14 @@ QcomGPUBuffer *QcomGPUResource::buffer() const
 {
     if (fType==GPU::Native::IOSurface) return fSurfaceView;
     auto *mapping = OSDynamicCast(QcomGPUMemoryMap, nativeMap);
-    return mapping ? mapping->buffer() : nullptr;
+    auto *buffer=mapping?mapping->buffer():nullptr;
+    return buffer && buffer->purgeableGPUReady()?buffer:nullptr;
+}
+QcomGPUBuffer *QcomGPUResource::purgeableStorage() const
+{
+    if(fType!=GPU::Native::Buffer)return nullptr;
+    auto *mapping=OSDynamicCast(QcomGPUMemoryMap,nativeMap);
+    return mapping?mapping->buffer():nullptr;
 }
 void QcomGPUResource::markSurfaceWritten()
 {
@@ -625,6 +632,7 @@ class QcomGPUDeviceUserClient : public IOGPUDeviceUserClient {
     bool fActive = false, fClosing = false, fCloseIssued = false, fStandaloneClose = false;
     bool fDiagnosticCompositor = false; // immutable owning-task diagnostic classification
     bool fUniformBuffers = true;
+    bool fPurgeableStorageAllowed = false;
     GPU::UniformBuffers::Statistics fUniformStatistics;
     IOExternalMethodArguments *fActiveArguments = nullptr;
     QcomGPUNativeSubmission *fScheduledSubmission = nullptr;
@@ -677,7 +685,7 @@ public:
              selector==GPU::Diagnostics::MetalConfigurationSelector || selector==GPU::MetalTiming::ReportSelector || selector==GPU::MetalTiming::CopySelector ||
              selector==GPU::MetalCapabilities::Selector || selector==GPU::Native::Dependencies::StatisticsSelector ||
              selector==GPU::UniformBuffers::PolicySelector || selector==GPU::UniformBuffers::StatisticsSelector ||
-             selector==GPU::MemoryPressure::Selector) &&
+             selector==GPU::MemoryPressure::Selector || selector==GPU::Purgeable::Selector || selector==GPU::Purgeable::PolicySelector) &&
             (!device() || !QcomGPU::nativeShaderTask(device()->owningTask())))
             return kIOReturnNotPrivileged;
         if (selector < 6) ob = sizes[selector];
@@ -699,6 +707,8 @@ public:
             case GPU::Diagnostics::MetalFailureSelector: ib=sizeof(GPU::Diagnostics::MetalFailure);break;
             case GPU::Diagnostics::MetalConfigurationSelector: ni=1;ob=sizeof(uint64_t);break;
             case GPU::Diagnostics::LiveSelector: ni=1;ob=sizeof(GPU::Diagnostics::LiveSnapshot);break;
+            case GPU::Purgeable::PolicySelector: ni=2;break;
+            case GPU::Purgeable::Selector: ib=sizeof(GPU::Purgeable::Request);ob=sizeof(GPU::Purgeable::Snapshot);break;
             case GPU::MemoryPressure::Selector: ib=sizeof(GPU::MemoryPressure::Request);ob=sizeof(GPU::MemoryPressure::Snapshot);break;
             case GPU::UniformBuffers::PolicySelector: ni=2;break;
             case GPU::UniformBuffers::StatisticsSelector: ob=sizeof(GPU::UniformBuffers::Statistics);break;
@@ -784,6 +794,23 @@ public:
             return IOGPUDeviceUserClient::registerNotificationPort(
                 reinterpret_cast<mach_port_t>(uintptr_t(input[0])), 0, input[2]);
         }
+        if(selector==GPU::Purgeable::PolicySelector) {
+            auto *version=OSDynamicCast(OSNumber,fGPU->getProperty("GPUMetalDiagnosticVersion"));
+            if(!fGPU->nativePurgeableStorage() || !version || version->unsigned32BitValue()!=GPU::Diagnostics::MetalFailureVersion)return kIOReturnUnsupported;
+            if(a->scalarInput[0]!=GPU::Purgeable::Version || a->scalarInput[1]!=1)return kIOReturnBadArgument;
+            // Enable only. Disabling with suspended roots could make a client
+            // mistake an unmapped allocation for a restored NonVolatile one.
+            fPurgeableStorageAllowed=true;return kIOReturnSuccess;
+        }
+        if(selector==GPU::Purgeable::Selector) {
+            const auto &request=*static_cast<const GPU::Purgeable::Request *>(a->structureInput);
+            if(!GPU::Purgeable::valid(request))return kIOReturnBadArgument;
+            if(!fGPU->nativePurgeableStorage() || !fPurgeableStorageAllowed)return kIOReturnUnsupported;
+            auto *object=device()->copyResource(request.resource);auto *resource=OSDynamicCast(QcomGPUResource,object);
+            auto *storage=resource && resource->ownedBy(device())?resource->purgeableStorage():nullptr;
+            const auto result=fGPU->nativePurgeable(storage,request.state,*static_cast<GPU::Purgeable::Snapshot *>(a->structureOutput),device()->owningTask());
+            if(object)object->release();return result;
+        }
         if(selector==GPU::MemoryPressure::Selector) {
             return fGPU->nativeMemoryPressure(this,*static_cast<const GPU::MemoryPressure::Request *>(a->structureInput),
                 *static_cast<GPU::MemoryPressure::Snapshot *>(a->structureOutput));
@@ -826,6 +853,7 @@ public:
             flag("IOGPUNativeSubmission",GPU::MetalCapabilities::Ready);
             flag("IOGPUNativeAddressSpaces",GPU::MetalCapabilities::AddressSpaces);
             flag("IOGPUNativeImmutableBlitParameters",GPU::MetalCapabilities::ImmutableBlit);
+            if(fGPU->nativePurgeableStorage())caps.flags|=GPU::MetalCapabilities::PurgeableStorage;
             caps.flags|=GPU::MetalCapabilities::GMEM|GPU::MetalCapabilities::TiledMemoryless|GPU::MetalCapabilities::ASTCLDR;
             const struct Feature {const char *key;uint32_t bit;} features[]={
                 {"IOGPUNativeMixedShaderBatchVersion",GPU::MetalCapabilities::MixedBatch},
@@ -1478,6 +1506,7 @@ __attribute__((minsize)) IOBufferMemoryDescriptor *QcomGPU::createBufferMemoryDe
     // MapperNone overlaps kIOMapCacheMask in Buffer MD allocation options.
     // DMA always uses an explicit device mapper; do not OR the two modes.
     options = (options & ~kIOMapCacheMask) | kIOMapWriteCombineCache;
+    if(fPurgeableStorage && (options&kIOMemoryPageable))options|=kIOMemoryPurgeable;
     const bool trace=fMetalTiming!=nullptr;
     uint64_t marks[5];
     if(trace)marks[0]=mach_absolute_time();

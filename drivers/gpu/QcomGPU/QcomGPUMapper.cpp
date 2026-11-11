@@ -86,7 +86,7 @@ struct QcomGPUMapper::State {
     bool firmwarePinned=false,useTranslationCursor=true;
     SMMU::StreamAudit<> streamAudit; // State lock serializes capture/validation.
     struct PrivateRoot {QcomGPUAddressSpace *owner=nullptr;uint64_t ttbr=0;unsigned asid=0;} roots[GPU::MaxJobs];
-    struct Mapping {Ledger::Record lease{};IOMemoryDescriptor *memory=nullptr;IODMACommand *command=nullptr;} mappings[GPU::Native::Memory::MappingSlots]{};
+    struct Mapping {Ledger::Record lease{};IOMemoryDescriptor *memory=nullptr;IODMACommand *command=nullptr;bool parkRequested=false,parked=false;} mappings[GPU::Native::Memory::MappingSlots]{};
     uint32_t read(uint32_t offset) {
         auto v=*reinterpret_cast<volatile uint32_t *>(smmu->getVirtualAddress()+offset);
         // Match the loader's explicit 32-bit normalization for firmware-
@@ -651,6 +651,36 @@ bool QcomGPUMapper::validateBufferMapping(const QcomGPUBuffer &buffer,IOMemoryDe
         }
     IOLockUnlock(s.lock);return valid;
 }
+bool QcomGPUMapper::armPurgeableUnmap(IOMemoryDescriptor *memory,IODMACommand *command,uint64_t address,uint64_t bytes) {
+    if(!fState || !memory || !command)return false;auto &s=*fState;IOLockLock(s.lock);bool armed=false;
+    if(s.ready && !s.fault)for(auto &m:s.mappings)if(m.memory==memory && m.command==command &&
+        m.lease.address==address && m.lease.length==bytes && !m.parkRequested && !m.parked) {
+        const auto *r=s.ledger.lookup(reinterpret_cast<uintptr_t>(memory),reinterpret_cast<uintptr_t>(command),address,bytes);
+        if(r && r->identity==m.lease.identity && r->phase==State::Ledger::Phase::Mapped){m.parkRequested=true;armed=true;}
+        break;
+    }
+    IOLockUnlock(s.lock);return armed;
+}
+bool QcomGPUMapper::parkedPurgeableMapping(IOMemoryDescriptor *memory,IODMACommand *command,uint64_t address,uint64_t bytes) const {
+    if(!fState)return false;auto &s=*fState;IOLockLock(s.lock);bool parked=false;
+    for(const auto &m:s.mappings)if(m.memory==memory && m.command==command && m.lease.address==address && m.lease.length==bytes && m.parked) {
+        const auto *r=s.ledger.lookup(reinterpret_cast<uintptr_t>(memory),reinterpret_cast<uintptr_t>(command),address,bytes);
+        parked=r && r->identity==m.lease.identity && r->phase==State::Ledger::Phase::Reserved;break;
+    }
+    IOLockUnlock(s.lock);return parked;
+}
+bool QcomGPUMapper::releasePurgeableReservation(IOMemoryDescriptor *memory,IODMACommand *command,uint64_t address,uint64_t bytes) {
+    if(!fState)return false;auto &s=*fState;IOLockLock(s.lock);bool released=false;
+    for(auto &m:s.mappings)if(m.memory==memory && m.command==command && m.lease.address==address && m.lease.length==bytes && m.parked) {
+        // No PTE or TLB lease remains: the earlier successful park proved
+        // unmap+TLBSYNC. Cancel only that exact unmapped software reservation.
+        if(s.ledger.cancel(m.lease.identity)==QcomPower::OK) {
+            m={};command->release();memory->release();released=true;
+        }
+        break;
+    }
+    IOLockUnlock(s.lock);return released;
+}
 IOReturn QcomGPUMapper::iovmMapMemory(IOMemoryDescriptor *memory,uint64_t offset,uint64_t length,uint32_t options,
     const IODMAMapSpecification *spec,IODMACommand *command,const IODMAMapPageList *list,uint64_t *address,uint64_t *bytes) {
     using namespace QcomPower;
@@ -666,16 +696,32 @@ IOReturn QcomGPUMapper::iovmMapMemory(IOMemoryDescriptor *memory,uint64_t offset
     // mapBatched commits through State::sync: one full hardware audit before
     // TLBSYNC and before publishing the IOVA. Failed commits retain the lease.
     if(s.ready && !s.fault){
-        for(auto &m:s.mappings)if(!m.memory){slot=&m;break;}
+        bool resume=false;
+        for(auto &m:s.mappings)if(m.memory==memory && m.command==command){slot=&m;resume=m.parked;break;}
         State::Ledger::Record *record=nullptr;
         unsigned bits=spec && spec->numAddressBits && spec->numAddressBits<s.contract.inputBits?spec->numAddressBits:s.contract.inputBits;
-        status=slot?s.ledger.reserve(reinterpret_cast<uintptr_t>(memory),reinterpret_cast<uintptr_t>(command),length,pageOffset,spec?spec->alignment:1,bits,record):NotReady;
+        if(slot) {
+            const auto *held=s.ledger.lookup(reinterpret_cast<uintptr_t>(memory),reinterpret_cast<uintptr_t>(command),slot->lease.address,slot->lease.length);
+            const uint64_t alignment=spec && spec->alignment?spec->alignment:1;
+            const bool valid=resume && held && held->identity==slot->lease.identity && held->phase==State::Ledger::Phase::Reserved &&
+                !offset && held->requested==length && (held->address&4095)==pageOffset && !(alignment&(alignment-1)) &&
+                !(held->address&(alignment-1)) && held->address<(1ULL<<bits) && held->length<=(1ULL<<bits)-held->address;
+            status=valid?OK:Invalid;
+        } else {
+            for(auto &m:s.mappings)if(!m.memory){slot=&m;break;}
+            status=slot?s.ledger.reserve(reinterpret_cast<uintptr_t>(memory),reinterpret_cast<uintptr_t>(command),length,pageOffset,spec?spec->alignment:1,bits,record):NotReady;
+        }
         if(status==OK){
-            memory->retain();command->retain();*slot={*record,memory,command};
-            status=s.tables.mapBatched(record->address&~4095ULL,unsigned(record->length/4096),source,options&3);
-            if(status==OK){s.ledger.mapped(record->identity);*address=record->address;*bytes=record->length;}
-            else if(s.tables.faulted()){s.ledger.quarantine(record->identity);s.fault=true;}
-            else {s.ledger.cancel(record->identity);*slot={};command->release();memory->release();}
+            if(!resume){memory->retain();command->retain();*slot={*record,memory,command};}
+            const auto lease=slot->lease;
+            status=s.tables.mapBatched(lease.address&~4095ULL,unsigned(lease.length/4096),source,options&3);
+            if(status==OK){
+                status=s.ledger.mapped(lease.identity);
+                if(status==OK){slot->parked=false;slot->parkRequested=false;*address=lease.address;*bytes=lease.length;}
+                else {s.ledger.quarantine(lease.identity);s.fault=true;}
+            }
+            else if(s.tables.faulted()){s.ledger.quarantine(lease.identity);s.fault=true;}
+            else if(!resume){s.ledger.cancel(lease.identity);*slot={};command->release();memory->release();}
         }
     }
     bool fault=s.fault;IOLockUnlock(s.lock);if(fault)s.owner->mapperFault();return result(status);
@@ -689,8 +735,11 @@ IOReturn QcomGPUMapper::iovmUnmapMemory(IOMemoryDescriptor *memory,IODMACommand 
         // No lease or descriptor is released unless that commit succeeds.
         status=s.fault?Stale:OK;
         if(status==OK){status=s.ledger.beginUnmap(found->lease.identity,reinterpret_cast<uintptr_t>(memory),reinterpret_cast<uintptr_t>(command),address,bytes);
-            if(status==OK){status=s.tables.unmapBatched(address&~4095ULL,unsigned(bytes/4096));status=s.ledger.finishUnmap(found->lease.identity,status);}}
-        if(status==OK){*found={};command->release();memory->release();}else{s.ledger.quarantine(found->lease.identity);s.fault=true;}
+            if(status==OK){status=s.tables.unmapBatched(address&~4095ULL,unsigned(bytes/4096));status=s.ledger.finishUnmap(found->lease.identity,status,found->parkRequested);}}
+        if(status==OK){
+            if(found->parkRequested){found->parked=true;found->parkRequested=false;}
+            else {*found={};command->release();memory->release();}
+        }else{s.ledger.quarantine(found->lease.identity);s.fault=true;}
     }
     bool fault=s.fault;IOLockUnlock(s.lock);if(fault)s.owner->mapperFault();return result(status);
 }

@@ -432,6 +432,8 @@ void QcomGPU::publishStatistics()
     setProperty("GPUScratchCacheBytes",fScratchBuffers.bytes(),64);
     GPU::MemoryPressure::Snapshot pressure;copyMemoryPressure(pressure);
     setProperty("GPUMemoryPressureV1",&pressure,sizeof(pressure));
+    setProperty("GPUResourcePurgeableDeferredBytes",fPendingPurgeable.bytes(),64);
+    setProperty("GPUResourcePurgeableDeferredRoots",UInt64(fPendingPurgeable.count()),32);
     observePerformanceClocks();
 }
 void QcomGPU::sampleNative(GPU::Diagnostics::Stage stage,UInt64 begin,UInt64 end,bool compositor)
@@ -542,6 +544,8 @@ IOReturn QcomGPU::configureHardware(IOService *provider)
     fCompletionNotifications=pipe==5 || pipe==6;fNativeSurfaceFences=pipe==6;
     setProperty("GPUPipelinedAdmission",fPipelinedAdmission);setProperty("GPURingPipeline",fRingPipeline);
     kprintf("QcomGPU: pipelined-admission enabled=%u producer-alias-check=1\n",fPipelinedAdmission);
+    UInt32 purgeableStorage=0;PE_parse_boot_argn("gpu-purgeable",&purgeableStorage,sizeof(purgeableStorage));
+    fPurgeableStorage=purgeableStorage==1;setProperty("GPUResourcePurgeableStorageVersion",fPurgeableStorage?1:0,32);
     UInt32 secondaryCache=1;PE_parse_boot_argn("gpu-ib-cache",&secondaryCache,sizeof(secondaryCache));
     fSecondaryIBCache=secondaryCache!=0;setProperty("GPUSecondaryIBCache",fSecondaryIBCache);
     UInt32 indexCache=1;PE_parse_boot_argn("gpu-index-cache",&indexCache,sizeof(indexCache));
@@ -677,6 +681,36 @@ IOReturn QcomGPU::verifyAddressSpaces()
         IODelay(10);
     }
     faultHardware();return kIOReturnTimeout;
+}
+IOReturn QcomGPU::nativePurgeable(QcomGPUBuffer *buffer,uint32_t wanted,GPU::Purgeable::Snapshot &out,task_t owner)
+{
+    if(!fPurgeableStorage || !buffer)return kIOReturnUnsupported;
+    const auto result=buffer->changePurgeable(wanted,*this,out,owner);
+    if(result==GPU::Purgeable::Result::Fault){setProperty("GPUResourcePurgeableLastFailureStage",UInt64(out.lastFailureStage),32);setProperty("GPUResourcePurgeableLastBackendError",UInt64(out.lastBackendError),32);quarantineHardware();return kIOReturnIOError;}
+    if(buffer->purgeablePending()) {
+        if(!fPendingPurgeable.insert(buffer))out.flags|=GPU::Purgeable::Untracked;
+    } else fPendingPurgeable.remove(buffer);
+    switch(result) {
+    case GPU::Purgeable::Result::Success:return kIOReturnSuccess;
+    case GPU::Purgeable::Result::Deferred:
+        // Advisory discard may wait for retirement. A failed NonVolatile
+        // restore must never be reported as a usable allocation.
+        return wanted==GPU::Purgeable::NonVolatile?kIOReturnBusy:kIOReturnSuccess;
+    case GPU::Purgeable::Result::Unsupported:return kIOReturnUnsupported;
+    default:return kIOReturnIOError;
+    }
+}
+__attribute__((noinline,minsize)) void QcomGPU::reapPurgeable()
+{
+    if(!fPurgeableStorage || !nativePurgeableIdle())return;
+    fPendingPurgeable.reap(4,[&](QcomGPUBuffer *buffer) {
+        if(buffer->purgeablePending()) {
+            GPU::Purgeable::Snapshot out;
+            const auto result=buffer->changePurgeable(buffer->purgeableState(),*this,out);
+            if(result==GPU::Purgeable::Result::Fault){setProperty("GPUResourcePurgeableLastFailureStage",UInt64(out.lastFailureStage),32);setProperty("GPUResourcePurgeableLastBackendError",UInt64(out.lastBackendError),32);quarantineHardware();return GPU::Purgeable::Visit::Stop;}
+        }
+        return buffer->purgeablePending()?GPU::Purgeable::Visit::Keep:GPU::Purgeable::Visit::Remove;
+    });
 }
 void QcomGPU::copyMemoryPressure(GPU::MemoryPressure::Snapshot &out) const
 {
@@ -1080,6 +1114,7 @@ void QcomGPU::releaseHardware()
     if((fMapper || fRegisterMap) && !powerReady()){quarantineHardware();return;}
     // Keep the pool throughout warm operation/recovery. Complete its original
     // DMA mappings only after a proved hardware stop, before mapper shutdown.
+    fPendingPurgeable.drain();
     while(auto *buffer=fIndirectBuffers.pop())buffer->release();
     while(auto *buffer=fScratchBuffers.pop())buffer->release();
     while(auto *buffer=fIndexBuffers.pop())buffer->release();
@@ -1646,6 +1681,7 @@ void QcomGPU::retireJobs()
         const auto index=(fJobHead+i)%GPU::MaxJobs;const auto &job=fJobs[index];
         if(job.sequence && !job.hardwareDone && (fActiveJob==GPU::MaxJobs || job.sequence<fJobs[fActiveJob].sequence))fActiveJob=index;
     }
+    reapPurgeable();if(fQuarantined)return;
     if(!dispatchNextJob())return;
     if(fJobCount) {
         // Native memory unprepare marks this before completion processing.
