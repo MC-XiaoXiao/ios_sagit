@@ -257,6 +257,10 @@ __attribute__((visibility("default")))
     NSUInteger _allocated;
     NSLock *_inlinePoolLock;
     BOOL _inlinePoolStopped;
+    uint32_t _inlinePressureLevel;
+    dispatch_queue_t _memoryPressureQueue;
+    dispatch_source_t _memoryPressureSource;
+    uint64_t _memoryPressureSerial; // pressure queue only; invalidates pending continuations
     GPU::MetalUpload::Pool<> _inlinePool;
     NSLock *_compilerLock;
     NSMapTable<NSString *, id> *_libraryCache;
@@ -285,6 +289,11 @@ __attribute__((visibility("default")))
 - (BOOL)qcomMetalDiagnosticsEnabled;
 - (BOOL)qcomSetUniformBuffersEnabled:(BOOL)enabled;
 - (NSDictionary *)qcomUniformBufferStatistics;
+- (BOOL)qcomSetMemoryPressure:(NSUInteger)level;
+- (NSDictionary *)qcomMemoryPressureStatistics;
+- (void)handleMemoryPressure:(GPU::MemoryPressure::Level)level;
+- (void)reportMemoryPressure:(GPU::MemoryPressure::Level)level serial:(uint64_t)serial remaining:(unsigned)remaining;
+- (void)drainMemoryPressure:(uint64_t)generation serial:(uint64_t)serial remaining:(unsigned)remaining;
 - (BOOL)qcomRenderClearEnabled;
 - (BOOL)qcomSetRenderClearEnabled:(BOOL)enabled;
 - (void)reportMetalTiming:(const GPU::MetalTiming::Record &)record;
@@ -1528,6 +1537,61 @@ QcomMTLLibrary *compileLibrary(QcomMTLDevice *device, NSData *data, BOOL msl, NS
     if(status)return nil;
     return @{@"bindings":@(value.bindings),@"fallbacks":@(value.fallbacks),@"ranges":@(value.ranges),@"staged_bytes":@(value.stagedBytes)};
 }
+- (BOOL)qcomSetMemoryPressure:(NSUInteger)level {
+    if(!_metalDiagnosticsEnabled || !_memoryPressureQueue || level>GPU::MemoryPressure::Critical)return NO;
+    dispatch_sync(_memoryPressureQueue,^{[self handleMemoryPressure:GPU::MemoryPressure::Level(level)];});
+    return YES;
+}
+- (NSDictionary *)qcomMemoryPressureStatistics {
+    GPU::MemoryPressure::Snapshot value;
+    [_transportLock lock];const auto status=_connection.memoryPressure({},value);[_transportLock unlock];
+    if(status)return nil;
+    [_inlinePoolLock lock];const auto pages=_inlinePool.count(),level=_inlinePressureLevel;const auto bytes=_inlinePool.bytes();[_inlinePoolLock unlock];
+    return @{@"source_active":@(_memoryPressureSource!=nil),@"level":@(value.level),@"local_level":@(level),
+        @"generation":@(value.generation),@"notifications":@(value.notifications),@"drains":@(value.drains),
+        @"dropped_buffers":@(value.droppedBuffers),@"dropped_cache_reference_bytes":@(value.droppedBytes),
+        @"deferred":@(value.deferred),@"cached_buffers":@(value.cachedBuffers),@"cached_bytes":@(value.cachedBytes),
+        @"inline_cached_pages":@(pages),@"inline_cached_bytes":@(bytes)};
+}
+- (void)handleMemoryPressure:(GPU::MemoryPressure::Level)level {
+    // Serialized with NORMAL and diagnostic notifications. No Objective-C
+    // resource walk, shader-cache walk or CPU access to cached buffer pages.
+    if(_memoryPressureSerial==UINT64_MAX)return;
+    const auto serial=++_memoryPressureSerial;
+    [_inlinePoolLock lock];_inlinePressureLevel=level;[_inlinePoolLock unlock];
+    [self reportMemoryPressure:level serial:serial remaining:64];
+}
+- (void)reportMemoryPressure:(GPU::MemoryPressure::Level)level serial:(uint64_t)serial remaining:(unsigned)remaining {
+    if(serial!=_memoryPressureSerial || !remaining)return;
+    GPU::MemoryPressure::Request request;request.operation=GPU::MemoryPressure::Report;request.level=level;
+    GPU::MemoryPressure::Snapshot value;
+    [_transportLock lock];const auto status=_connection.memoryPressure(request,value);[_transportLock unlock];
+    if(!status && level==GPU::MemoryPressure::Critical && (value.flags&GPU::MemoryPressure::More))
+        [self drainMemoryPressure:value.generation serial:serial remaining:64];
+    else if(status==kIOReturnBusy && remaining>1) {
+        __weak QcomMTLDevice *weakDevice=self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,25*NSEC_PER_MSEC),_memoryPressureQueue,^{
+            QcomMTLDevice *device=weakDevice;
+            if(device)[device reportMemoryPressure:level serial:serial remaining:remaining-1];
+        });
+    } else if(status)fprintf(stderr,"QCOM_MTL_MEMORY_PRESSURE pid=%d level=%u result=0x%x deferred=1\n",getpid(),unsigned(level),status);
+}
+- (void)drainMemoryPressure:(uint64_t)generation serial:(uint64_t)serial remaining:(unsigned)remaining {
+    if(serial!=_memoryPressureSerial || !remaining)return;
+    GPU::MemoryPressure::Request request;request.operation=GPU::MemoryPressure::Drain;
+    request.budget=GPU::MemoryPressure::MaxDrain;request.generation=generation;
+    GPU::MemoryPressure::Snapshot value;
+    [_transportLock lock];const auto status=_connection.memoryPressure(request,value);[_transportLock unlock];
+    // Faulted/inaccessible hardware retains its mapping leases. Bound retries;
+    // a later notification can retry. A stale generation never releases data.
+    if(!status && value.level==GPU::MemoryPressure::Critical && (value.flags&GPU::MemoryPressure::More)) {
+        __weak QcomMTLDevice *weakDevice=self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,25*NSEC_PER_MSEC),_memoryPressureQueue,^{
+            QcomMTLDevice *device=weakDevice;
+            if(device)[device drainMemoryPressure:value.generation serial:serial remaining:remaining-1];
+        });
+    }
+}
 - (BOOL)qcomRenderClearEnabled {return __atomic_load_n(&_renderClearEnabled,__ATOMIC_RELAXED);}
 - (BOOL)qcomSetRenderClearEnabled:(BOOL)enabled {
     if(!_metalDiagnosticsEnabled)return NO;
@@ -1629,9 +1693,28 @@ QcomMTLLibrary *compileLibrary(QcomMTLDevice *device, NSData *data, BOOL msl, NS
 
     [self initLimits];
     [self initFeatureQueries];
+    GPU::MemoryPressure::Snapshot pressure;
+    if(!_connection.memoryPressure({},pressure)) {
+        _memoryPressureQueue=dispatch_queue_create("org.darwin.QcomMTL.memory-pressure",DISPATCH_QUEUE_SERIAL);
+        _memoryPressureSource=dispatch_source_create(DISPATCH_SOURCE_TYPE_MEMORYPRESSURE,0,
+            DISPATCH_MEMORYPRESSURE_NORMAL|DISPATCH_MEMORYPRESSURE_WARN|DISPATCH_MEMORYPRESSURE_CRITICAL,_memoryPressureQueue);
+        if(_memoryPressureSource) {
+            static_assert(DISPATCH_MEMORYPRESSURE_NORMAL==1 && DISPATCH_MEMORYPRESSURE_WARN==2 &&
+                DISPATCH_MEMORYPRESSURE_CRITICAL==4,"memory pressure flag decoding");
+            __weak QcomMTLDevice *weakDevice=self;
+            dispatch_source_set_event_handler(_memoryPressureSource,^{
+                QcomMTLDevice *device=weakDevice;if(!device)return;
+                GPU::MemoryPressure::Level level;
+                if(GPU::MemoryPressure::dispatchLevel(dispatch_source_get_data(device->_memoryPressureSource),level))
+                    [device handleMemoryPressure:level];
+            });
+            dispatch_resume(_memoryPressureSource);
+        }
+    }
     return self;
 }
 - (void)dealloc {
+    if(_memoryPressureSource)dispatch_source_cancel(_memoryPressureSource);
     // Cached IDs still contribute to currentAllocatedSize. They have no ObjC
     // owner cycle, and must be released before closing their native device.
     while(_inlinePool.count()) {
@@ -2441,7 +2524,7 @@ static void reportUnsupportedMetalCall(id object,SEL selector) {
         bool cached=false;
         if(_inlinePoolPage && _inlinePoolRetired) {
             [_owner->_inlinePoolLock lock];
-            cached=!_owner->_inlinePoolStopped && _owner->_inlinePool.put(_resource);
+            cached=!_owner->_inlinePoolStopped && _owner->_inlinePressureLevel==GPU::MemoryPressure::Normal && _owner->_inlinePool.put(_resource);
             [_owner->_inlinePoolLock unlock];
         }
         if(!cached) {

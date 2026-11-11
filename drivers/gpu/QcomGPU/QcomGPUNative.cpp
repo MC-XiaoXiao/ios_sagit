@@ -676,7 +676,8 @@ public:
              selector==GPU::Diagnostics::MetalFailureSelector || selector==GPU::Diagnostics::LiveSelector ||
              selector==GPU::Diagnostics::MetalConfigurationSelector || selector==GPU::MetalTiming::ReportSelector || selector==GPU::MetalTiming::CopySelector ||
              selector==GPU::MetalCapabilities::Selector || selector==GPU::Native::Dependencies::StatisticsSelector ||
-             selector==GPU::UniformBuffers::PolicySelector || selector==GPU::UniformBuffers::StatisticsSelector) &&
+             selector==GPU::UniformBuffers::PolicySelector || selector==GPU::UniformBuffers::StatisticsSelector ||
+             selector==GPU::MemoryPressure::Selector) &&
             (!device() || !QcomGPU::nativeShaderTask(device()->owningTask())))
             return kIOReturnNotPrivileged;
         if (selector < 6) ob = sizes[selector];
@@ -698,6 +699,7 @@ public:
             case GPU::Diagnostics::MetalFailureSelector: ib=sizeof(GPU::Diagnostics::MetalFailure);break;
             case GPU::Diagnostics::MetalConfigurationSelector: ni=1;ob=sizeof(uint64_t);break;
             case GPU::Diagnostics::LiveSelector: ni=1;ob=sizeof(GPU::Diagnostics::LiveSnapshot);break;
+            case GPU::MemoryPressure::Selector: ib=sizeof(GPU::MemoryPressure::Request);ob=sizeof(GPU::MemoryPressure::Snapshot);break;
             case GPU::UniformBuffers::PolicySelector: ni=2;break;
             case GPU::UniformBuffers::StatisticsSelector: ob=sizeof(GPU::UniformBuffers::Statistics);break;
             default: return kIOReturnUnsupported;
@@ -747,7 +749,7 @@ public:
     }
     IOReturn perform(UInt32 selector, IOExternalMethodArguments *a) {
         if (selector == UINT32_MAX) {
-            fClosing = true;
+            fClosing = true;fGPU->clearNativeMemoryPressure(this);
             if (fActive || fCloseIssued) return kIOReturnSuccess;
             fCloseIssued = fStandaloneClose = true;
             fGPU->beginNativeCall(); return kIOReturnNotOpen;
@@ -781,6 +783,10 @@ public:
             // only on success. Its queue frees that right on teardown.
             return IOGPUDeviceUserClient::registerNotificationPort(
                 reinterpret_cast<mach_port_t>(uintptr_t(input[0])), 0, input[2]);
+        }
+        if(selector==GPU::MemoryPressure::Selector) {
+            return fGPU->nativeMemoryPressure(this,*static_cast<const GPU::MemoryPressure::Request *>(a->structureInput),
+                *static_cast<GPU::MemoryPressure::Snapshot *>(a->structureOutput));
         }
         if(selector==GPU::UniformBuffers::StatisticsSelector) {
             auto *version=OSDynamicCast(OSNumber,fGPU->getProperty("GPUMetalDiagnosticVersion"));
@@ -1132,7 +1138,7 @@ public:
                 fQueues[empty(fQueues)]=static_cast<UInt32>(identity.id);
                 auto *object=identity.id<=UINT32_MAX?device()->copyCommandQueue(UInt32(identity.id)):nullptr;
                 auto *created=OSDynamicCast(QcomGPUCommandQueue,object);
-                if(!created || !created->bindIdentity(device(),identity)){fClosing=true;result=kIOReturnIOError;}
+                if(!created || !created->bindIdentity(device(),identity)){fClosing=true;fGPU->clearNativeMemoryPressure(this);result=kIOReturnIOError;}
                 if(object)object->release();
             }
             else if (selector == GPU::Native::NewResource) {
@@ -1151,8 +1157,9 @@ public:
                     // an ID which this connection cannot track or release.
                     IOExternalMethodArguments rollback{};UInt64 id=out->id;
                     rollback.version=a->version;rollback.scalarInput=&id;rollback.scalarInputCount=1;
-                    if(!id || IOGPUDeviceUserClient::externalMethod(GPU::Native::DeleteResource,&rollback,nullptr,nullptr,nullptr)!=kIOReturnSuccess)
-                        fClosing=true; // finish outside this gate through the existing close path
+                    if(!id || IOGPUDeviceUserClient::externalMethod(GPU::Native::DeleteResource,&rollback,nullptr,nullptr,nullptr)!=kIOReturnSuccess) {
+                        fClosing=true;fGPU->clearNativeMemoryPressure(this); // finish outside this gate through the existing close path
+                    }
                     bzero(out,sizeof(*out));result=kIOReturnNoResources;
                 }
                 if(native)native->release();
@@ -1588,6 +1595,7 @@ IOReturn QcomGPU::nativeRegistryAction(OSObject *owner, void *object, void *oper
     }
     auto *client = static_cast<IOGPUDeviceUserClient *>(object);
     if (op == 1) {
+        gpu->clearNativeMemoryPressure(client);
         for (auto &entry : gpu->fNativeClientRegistry) if (entry == client) entry = nullptr;
         return kIOReturnSuccess;
     }
@@ -1601,6 +1609,25 @@ bool QcomGPU::registerNativeClient(IOGPUDeviceUserClient *client)
 void QcomGPU::unregisterNativeClient(IOGPUDeviceUserClient *client)
 {
     fGate->runAction(nativeRegistryAction, client, reinterpret_cast<void *>(uintptr_t(1)));
+}
+void QcomGPU::clearNativeMemoryPressure(IOGPUDeviceUserClient *client)
+{
+    for(unsigned i=0;i<GPU::MaxClients;++i)if(fNativeClientRegistry[i]==client)fMemoryPressure.remove(i);
+}
+IOReturn QcomGPU::nativeMemoryPressure(IOGPUDeviceUserClient *client,const GPU::MemoryPressure::Request &request,
+    GPU::MemoryPressure::Snapshot &out)
+{
+    namespace MP=GPU::MemoryPressure;
+    if(!MP::valid(request))return kIOReturnBadArgument;
+    unsigned slot=0;while(slot<GPU::MaxClients && fNativeClientRegistry[slot]!=client)++slot;
+    if(slot==GPU::MaxClients)return kIOReturnNotAttached;
+    if(request.operation==MP::Report && !fMemoryPressure.report(slot,request.level))return kIOReturnNoResources;
+    if(request.operation==MP::Drain) {
+        if(!fMemoryPressure.beginDrain(request,out)) {copyMemoryPressure(out);out.flags|=MP::Stale;return kIOReturnSuccess;}
+        const bool blocked=drainMemoryPressure(request.budget);
+        copyMemoryPressure(out);if(blocked)out.flags|=MP::Blocked;return kIOReturnSuccess;
+    }
+    copyMemoryPressure(out);return kIOReturnSuccess;
 }
 void QcomGPU::closeNativeClients()
 {

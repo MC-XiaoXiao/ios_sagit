@@ -189,6 +189,14 @@ kern_return_t NativeConnection::uniformBufferStatistics(UniformBuffers::Statisti
     if(!status && (value.version!=1 || value.bytes!=sizeof(value)))return Error;
     if(!status)out=value;return status;
 }
+kern_return_t NativeConnection::memoryPressure(const MemoryPressure::Request &request,MemoryPressure::Snapshot &out) {
+    if(!MemoryPressure::valid(request))return BadArgument;
+    MemoryPressure::Snapshot value;
+    auto status=call(MemoryPressure::Selector,nullptr,0,&request,sizeof(request),&value,sizeof(value));
+    if(!status && (value.version!=MemoryPressure::Version || value.bytes!=sizeof(value) ||
+        value.level>MemoryPressure::Critical || (value.flags&~uint32_t(7)) || !value.generation))return Error;
+    if(!status)out=value;return status;
+}
 kern_return_t NativeConnection::liveStatistics(uint32_t scope,Diagnostics::LiveSnapshot &snapshot) {
     uint64_t input=scope;return call(Diagnostics::LiveSelector,&input,1,nullptr,0,&snapshot,sizeof(snapshot));
 }

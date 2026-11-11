@@ -24,6 +24,7 @@
 #include <GPUOperationActivity.h>
 #include <GPUShaderCounters.h>
 #include <GPUNativeMemory.h>
+#include <GPUMemoryPressure.h>
 class QcomGPUUserClient;
 class QcomGPUMapper;
 class QcomGPUAddressSpace;
@@ -126,6 +127,7 @@ class QcomGPU : public IOGPU {
     GPU::Diagnostics::SizedCache<QcomGPUBuffer *,4,IndexSnapshotLimit> fIndexBuffers;
     UInt64 fIndexHits=0,fIndexAllocations=0,fIndexEvictions=0;
     bool fIndexCache=true;
+    GPU::MemoryPressure::Controller<GPU::MaxClients> fMemoryPressure;
     bool fStagedAdmissionChecks=true;
     uint64_t fPrivateMemoryBytes=0,fPrivateMemoryJobs=0,fPrivateMemorySubmittedBytes=0;
     uint64_t fUniformBindings=0,fUniformFallbacks=0,fUniformRanges=0,fUniformStagedBytes=0;
@@ -287,6 +289,10 @@ public:
     void releaseNative(UInt64,UInt64 releaseBegin=0,bool compositor=false);
     bool registerNativeClient(IOGPUDeviceUserClient *);
     void unregisterNativeClient(IOGPUDeviceUserClient *);
+    void clearNativeMemoryPressure(IOGPUDeviceUserClient *);
+    IOReturn nativeMemoryPressure(IOGPUDeviceUserClient *,const GPU::MemoryPressure::Request &,GPU::MemoryPressure::Snapshot &);
+    void copyMemoryPressure(GPU::MemoryPressure::Snapshot &) const;
+    bool drainMemoryPressure(unsigned);
     QcomGPUBuffer *mapNativeMemory(IOMemoryDescriptor *, bool shared = false);
     IOReturn submitNative(QcomGPUCommandQueue *, IOGPUDevice *, const GPU::Native::SubmitArgs &,QcomGPUNativeSubmission **);
     bool completeNative(QcomGPUNativeSubmission *, bool);

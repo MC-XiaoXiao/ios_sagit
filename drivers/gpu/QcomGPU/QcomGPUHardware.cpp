@@ -430,6 +430,8 @@ void QcomGPU::publishStatistics()
     setProperty("GPUScratchCacheAllocations",fScratchAllocations,64);
     setProperty("GPUScratchCacheEvictions",fScratchEvictions,64);
     setProperty("GPUScratchCacheBytes",fScratchBuffers.bytes(),64);
+    GPU::MemoryPressure::Snapshot pressure;copyMemoryPressure(pressure);
+    setProperty("GPUMemoryPressureV1",&pressure,sizeof(pressure));
     observePerformanceClocks();
 }
 void QcomGPU::sampleNative(GPU::Diagnostics::Stage stage,UInt64 begin,UInt64 end,bool compositor)
@@ -676,6 +678,33 @@ IOReturn QcomGPU::verifyAddressSpaces()
     }
     faultHardware();return kIOReturnTimeout;
 }
+void QcomGPU::copyMemoryPressure(GPU::MemoryPressure::Snapshot &out) const
+{
+    out=fMemoryPressure.state();
+    out.cachedBuffers=fIndirectBuffers.count()+fScratchBuffers.count()+fIndexBuffers.count();
+    out.cachedBytes=uint64_t(fIndirectBuffers.count())*Adreno::IBDwords*4+fScratchBuffers.bytes()+fIndexBuffers.bytes();
+    if(out.level==GPU::MemoryPressure::Critical && out.cachedBuffers)out.flags|=GPU::MemoryPressure::More;
+}
+bool QcomGPU::drainMemoryPressure(unsigned budget)
+{
+    bool blocked=false;
+    GPU::MemoryPressure::drain(budget,[&]() {
+        // Pool metadata is gate-owned. Existing DMA unmap checks and TLBSYNC
+        // remain in force; no active job, client resource or fence is touched.
+        if(!nativeAddressSpacesReady()){blocked=true;return false;}return true;
+    },[&]()->QcomGPUBuffer * {
+        if(auto *buffer=fScratchBuffers.pop())return buffer;
+        if(auto *buffer=fIndexBuffers.pop())return buffer;
+        return fIndirectBuffers.pop();
+    },[](QcomGPUBuffer *buffer){buffer->release();},[&](uint64_t bytes){fMemoryPressure.dropped(bytes);});
+    if(blocked)fMemoryPressure.defer();
+    // Counters measure dropped owned cache references, never proved physical
+    // bytes freed. A failed DMA unmap retains/quarantines its backing.
+    GPU::MemoryPressure::Snapshot out;copyMemoryPressure(out);
+    if(blocked)out.flags|=GPU::MemoryPressure::Blocked;
+    setProperty("GPUMemoryPressureV1",&out,sizeof(out));
+    return blocked;
+}
 QcomGPUBuffer *QcomGPU::acquireIndirectBuffer()
 {
     if(auto *buffer=fIndirectBuffers.pop()) {
@@ -691,7 +720,7 @@ QcomGPUBuffer *QcomGPU::acquireIndirectBuffer()
 void QcomGPU::recycleIndirectBuffer(QcomGPUBuffer *&buffer)
 {
     if(!buffer)return;
-    if(buffer->length==Adreno::IBDwords*4 && !fQuarantined && fIndirectBuffers.push(buffer)) {
+    if(buffer->length==Adreno::IBDwords*4 && !fQuarantined && fMemoryPressure.cacheAllowed() && fIndirectBuffers.push(buffer)) {
         buffer=nullptr;return;
     }
     OSSafeReleaseNULL(buffer);
@@ -721,7 +750,7 @@ QcomGPUBuffer *QcomGPU::acquireScratch(uint64_t bytes)
 void QcomGPU::recycleScratch(QcomGPUBuffer *&buffer,bool clean)
 {
     if(!buffer)return;
-    if(clean && !fQuarantined && buffer->length<=ScratchCacheBytes) {
+    if(clean && !fQuarantined && fMemoryPressure.cacheAllowed() && buffer->length<=ScratchCacheBytes) {
         while(true) {
             if(fScratchBuffers.push(buffer)){buffer=nullptr;return;}
             auto *old=fScratchBuffers.pop();
@@ -758,7 +787,7 @@ QcomGPUBuffer *QcomGPU::acquireIndexSnapshot(uint64_t bytes)
 void QcomGPU::recycleIndexSnapshot(QcomGPUBuffer *&buffer,bool clean)
 {
     if(!buffer)return;
-    if(fIndexCache && clean && !fQuarantined && buffer->length<=IndexSnapshotLimit-fIndexSnapshotBytes) {
+    if(fIndexCache && clean && !fQuarantined && fMemoryPressure.cacheAllowed() && buffer->length<=IndexSnapshotLimit-fIndexSnapshotBytes) {
         while(true) {
             if(fIndexBuffers.bytes()<=IndexSnapshotLimit-fIndexSnapshotBytes-buffer->length &&
                 fIndexBuffers.push(buffer)){buffer=nullptr;return;}

@@ -9,6 +9,7 @@
 #include <GPUDiagnostics.h>
 #include <GPUMetalTiming.h>
 #include <GPUMetalCapabilities.h>
+#include <GPUMemoryPressure.h>
 
 namespace GPU {
 struct NativeInfo { char name[64]; uint32_t stampCount, stampOffsets[128]; };
@@ -63,6 +64,7 @@ public:
     kern_return_t uniformBufferPolicy(bool enabled);
     kern_return_t uniformBufferStatistics(UniformBuffers::Statistics &);
     kern_return_t liveStatistics(uint32_t scope,Diagnostics::LiveSnapshot &);
+    kern_return_t memoryPressure(const MemoryPressure::Request &,MemoryPressure::Snapshot &);
 };
 struct Info { uint64_t version, chip, gmemBytes, features, state, blockers; };
 struct Limits { uint64_t contexts, queues, buffers, bufferBytes, sessionBytes, copyBytes; };
