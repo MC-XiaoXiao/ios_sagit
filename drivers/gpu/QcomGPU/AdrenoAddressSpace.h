@@ -41,20 +41,27 @@ public:
         return OK;
     }
 };
-// A private, initially empty AArch64 stage-1 tree. Only the current job's
-// prepared buffers and explicitly selected global mappings are inserted.
-// The tree is immutable after publication and survives until DMA retirement
-// and ASID invalidation have both been proved by the enclosing mapper.
+// A private AArch64 stage-1 tree. Every published version contains only the
+// current job's prepared buffers and explicitly selected global mappings.
+// Publication seals it until the enclosing mapper proves DMA retirement and
+// old-ASID invalidation. A retired context may then reauthorize a new version.
+struct JobPageTableUpdate {
+    uint64_t keptLeaves=0,changedLeaves=0,revokedLeaves=0,publishedPages=0;
+};
 template<class API,unsigned Capacity=128> class JobPageTables {
     API &api;
     GPU::Diagnostics::AddressSpaces::Trace *trace=nullptr;
     MMUTablePage pages[Capacity]{};
-    unsigned count=0,level0=0,inputBits=0,outputBits=0,asid=0,leaves=0;
-    bool sealed=false,fault=false;
+    unsigned count=0,level0=0,inputBits=0,outputBits=0,asid=0,leaves=0,authorized=0;
+    bool sealed=false,fault=false,updating=false;
+    uint8_t levels[Capacity]{};
+    bool dirty[Capacity]{};
+    uint64_t touched[Capacity][8]{};
+    JobPageTableUpdate work{};
     static constexpr uint64_t Address=0x0000fffffffff000ULL;
     static unsigned shift(unsigned level) { return 39-9*level; }
     bool physical(uint64_t pa) const { return pa && !(pa&4095) && pa<(1ULL<<outputBits); }
-    MMUStatus allocate(unsigned &index) {
+    MMUStatus allocate(unsigned &index,unsigned level) {
         if (count==Capacity) return NotReady;
         MMUTablePage page{};MMUStatus status;
         {GPU::Diagnostics::AddressSpaces::Span timing(trace,GPU::Diagnostics::AddressSpaces::Allocate);status=api.allocate(page);}
@@ -67,18 +74,20 @@ template<class API,unsigned Capacity=128> class JobPageTables {
         }
         {GPU::Diagnostics::AddressSpaces::Span timing(trace,GPU::Diagnostics::AddressSpaces::Zero);
             for (unsigned i=0;i<512;++i) page.entries[i]=0;}
-        index=count;pages[count++]=page;return OK;
+        index=count;pages[count]=page;levels[count]=uint8_t(level);dirty[count]=true;
+        for(auto &word:touched[count])word=0;
+        ++count;return OK;
     }
-    MMUStatus locate(uint64_t address,bool create,volatile uint64_t *&out) {
+    MMUStatus locate(uint64_t address,bool create,volatile uint64_t *&out,unsigned *leafTable=nullptr) {
         out=nullptr;unsigned page=0;
         for (unsigned level=level0;level<=3;++level) {
             auto &entry=pages[page].entries[(address>>shift(level))&511];
-            if (level==3) { out=&entry;return OK; }
+            if (level==3) { out=&entry;if(leafTable)*leafTable=page;return OK; }
             uint64_t value=entry;
             if (!value) {
                 if (!create) return NotReady;
-                unsigned child=0;auto status=allocate(child);if (status!=OK) return status;
-                api.barrier();entry=pages[child].physical|3;page=child;
+                unsigned child=0;auto status=allocate(child,level+1);if (status!=OK) return status;
+                api.barrier();entry=pages[child].physical|3;dirty[page]=true;page=child;
             } else {
                 if ((value&~Address)!=3) {fault=true;return Failed;}
                 unsigned child=0;while (child<count && pages[child].physical!=(value&Address)) ++child;
@@ -96,12 +105,45 @@ public:
     bool published() const { return sealed; }
     unsigned tableCount() const { return count; }
     unsigned mappedPages() const { return leaves; }
+    unsigned authorizedPages() const { return authorized; }
+    const JobPageTableUpdate &updateWork() const { return work; }
     uint64_t ttbr() const { return count ? pages[0].physical|(uint64_t(asid)<<48) : 0; }
     MMUStatus initialize(unsigned in,unsigned out,unsigned identifier) {
         if (count || inputBits) return Busy;
         if (in<32 || in>40 || (out!=32 && out!=36 && out!=40) || identifier>65535) return Invalid;
         inputBits=in;outputBits=out;asid=identifier;level0=in>39?0:1;
-        unsigned root=0;return allocate(root);
+        work={};unsigned root=0;return allocate(root,level0);
+    }
+    // The enclosing mapper supplies both proofs only after deselection and
+    // completed old-ASID TLBSYNC. This method never makes an active tree mutable.
+    MMUStatus beginUpdate(unsigned identifier,bool dmaRetired,bool asidInvalidated) {
+        if(!count || fault)return NotReady;
+        if(!sealed || !dmaRetired || !asidInvalidated)return Busy;
+        if(identifier>65535)return Invalid;
+        uint8_t parents[Capacity]{};unsigned actualLeaves=0;
+        constexpr uint64_t attributes=3|(1ULL<<6)|(2ULL<<8)|(1ULL<<10)|(1ULL<<11)|(3ULL<<53);
+        for(unsigned i=0;i<count;++i) {
+            if(!api.validate(pages[i]) || levels[i]<level0 || levels[i]>3){fault=true;return Failed;}
+            for(unsigned j=0;j<512;++j) {
+                const auto value=pages[i].entries[j];if(!value)continue;
+                if(levels[i]==3) {
+                    if((value&~(Address|(1ULL<<7)))!=attributes || !physical(value&Address)) {
+                        fault=true;return Failed;
+                    }
+                    ++actualLeaves;
+                } else {
+                    if((value&~Address)!=3){fault=true;return Failed;}
+                    unsigned child=0;while(child<count && pages[child].physical!=(value&Address))++child;
+                    if(child>=count || child<=i || levels[child]!=levels[i]+1 || parents[child]++) {
+                        fault=true;return Failed;
+                    }
+                }
+            }
+        }
+        if(levels[0]!=level0 || parents[0] || actualLeaves!=leaves){fault=true;return Failed;}
+        for(unsigned i=1;i<count;++i)if(parents[i]!=1){fault=true;return Failed;}
+        for(unsigned i=0;i<count;++i){dirty[i]=false;for(auto &word:touched[i])word=0;}
+        asid=identifier;sealed=false;updating=true;authorized=0;work={};return OK;
     }
     template<class Source> MMUStatus map(uint64_t address,unsigned n,Source &source,unsigned access) {
         if (!count || fault) return NotReady;
@@ -109,7 +151,7 @@ public:
         const uint64_t end=1ULL<<inputBits;
         if (!n || n>4096 || (address&4095) || address<0x1000000 || address>=end ||
             uint64_t(n)*4096>end-address || !access || (access&~3u)) return Invalid;
-        volatile uint64_t *entry=nullptr;
+        volatile uint64_t *entry=nullptr;unsigned leafTable=0;
         for (unsigned i=0;i<n;++i) {
             uint64_t pa=0;MMUStatus status;
             {GPU::Diagnostics::AddressSpaces::Span timing(trace,GPU::Diagnostics::AddressSpaces::Source);status=source.page(i,pa);}
@@ -120,40 +162,57 @@ public:
             // Source pages belong to the held, validated DMA mapping. Every
             // private leaf still checks its PA, access and duplicate mappings.
             if(!entry || !(va&0x1fffff)) {
-                status=locate(va,true,entry);
+                status=locate(va,true,entry,&leafTable);
                 if(status!=OK)return status;
             } else ++entry;
             const uint64_t descriptor=pa|3|(1ULL<<6)|(2ULL<<8)|(1ULL<<10)|(1ULL<<11)|(3ULL<<53)|
                 ((access&2)?0:1ULL<<7); // Normal-NC, AF/nG, OSH, unprivileged, XN
-            if (*entry && *entry!=descriptor) return Denied;
-            if (!*entry) { *entry=descriptor;++leaves; }
+            const auto index=unsigned((va>>12)&511);const uint64_t mask=uint64_t(1)<<(index&63);
+            auto &seen=touched[leafTable][index/64];
+            // A second binding in this job must agree, including permissions.
+            // Only untouched descriptors from the retired job may be replaced.
+            if(*entry && *entry!=descriptor && (!updating || (seen&mask)))return Denied;
+            if(!(seen&mask)) {
+                if(*entry==descriptor)++work.keptLeaves;
+                else {if(!*entry)++leaves;*entry=descriptor;dirty[leafTable]=true;++work.changedLeaves;}
+                seen|=mask;++authorized;
+            }
         }
         return OK;
     }
     MMUStatus publish() {
         if (!count || fault) return NotReady;
         if (sealed) return Busy;
-        // CPU writes can be cached even when the SMMU table walker is not
-        // coherent. Publish every owned page to PoC before exposing this root.
-        // Children precede parents; no partial tree is a submitted context.
+        // CPU writes can be cached while the SMMU walker is not coherent.
+        // Publish changed/new pages to PoC; unchanged pages were validated at
+        // reopen and retain the prior publication. Children precede parents.
+        if(updating)for(unsigned i=0;i<count;++i)if(levels[i]==3)for(unsigned j=0;j<512;++j) {
+            if(pages[i].entries[j] && !(touched[i][j/64]&(uint64_t(1)<<(j&63)))) {
+                pages[i].entries[j]=0;dirty[i]=true;--leaves;++work.revokedLeaves;
+            }
+        }
+        if(leaves!=authorized){fault=true;return Failed;}
         api.barrier();
-        for(unsigned i=count;i--;) {
+        for(unsigned i=count;i--;)if(dirty[i]) {
             const auto status=api.publish(pages[i]);
             if(status!=OK){fault=true;return status;}
+            ++work.publishedPages;dirty[i]=false;
         }
-        api.barrier();sealed=true;return OK;
+        api.barrier();sealed=true;updating=false;return OK;
     }
     MMUStatus translate(uint64_t address,uint64_t &physicalAddress) {
         physicalAddress=0;if (!count || fault || address>=(1ULL<<inputBits)) return NotReady;
-        volatile uint64_t *entry=nullptr;auto status=locate(address,false,entry);
+        volatile uint64_t *entry=nullptr;unsigned leafTable=0;auto status=locate(address,false,entry,&leafTable);
+        const auto index=unsigned((address>>12)&511);
         if (status!=OK || !entry || !*entry) return status==OK?NotReady:status;
+        if(updating && !(touched[leafTable][index/64]&(uint64_t(1)<<(index&63))))return NotReady;
         if ((*entry&3)!=3 || !physical(*entry&Address)) return Failed;
         physicalAddress=(*entry&Address)|(address&4095);return OK;
     }
     MMUStatus destroy(bool dmaRetired) {
         if (fault || (sealed && !dmaRetired)) return Busy;
         for (unsigned i=count;i--;) api.release(pages[i],true);
-        count=leaves=inputBits=outputBits=asid=level0=0;sealed=false;return OK;
+        count=leaves=authorized=inputBits=outputBits=asid=level0=0;sealed=updating=false;work={};return OK;
     }
 };
 struct PageTableContext {

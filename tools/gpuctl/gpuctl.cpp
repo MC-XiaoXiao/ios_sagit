@@ -3,6 +3,7 @@
 #include <GPUDiagnostics.h>
 #include <GPUHardwarePhases.h>
 #include <GPUMappingBounds.h>
+#include <GPUAddressSpaceReuse.h>
 #include <GPUJobActivity.h>
 #include <GPUOperationActivity.h>
 #include <GPUShaderCounters.h>
@@ -177,6 +178,25 @@ static void addressSpaceStatistics(CFTypeRef value)
             (unsigned long long)timing.totalTicks,(unsigned long long)timing.invalidDeltas,
             timing.samples?double(timing.totalTicks)/timing.samples*usPerTick:0);
     }
+}
+
+static void contextReuseStatistics(CFTypeRef value)
+{
+    GPU::AddressSpaceReuse::Snapshot snapshot;
+    if(CFGetTypeID(value)!=CFDataGetTypeID() || CFDataGetLength(static_cast<CFDataRef>(value))!=sizeof(snapshot)) {
+        puts("GPU_CONTEXT_REUSE status=unsupported-data");return;
+    }
+    memcpy(&snapshot,CFDataGetBytePtr(static_cast<CFDataRef>(value)),sizeof(snapshot));
+    if(snapshot.version!=GPU::AddressSpaceReuse::Version || snapshot.bytes!=sizeof(snapshot) ||
+        snapshot.enabled>1 || snapshot.limit!=GPU::AddressSpaceReuse::MaxCachedPages || snapshot.cachedPages>snapshot.limit) {
+        puts("GPU_CONTEXT_REUSE status=unsupported-version");return;
+    }
+    printf("GPU_CONTEXT_REUSE enabled=%llu cached_pages=%llu limit=%llu attempts=%llu hits=%llu capacity_fallbacks=%llu kept_leaves=%llu changed_leaves=%llu revoked_leaves=%llu published_pages=%llu skipped_publications=%llu inserts=%llu rejected=%llu epoch=%llu\n",
+        (unsigned long long)snapshot.enabled,(unsigned long long)snapshot.cachedPages,(unsigned long long)snapshot.limit,
+        (unsigned long long)snapshot.attempts,(unsigned long long)snapshot.hits,(unsigned long long)snapshot.capacityFallbacks,
+        (unsigned long long)snapshot.keptLeaves,(unsigned long long)snapshot.changedLeaves,(unsigned long long)snapshot.revokedLeaves,
+        (unsigned long long)snapshot.publishedPages,(unsigned long long)snapshot.skippedPublications,
+        (unsigned long long)snapshot.inserts,(unsigned long long)snapshot.rejected,(unsigned long long)snapshot.epoch);
 }
 
 static void statistics(CFTypeRef value,int selected=-1)
@@ -572,7 +592,7 @@ static int registryInfo(bool statisticsOnly=false,bool failuresOnly=false)
         "GPUNativeFramebufferPrimitives","GPUCompositorFramebufferPrimitives",
         "GPUCompositorJobsSubmitted","GPUCompositorJobsCompleted","GPUCompositorTicketsFailed","GPUIRQCallbacks","GPUNativeAdmissionDeferred",
         "IOGPUNativeImmutableBlitParameters","IOGPUNativeBlitLayoutVersion","IOGPUNativeMaxPendingJobs","IOGPUNativeAdmissionBackpressureVersion",
-        "GPUStatistics","GPUAddressSpaceStatistics","GPUPrivateTableCache","GPUMemoryStatistics","GPUCompletedResponsibleTaskIDs",
+        "GPUStatistics","GPUAddressSpaceStatistics","GPUAddressSpaceReuse","GPUPrivateContextCache","GPUPrivateTableCache","GPUMemoryStatistics","GPUCompletedResponsibleTaskIDs",
         "GPUMetalDiagnosticVersion","GPUMetalTimingVersion","GPUMetalShaderCaptureVersion","GPUMetalFailureCount","GPUMetalFailureReports",
         "SecureOSMInitialized","CPUAutomaticPerformanceAvailable","CPUAutomaticPerformanceStartStatus",
         "CPUPerformancePolicy","CPUPerformanceSamplingPeriodUS","CPUPerformanceLoweringDelayUS","CPUPerformanceQoSHoldUS",
@@ -611,7 +631,7 @@ static int registryInfo(bool statisticsOnly=false,bool failuresOnly=false)
                         strcmp(key,"GPUCompositorJobsCompleted") && strcmp(key,"GPUNativeTicketsFailed") &&
                         strcmp(key,"GPUCompositorTicketsFailed"))continue;
                     if(statisticsOnly && strncmp(key,"GPUCache",8) && strcmp(key,"GPUStatistics") && strcmp(key,"GPUAddressSpaceStatistics") &&
-                        strcmp(key,"GPUPrivateTableCache") && strcmp(key,"GPUMemoryStatistics") &&
+                        strcmp(key,"GPUPrivateTableCache") && strcmp(key,"GPUPrivateContextCache") && strcmp(key,"GPUAddressSpaceReuse") && strcmp(key,"GPUMemoryStatistics") &&
                         strcmp(key,"GPUCompletedResponsibleTaskIDs") && strncmp(key,"GPUMetal",8) &&
                         strcmp(key,"GPUTranslationCursor") && !strstr(key,"ShaderOperations") && !strstr(key,"Framebuffer") &&
                         strcmp(key,"IOGPUNativeShaderBatchVersion"))continue;
@@ -619,6 +639,7 @@ static int registryInfo(bool statisticsOnly=false,bool failuresOnly=false)
                     auto value=IORegistryEntryCreateCFProperty(service,property,kCFAllocatorDefault,0);CFRelease(property);
                     if(value){if(!strcmp(key,"GPUStatistics"))statistics(value);
                         else if(!strcmp(key,"GPUAddressSpaceStatistics"))addressSpaceStatistics(value);
+                        else if(!strcmp(key,"GPUAddressSpaceReuse"))contextReuseStatistics(value);
                         else if(!strcmp(key,"GPUMemoryStatistics"))memoryStatistics(value);
                         else if(!strcmp(key,"GPUCompletedResponsibleTaskIDs"))responsibleTaskStatistics(value);
                         else if(!strcmp(key,"GPUFaultHLSQSnapshot"))faultSnapshot(value);

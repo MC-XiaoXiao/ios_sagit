@@ -4,6 +4,7 @@
 #include <GPUNativeMemory.h>
 #include <GPUDiagnostics.h>
 #include <GPUMappingBounds.h>
+#include <GPUAddressSpaceReuse.h>
 class QcomGPU;
 class IOMemoryMap;
 namespace Adreno {struct FirmwareHandoff;}
@@ -32,9 +33,11 @@ public:
     GPU::Native::Memory::MappingUsage memoryUsage() const;
     GPU::Diagnostics::AddressSpaces::Snapshot addressSpaceStatistics() const;
     GPU::MappingBounds::Snapshot mappingWorkStatistics() const;
+    GPU::AddressSpaceReuse::Snapshot contextReuseStatistics() const;
     QcomGPUAddressSpace *createAddressSpace(const QcomGPUBuffer *,const QcomGPUBuffer *,
         const QcomGPUBuffer *,const QcomGPUBuffer *,QcomGPUBuffer *const *,unsigned,OSArray *commands=nullptr,bool compositor=false,
-        const GPU::MappingBounds::Plan *bounds=nullptr);
+        const GPU::MappingBounds::Plan *bounds=nullptr,const void *contextOwner=nullptr,
+        QcomGPUAddressSpace *retired=nullptr); // retired is borrowed, never consumed
     bool restoreKernelContext(); // real ME/PFP halt and AXI drain required
     bool kernelContextSelected() const; // read-only check; permits a recorded non-stalled fault
     bool retainsMemory(IOMemoryDescriptor *) const;
@@ -57,5 +60,6 @@ public:
     Adreno::PageTableContext context() const;
     void markSubmitted();
     bool retire(bool completed=false);
+    bool reusableBy(const void *contextOwner) const;
     void free() APPLE_KEXT_OVERRIDE;
 };

@@ -79,6 +79,7 @@ struct QcomGPUMapper::State {
     GPU::MappingBounds::Snapshot mappingWork;
     uint32_t detailOrdinal=0;
     bool cachePrivatePages=false;
+    GPU::AddressSpaceReuse::Snapshot contextReuse;
     using Ledger=SMMU::MappingLedger<GPU::Native::Memory::MappingSlots>;
     Ledger ledger;
     struct FirmwareRange {uint64_t address=0,leaves[256]{};unsigned pages=0;} firmware[3];
@@ -285,11 +286,14 @@ struct QcomGPUAddressSpace::State {
             return memory->performOperation(kIOMemoryIncoherentIOStore,0,4096)==kIOReturnSuccess?
                 QcomPower::OK:QcomPower::Failed;
         }
+        bool validate(const Adreno::MMUTablePage &page){return hardware.validate(page);}
         void barrier(){hardware.barrier();}
     } pages;
     Adreno::JobPageTables<PrivatePages> tables;
     unsigned asid=0;
-    bool submitted=false,retired=false,badTLB=false;
+    bool submitted=false,retired=false,badTLB=false,reuseReady=false;
+    const void *contextOwner=nullptr;
+    uint64_t epoch=0;
     explicit State(QcomGPUMapper::State &parent):hardware(parent),pages{parent},tables(pages,&trace) {}
 };
 Adreno::PageTableContext QcomGPUAddressSpace::context() const {
@@ -305,6 +309,8 @@ bool QcomGPUAddressSpace::retire(bool completed) {
     auto *registered=static_cast<QcomGPUMapper::State::PrivateRoot *>(nullptr);
     for(auto &root:s.roots)if(root.owner==this)registered=&root;
     bool valid=!privateState.tables.faulted() && !privateState.badTLB;
+    if(privateState.submitted && (!registered || registered->ttbr!=privateState.tables.ttbr() ||
+        registered->asid!=privateState.asid))valid=false;
     if(valid && privateState.submitted) {
         // A timestamp follows the return-to-kernel packet. If a reported
         // completion still selects this tree, keep every backing allocation.
@@ -317,14 +323,41 @@ bool QcomGPUAddressSpace::retire(bool completed) {
         // Error cleanup/halt-only retirement never populates this pool.
         privateState.pages.reusable=completed && privateState.submitted && registered && !s.fault;
         AS::Span timing(&privateState.trace,AS::Release);
-        valid=privateState.tables.destroy(true)==QcomPower::OK;
+        const auto count=privateState.tables.tableCount();
+        if(privateState.pages.reusable && privateState.contextOwner && s.contextReuse.enabled &&
+            privateState.epoch==s.contextReuse.epoch && s.contextReuse.cachedPages<=GPU::AddressSpaceReuse::MaxCachedPages &&
+            count<=GPU::AddressSpaceReuse::MaxCachedPages-s.contextReuse.cachedPages) {
+            // The root is unregistered below. No retired PTE is usable by a
+            // client; the next publication reauthorizes and sweeps every leaf.
+            privateState.reuseReady=true;s.contextReuse.cachedPages+=count;
+            GPU::Diagnostics::add(s.contextReuse.inserts);
+        } else {
+            if(privateState.pages.reusable && privateState.contextOwner && s.contextReuse.enabled)
+                GPU::Diagnostics::add(s.contextReuse.rejected);
+            valid=privateState.tables.destroy(true)==QcomPower::OK;
+        }
     }
     if(valid){if(registered)*registered={};privateState.retired=true;}
     else s.fault=true;
     IOLockUnlock(s.lock);return valid;
 }
+bool QcomGPUAddressSpace::reusableBy(const void *contextOwner) const {
+    if(!fState || !contextOwner)return false;auto &p=*fState;auto &s=p.hardware;IOLockLock(s.lock);
+    const bool reusable=p.retired && p.reuseReady && p.contextOwner==contextOwner &&
+        s.contextReuse.enabled && p.epoch==s.contextReuse.epoch && !s.fault && !p.tables.faulted() && !p.badTLB;
+    IOLockUnlock(s.lock);return reusable;
+}
 void QcomGPUAddressSpace::free() {
     if(!retire()) {IOLog("QcomGPU: private page table retirement unproved; ASID and backing retained\n");return;}
+    if(fState && fState->reuseReady) {
+        auto &p=*fState;auto &s=p.hardware;IOLockLock(s.lock);
+        const auto count=p.tables.tableCount();
+        const bool released=!s.fault && count<=s.contextReuse.cachedPages && p.tables.destroy(true)==QcomPower::OK;
+        if(released){s.contextReuse.cachedPages-=count;p.reuseReady=false;}
+        else s.fault=true;
+        IOLockUnlock(s.lock);
+        if(!released){IOLog("QcomGPU: cached private root release unproved; tables retained\n");return;}
+    }
     delete fState;fState=nullptr;OSSafeReleaseNULL(fMapper);OSObject::free();
 }
 bool QcomGPUMapper::privateAddressSpacesReady() const {
@@ -356,19 +389,30 @@ GPU::MappingBounds::Snapshot QcomGPUMapper::mappingWorkStatistics() const {
     if(!fState || !fState->lock)return out;
     IOLockLock(fState->lock);out=fState->mappingWork;IOLockUnlock(fState->lock);return out;
 }
+GPU::AddressSpaceReuse::Snapshot QcomGPUMapper::contextReuseStatistics() const {
+    GPU::AddressSpaceReuse::Snapshot out;if(!fState || !fState->lock)return out;
+    IOLockLock(fState->lock);out=fState->contextReuse;IOLockUnlock(fState->lock);return out;
+}
 QcomGPUAddressSpace *QcomGPUMapper::createAddressSpace(const QcomGPUBuffer *ring,const QcomGPUBuffer *ib,
     const QcomGPUBuffer *indices,const QcomGPUBuffer *scratch,QcomGPUBuffer *const *buffers,unsigned count,OSArray *commands,bool compositor,
-    const GPU::MappingBounds::Plan *bounds) {
+    const GPU::MappingBounds::Plan *bounds,const void *contextOwner,QcomGPUAddressSpace *retired) {
     using namespace QcomPower;
     namespace AS=GPU::Diagnostics::AddressSpaces;
     if(!fState || !ring || !ib || !buffers || count>GPU::Native::Memory::ResourcesPerJob ||
         (commands && (!commands->getCount() || commands->getCount()>Adreno::MaxIndirectBuffers)) ||
         (bounds && !bounds->valid(count)))return nullptr;
-    auto *space=new QcomGPUAddressSpace;
-    if(!space || !space->init()){if(space)space->release();return nullptr;}
-    space->fMapper=this;retain();auto &s=*fState;space->fState=new QcomGPUAddressSpace::State(s);
-    if(!space->fState){space->release();return nullptr;}
+    const bool reuse=retired && retired->fMapper==this && retired->reusableBy(contextOwner);
+    auto *space=reuse?retired:new QcomGPUAddressSpace;
+    if(reuse)space->retain();
+    else {
+        if(!space || !space->init()){if(space)space->release();return nullptr;}
+        space->fMapper=this;retain();space->fState=new QcomGPUAddressSpace::State(*fState);
+        if(!space->fState){space->release();return nullptr;}
+        space->fState->contextOwner=contextOwner;
+    }
+    auto &s=*fState;
     const auto wait=mach_absolute_time();IOLockLock(s.lock);auto &p=*space->fState;Status status=NotReady;
+    if(!reuse)p.epoch=s.contextReuse.epoch;
     p.trace={&s.addressStatistics.native,compositor?&s.addressStatistics.compositor:nullptr,mach_absolute_time,
         s.detailOrdinal++%AS::DetailPeriod==0};
     p.trace.sample(AS::BuildWait,wait,mach_absolute_time());
@@ -379,7 +423,24 @@ QcomGPUAddressSpace *QcomGPUMapper::createAddressSpace(const QcomGPUBuffer *ring
         // ASIDs are reserved by live job slots, exclude the retained kernel
         // ASID, and are reused only after explicit TLBSYNC at retirement.
         p.asid=slot+1;if(s.contract.asid && p.asid>=s.contract.asid)++p.asid;
-        if(status==OK)status=p.tables.initialize(s.contract.inputBits,s.contract.outputBits,p.asid);
+        bool update=reuse;
+        if(status==OK && update) {
+            GPU::Diagnostics::add(s.contextReuse.attempts);
+            const auto pages=p.tables.tableCount();
+            bool registered=false;for(const auto &root:s.roots)if(root.owner==space)registered=true;
+            constexpr uint64_t rootMask=0x0000fffffffff000ULL;
+            const bool selected=(s.pair(s.bank+0x20)&rootMask)==(p.tables.ttbr()&rootMask);
+            if(!p.retired || !p.reuseReady || p.epoch!=s.contextReuse.epoch || registered || selected ||
+                pages>s.contextReuse.cachedPages)status=Stale;
+            else {
+                status=p.tables.beginUpdate(p.asid,p.retired,p.reuseReady && !p.badTLB);
+                if(status==OK) {
+                    s.contextReuse.cachedPages-=pages;p.reuseReady=false;p.retired=false;
+                    p.submitted=false;p.pages.reusable=false;
+                }
+            }
+        } else if(status==OK)status=p.tables.initialize(s.contract.inputBits,s.contract.outputBits,p.asid);
+        auto buildMappings=[&]() {
         struct FirmwarePages {
             const State::FirmwareRange &range;
             Status page(unsigned index,uint64_t &pa) {
@@ -424,7 +485,7 @@ QcomGPUAddressSpace *QcomGPUMapper::createAddressSpace(const QcomGPUBuffer *ring
             const auto *root=buffers[i]->backing();
             GPU::MappingBounds::RootSelection selected;
             if(!GPU::MappingBounds::selectRoot(bounds,buffers,count,i,selected)){status=Invalid;break;}
-            const auto before=p.tables.mappedPages();
+            const auto before=p.tables.authorizedPages();
             const auto access=root->gpuWritable()?3:1;
             // Preserve disjoint ranges rather than filling the unused heap
             // pages between them. Every selected physical page is rechecked.
@@ -433,11 +494,22 @@ QcomGPUAddressSpace *QcomGPUMapper::createAddressSpace(const QcomGPUBuffer *ring
             }) && status==OK)status=Invalid;
             if(status==OK) {
                 ++work.roots;work.fullPages+=GPU::pageSpanBytes(root->length)/4096;
-                work.mappedPages+=p.tables.mappedPages()-before;
+                work.mappedPages+=p.tables.authorizedPages()-before;
                 if(selected.fallback)++work.fallbackRoots;
                 if(selected.overflow)++work.overflowRoots;
             }
         }
+        }
+        };
+        buildMappings();
+        // A retained hierarchy can occupy table slots for old VA branches.
+        // Capacity exhaustion falls back to a fresh tree for this same job.
+        if(status==NotReady && update && !p.tables.faulted()) {
+            status=p.tables.destroy(true);
+            if(status==OK)status=p.tables.initialize(s.contract.inputBits,s.contract.outputBits,p.asid);
+            work={};work.jobs=1;update=false;
+            GPU::Diagnostics::add(s.contextReuse.capacityFallbacks);
+            buildMappings();
         }
         // The kernel fence and other tasks' allocations are deliberately not
         // mapped. The fence is written only after the kernel tree is restored.
@@ -446,6 +518,14 @@ QcomGPUAddressSpace *QcomGPUMapper::createAddressSpace(const QcomGPUBuffer *ring
             status=SMMU::synchronizeContext(s,s.bank,p.asid);p.badTLB=status!=OK;}
         if(status==OK) {
             s.roots[slot]={space,p.tables.ttbr(),p.asid};
+            if(update) {
+                const auto &changes=p.tables.updateWork();GPU::Diagnostics::add(s.contextReuse.hits);
+                GPU::Diagnostics::add(s.contextReuse.keptLeaves,changes.keptLeaves);
+                GPU::Diagnostics::add(s.contextReuse.changedLeaves,changes.changedLeaves);
+                GPU::Diagnostics::add(s.contextReuse.revokedLeaves,changes.revokedLeaves);
+                GPU::Diagnostics::add(s.contextReuse.publishedPages,changes.publishedPages);
+                GPU::Diagnostics::add(s.contextReuse.skippedPublications,p.tables.tableCount()-changes.publishedPages);
+            }
             s.mappingWork.native.add(work);if(compositor)s.mappingWork.compositor.add(work);
         }
         else if(p.tables.published() || p.tables.faulted() || status==Failed || status==Stale || status==TimedOut)
@@ -491,6 +571,8 @@ QcomGPUMapper *QcomGPUMapper::create(QcomGPU *owner,IOService *provider,IOMemory
     owner->setProperty("GPUTranslationCursor",s.useTranslationCursor);
     UInt32 pipe=0;PE_parse_boot_argn("gpu-pipe",&pipe,sizeof(pipe));s.cachePrivatePages=pipe>=3 && pipe<=6;
     owner->setProperty("GPUPrivateTableCache",s.cachePrivatePages);
+    UInt32 contexts=0;PE_parse_boot_argn("gpu-as-context",&contexts,sizeof(contexts));
+    s.contextReuse.enabled=contexts==1;owner->setProperty("GPUPrivateContextCache",bool(s.contextReuse.enabled));
     owner->setProperty("GPUPrivateTableCPUCacheable",true);
     owner->setProperty("GPUPrivateTablePoCPublish",true);
     kprintf("QcomGPU: translation-cursor enabled=%u parent-leaf-recheck=1\n",s.useTranslationCursor);
@@ -543,6 +625,9 @@ bool QcomGPUMapper::retainFirmware(const Adreno::FirmwareHandoff &h) {
 }
 bool QcomGPUMapper::synchronizeForRecovery() {
     if(!fState || !fState->lock)return false;auto &s=*fState;IOLockLock(s.lock);
+    // A cached context never crosses a recovery attempt, successful or not.
+    if(s.contextReuse.epoch!=UINT64_MAX)++s.contextReuse.epoch;
+    else {s.contextReuse.enabled=0;s.owner->setProperty("GPUPrivateContextCache",false);}
     bool valid=s.ready && !s.fault && s.firmwarePinned && s.isolated()==QcomPower::OK && s.pair(s.bank+0x20)==s.contract.ttbr;
     if(valid)valid=s.sync()==QcomPower::OK;
     const bool signal=s.fault;IOLockUnlock(s.lock);if(signal)s.owner->mapperFault();return valid;
@@ -632,7 +717,7 @@ bool QcomGPUMapper::shutdown() {
     if(!fState)return true;auto &s=*fState;if(!s.lock)return true;
     IOLockLock(s.lock);s.ready=false;
     bool rootsIdle=true;for(const auto &root:s.roots)if(root.owner)rootsIdle=false;
-    bool clean=rootsIdle && !s.ledger.count() && !s.fault && s.tables.destroy()==QcomPower::OK;
+    bool clean=rootsIdle && !s.contextReuse.cachedPages && !s.ledger.count() && !s.fault && s.tables.destroy()==QcomPower::OK;
     if(clean && s.privatePages.drain(true)!=QcomPower::OK){s.fault=true;clean=false;}
     IOLockUnlock(s.lock);if(!clean)return false;
     if(s.interrupt)s.interrupt->disable();

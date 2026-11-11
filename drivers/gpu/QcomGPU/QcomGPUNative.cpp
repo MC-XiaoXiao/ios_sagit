@@ -333,10 +333,19 @@ void QcomGPUCommandQueue::free()
 {
     auto *gpu = fGPU; fGPU = nullptr;
     const auto channel=fEventChannel;
+    OSSafeReleaseNULL(fRetiredAddressSpace);
     OSSafeReleaseNULL(fWorkQueue);
     if (fNativeInitialized) IOGPUCommandQueue::free();
     else OSObject::free();
     if (gpu) {if(channel!=UINT32_MAX)gpu->releaseNativeEventChannel(channel);gpu->release();}
+}
+void QcomGPUCommandQueue::cacheRetiredAddressSpace(QcomGPUAddressSpace *space)
+{
+    // Queue ownership supplies context identity and prevents pointer reuse from
+    // moving a retired tree into a different client or queue namespace.
+    if(fFaulted || !space || !space->reusableBy(this) || space==fRetiredAddressSpace)return;
+    space->retain();auto *old=fRetiredAddressSpace;fRetiredAddressSpace=space;
+    if(old)old->release();
 }
 IOGPUEventFence *QcomGPUCommandQueue::copyCurrentFence()
 {
@@ -2338,8 +2347,10 @@ IOReturn QcomGPU::submitNative(QcomGPUCommandQueue *queue, IOGPUDevice *device,
         const auto *mappingPlan=job.cachePlan?
             static_cast<const GPU::MappingBounds::Plan *>(job.cachePlan->getBytesNoCopy()):&encodingBindings.mappingPlan;
         if(result==kIOReturnSuccess) {
+            auto *retired=queue->takeRetiredAddressSpace();
             job.addressSpace=mapper?mapper->createAddressSpace(fRing,job.ib,job.indices,job.scratch,job.buffers,job.bufferCount,
-                job.commandBuffers,ticket->compositor,mappingPlan):nullptr;
+                job.commandBuffers,ticket->compositor,mappingPlan,queue,retired):nullptr;
+            if(retired)retired->release();
             if(!job.addressSpace)result=kIOReturnNoResources;
         }
         job.addressSpaceTicks=mach_absolute_time()-addressBegin;

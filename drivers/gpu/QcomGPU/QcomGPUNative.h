@@ -7,6 +7,7 @@
 #include <GPUSurfaceAccess.h>
 #include "QcomGPUBuffer.h"
 class QcomGPU;
+class QcomGPUAddressSpace;
 class IOFence;
 class OSArray;
 constexpr UInt32 QcomGPUEventChannels=GPU::MaxClients*GPU::MaxQueues;
@@ -84,12 +85,15 @@ class QcomGPUCommandQueue : public IOGPUCommandQueue {
     QcomGPUWorkQueue *fWorkQueue = nullptr;
     UInt32 fEventChannel = UINT32_MAX;
     QcomGPUNativeSubmission *fScheduledSubmission = nullptr;
+    QcomGPUAddressSpace *fRetiredAddressSpace = nullptr;
 protected:
     void nativeSlot22() APPLE_KEXT_OVERRIDE; // native effective-priority change, no arguments
     void submitCommandBuffer(const void *) APPLE_KEXT_OVERRIDE;
 public:
     bool initWithGPU(IOGPU *, IOGPUDevice *, const void *) APPLE_KEXT_OVERRIDE;
     void free() APPLE_KEXT_OVERRIDE;
+    QcomGPUAddressSpace *takeRetiredAddressSpace() {auto *space=fRetiredAddressSpace;fRetiredAddressSpace=nullptr;return space;}
+    void cacheRetiredAddressSpace(QcomGPUAddressSpace *);
     QcomGPUWorkQueue *workQueue() const {return fWorkQueue;}
     UInt32 eventChannel() const {return fEventChannel;}
     QcomGPUNativeSubmission *takeScheduledSubmission() {auto *result=fScheduledSubmission;fScheduledSubmission=nullptr;return result;}

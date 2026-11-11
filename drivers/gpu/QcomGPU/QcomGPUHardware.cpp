@@ -391,6 +391,8 @@ void QcomGPU::publishStatistics()
     if(auto *mapper=OSDynamicCast(QcomGPUMapper,fMapper)) {
         auto statistics=mapper->addressSpaceStatistics();
         setProperty("GPUAddressSpaceStatistics",&statistics,sizeof(statistics));
+        auto reuse=mapper->contextReuseStatistics();
+        setProperty(GPU::AddressSpaceReuse::Property,&reuse,sizeof(reuse));
     }
     setProperty("GPUScratchCacheHits",fScratchHits,64);
     setProperty("GPUScratchCacheAllocations",fScratchAllocations,64);
@@ -775,6 +777,8 @@ bool QcomGPU::finishJob(Job &job, bool success)
     }
     // Private translations and their ASID are retired before any original
     // DMA mapping or descriptor can be destroyed.
+    if(native && native->queue && issued && success && coherent && job.hardwareDone && job.addressSpace)
+        native->queue->cacheRetiredAddressSpace(job.addressSpace);
     OSSafeReleaseNULL(job.addressSpace);
     OSSafeReleaseNULL(job.cachePlan);
     for (unsigned i = 0; i < job.bufferCount; ++i) {
