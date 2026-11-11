@@ -150,6 +150,7 @@ bool QcomGPU::publishHardwareState()
     setProperty("IOGPUNativeMixedShaderBatchVersion",batch && mixed?1:0,32);
     setProperty("IOGPUNativePipelineVersion",fPipelinedAdmission?1:0,32);
     setProperty("IOGPUNativeRingPipelineVersion",fRingPipeline?1:0,32);
+    setProperty("GPUDeviceDependencyVersion",fDeviceDependencies?1:0,32);
     setProperty("IOGPUNativeCompletionNotificationVersion",fCompletionNotifications?1:0,32);
     setProperty("IOGPUNativeSurfaceFenceVersion",fNativeSurfaceFences?1:0,32);
     publishStatistics();
@@ -339,6 +340,8 @@ IOReturn QcomGPU::copyLiveStatistics(UInt32 scope,GPU::Diagnostics::LiveSnapshot
 }
 void QcomGPU::publishStatistics()
 {
+    setProperty("GPUDeviceDependencyJobs",fDeviceDependencyJobs,64);
+    setProperty("GPUDeviceDependencySources",fDeviceDependencySources,64);
     GPU::Native::Memory::Snapshot memory;
     memory.limits=nativeMemoryLimits();memory.native=fNativeMemoryUsage;
     memory.flags=fNativeAccountingFault?1:0;
@@ -513,6 +516,8 @@ IOReturn QcomGPU::configureHardware(IOService *provider)
     kprintf("QcomGPU: framebuffer-fetch mode=%u (0=snapshot 1=privileged-noncompositor 2=all 3=all-fullscratch-control) experimental=1\n",fFramebufferFetchMode);
     UInt32 pipe=0;PE_parse_boot_argn("gpu-pipe",&pipe,sizeof(pipe));
     fPipelinedAdmission=pipe>=1 && pipe<=6;fRingPipeline=pipe>=2 && pipe<=6;
+    UInt32 dependencies=0;PE_parse_boot_argn("gpu-deps",&dependencies,sizeof(dependencies));
+    fDeviceDependencies=fRingPipeline && dependencies==1;
     fCompactIndirectBuffers=pipe>=4 && pipe<=6;setProperty("GPUCompactIndirectBuffers",fCompactIndirectBuffers);
     fCompletionNotifications=pipe==5 || pipe==6;fNativeSurfaceFences=pipe==6;
     setProperty("GPUPipelinedAdmission",fPipelinedAdmission);setProperty("GPURingPipeline",fRingPipeline);
@@ -1223,24 +1228,55 @@ void QcomGPU::faultHardware(bool recoverable)
 }
 bool QcomGPU::dispatchBlocked(unsigned candidate) const
 {
+    unsigned count=0;return deviceDependenciesBlocked(candidate,nullptr,count);
+}
+bool QcomGPU::deviceDependenciesBlocked(unsigned candidate,Adreno::ExecutionToken *waits,unsigned &count) const
+{
+    count=0;
     auto jobAt=[&](unsigned i)->const Job &{return fJobs[(fJobHead+i)%GPU::MaxJobs];};
     auto view=[&](unsigned i){Adreno::AdmissionCandidate c;c.issued=jobAt(i).sequence!=0;c.cancelled=jobAt(i).accessFailed;return c;};
+    auto deviceOnly=[&](const Job &job) {
+        if(!job.native || !job.addressSpace || job.native->resourceCount!=job.bufferCount || job.native->surfaceFenceCount)return false;
+        for(unsigned i=0;i<job.bufferCount;++i) {
+            auto *resource=OSDynamicCast(QcomGPUResource,job.native->resources[i]);
+            if(!resource || resource->surface() || !job.buffers[i] || job.buffers[i]->cacheMaintenanceBytes())return false;
+        }
+        return true;
+    };
     auto conflicts=[&](unsigned a,unsigned b) {
+        using Conflict=Adreno::DependencyConflict;
         const auto &left=jobAt(a),&right=jobAt(b);
         if((left.native && left.native->resourceCount!=left.bufferCount) ||
-            (right.native && right.native->resourceCount!=right.bufferCount))return true;
-        for(unsigned i=0;i<left.bufferCount;++i)for(unsigned j=0;j<right.bufferCount;++j) {
-            if(!left.buffers[i] || !right.buffers[j])return true;
+            (right.native && right.native->resourceCount!=right.bufferCount))return Conflict::Retirement;
+        bool alias=false;
+        for(unsigned i=0;i<left.bufferCount && !alias;++i)for(unsigned j=0;j<right.bufferCount && !alias;++j) {
+            if(!left.buffers[i] || !right.buffers[j])return Conflict::Retirement;
             const bool writes=!left.native || !right.native ||
                 (left.native->surfaceWrites.test(i)) ||
                 (right.native->surfaceWrites.test(j));
             if(!writes)continue;
             const auto *x=left.buffers[i]->backing(),*y=right.buffers[j]->backing();
-            if(x->overlaps(y,0,x->length,0,y->length))return true;
+            alias|=x->overlaps(y,0,x->length,0,y->length);
         }
-        return false;
+        if(!alias)return Conflict::None;
+        const bool device=fDeviceDependencies && deviceOnly(left) && deviceOnly(right) &&
+            left.native->device==right.native->device;
+        // A later NC user retains its own buffer/PTE references. Retiring an
+        // earlier timestamp needs no CPU invalidation of their shared backing.
+        // The reverse direction still waits for the producer's real retirement.
+        if(device && left.sequence && right.sequence>left.sequence &&
+            fEngine.executionSubmitted(left.execution) && fEngine.executionSubmitted(right.execution))return Conflict::None;
+        // A consumer cannot retire before an earlier producer. Only admission
+        // of an unsubmitted consumer can replace that CPU wait with a CP wait.
+        return device && !left.sequence?Conflict::Device:Conflict::Retirement;
     };
-    return Adreno::dispatchDependencyBlocked(candidate,fJobCount,view,conflicts);
+    auto wait=[&](unsigned source) {
+        const auto &job=jobAt(source);
+        if(!fEngine.executionSubmitted(job.execution) || count==Adreno::ExecutionSlots)return false;
+        if(waits)waits[count]=job.execution;
+        ++count;return true;
+    };
+    return Adreno::deviceDependenciesBlocked(candidate,fJobCount,view,conflicts,wait);
 }
 bool QcomGPU::cancelFailedSurfaceAccess()
 {
@@ -1369,6 +1405,8 @@ bool QcomGPU::dispatchNextJob(QcomGPUNativeSubmission *selected)
         }
         auto context=job.addressSpace?job.addressSpace->context():Adreno::PageTableContext{};
         const auto *addressSpace=job.addressSpace?&context:nullptr;
+        Adreno::ExecutionToken dependencies[Adreno::ExecutionSlots]{};unsigned dependencyCount=0;
+        if(deviceDependenciesBlocked(offset,dependencies,dependencyCount)){faultHardware();return false;}
         if(job.native) {
             const auto cacheBegin=mach_absolute_time();
             if(!synchronizeJobBuffers(job,fCachePrepare,true)){faultHardware();return false;}
@@ -1379,8 +1417,8 @@ bool QcomGPU::dispatchNextJob(QcomGPUNativeSubmission *selected)
         const uint64_t phaseVA=fExecutionProfile && job.native && job.addressSpace && job.scratch &&
             job.scratch->bytes() && job.scratch->length>=128 ? job.scratch->address+GPU::HardwarePhases::ScratchOffset:0;
         auto status=job.commandList?fEngine.postBatch(static_cast<const Adreno::IndirectBuffer *>(job.commandList->getBytesNoCopy()),
-            job.commandList->getLength()/sizeof(Adreno::IndirectBuffer),job.sequence,addressSpace,profile?&job.execution:nullptr,phaseVA):
-            fEngine.post(job.ib->address,job.commandWords,job.sequence,addressSpace,profile?&job.execution:nullptr,phaseVA);
+            job.commandList->getLength()/sizeof(Adreno::IndirectBuffer),job.sequence,addressSpace,profile?&job.execution:nullptr,phaseVA,dependencies,dependencyCount):
+            fEngine.post(job.ib->address,job.commandWords,job.sequence,addressSpace,profile?&job.execution:nullptr,phaseVA,dependencies,dependencyCount);
         if(status==GPU::Result::Busy && !selected && fRingPipeline && fActiveJob<GPU::MaxJobs)return true;
         if(status!=GPU::Result::Success) {
             // Accepted native tickets already own timeline stamps. Fail/drain
@@ -1388,6 +1426,7 @@ bool QcomGPU::dispatchNextJob(QcomGPUNativeSubmission *selected)
             faultHardware(status==GPU::Result::Fault);return false;
         }
         job.hardwarePhases=phaseVA!=0;
+        if(dependencyCount){++fDeviceDependencyJobs;fDeviceDependencySources+=dependencyCount;}
         if(job.addressSpace)job.addressSpace->markSubmitted();
         if(job.native) {
             sampleNative(GPU::Diagnostics::QueueWait,job.admitted,kickBegin,job.native->compositor);

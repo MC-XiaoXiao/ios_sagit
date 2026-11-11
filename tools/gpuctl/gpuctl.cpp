@@ -568,6 +568,7 @@ static int registryInfo(bool statisticsOnly=false,bool failuresOnly=false)
         "GPUPlatformController","GPUPlatformOperation","GPUPlatformResult",
         "GPUAddressSpaceSelfTestResult","GPUAddressSpaceSelfTestPassed","IOGPUNativeSubmission",
         "GPUHardwareEventProbeResult","GPUHardwareEventProbePhase","GPUHardwareEventProbeBlockedChecks","GPUHardwareEventProbePassed",
+        "GPUDeviceDependencyVersion","GPUDeviceDependencyJobs","GPUDeviceDependencySources",
         "GPUNativeJobsSubmitted","GPUNativeJobsCompleted","GPUNativeTicketsFailed",
         "GPUNativeShaderOperations","GPUCompositorShaderOperations","IOGPUNativeShaderBatchVersion",
         "IOGPUNativeMixedShaderBatchVersion",
@@ -818,6 +819,85 @@ static kern_return_t nativeCacheRangeTest(GPU::NativeConnection &gpu)
     return result;
 }
 
+// Two native queues, changing full-word payloads and untouched guards. A
+// successful data copy alone is insufficient: the diagnostic must observe
+// actual kernel dependency packets, rather than a CPU-serialized fallback.
+static kern_return_t nativeDependencyTest(GPU::NativeConnection &gpu)
+{
+    constexpr unsigned rounds=64,bytes=16384,offset=4096,copyBytes=8192;
+    GPU::Native::ResourceData resources[3]{};
+    GPU::Native::QueueData queues[2]{};GPU::Native::NotificationData notifications[2]{};
+    GPU::Native::ShmemData shmem[2]{};GPU::Native::CompletionWindow completions[2];
+    auto property=[](const char *name,uint64_t &number) {
+        auto key=CFStringCreateWithCString(nullptr,name,kCFStringEncodingUTF8);
+        auto value=key?copyGPUProperty(key):nullptr;if(key)CFRelease(key);
+        int64_t integer=0;bool valid=value && CFGetTypeID(value)==CFNumberGetTypeID() &&
+            CFNumberGetValue(static_cast<CFNumberRef>(value),kCFNumberSInt64Type,&integer) && integer>=0;
+        if(value)CFRelease(value);if(valid)number=uint64_t(integer);return valid;
+    };
+    uint64_t version=0,before=0,after=0;
+    if(!property("GPUDeviceDependencyVersion",version) || version!=1 ||
+        !property("GPUDeviceDependencyJobs",before))return kIOReturnUnsupported;
+    kern_return_t result=0;unsigned passed=0;
+    for(auto &resource:resources)if(!result)result=gpu.newResource(bytes,resource);
+    for(unsigned q=0;q<2 && !result;++q) {
+        result=gpu.newQueue(q?"Dependency consumer":"Dependency producer",queues[q]);
+        if(!result)result=gpu.newNotificationQueue(64,notifications[q]);
+        if(!result)result=gpu.setNotificationQueue(queues[q].id,notifications[q].id);
+        if(!result)result=gpu.newShmem(GPU::PageBytes,shmem[q]);
+        GPU::Command command{GPU::Copy32,0,(uint64_t(resources[q].id)<<32)|resources[q+1].id,
+            (uint64_t(offset)<<32)|offset,copyBytes,0};
+        if(!result)result=gpu.writeCommands(shmem[q],&command,1);
+    }
+    for(unsigned round=0;round<rounds && !result;++round) {
+        for(unsigned r=0;r<3;++r) {
+            if(!resources[r].cpuAddress){result=kIOReturnNotReady;break;}
+            auto *memory=reinterpret_cast<uint32_t *>(uintptr_t(resources[r].cpuAddress));
+            for(unsigned i=0;i<bytes/4;++i)memory[i]=0xa5000000u+(r<<20)+(round<<12)+i;
+            if(!r)for(unsigned i=offset/4;i<(offset+copyBytes)/4;++i)memory[i]=0x13000000u+(round<<12)+i;
+        }
+        __atomic_thread_fence(__ATOMIC_RELEASE);
+        const uint64_t start=2*round+1,end=start+1;
+        for(unsigned q=0;q<2 && !result;++q) {
+            for(unsigned retry=0;retry<5000;++retry) {
+                result=gpu.submit(queues[q].id,shmem[q].id,start,end);
+                if(uint32_t(result)!=GPU::Native::AdmissionDeferredStatus)break;
+                if(retry==4999){result=kIOReturnTimeout;break;}usleep(1000);
+            }
+            if(!result && !completions[q].admit(start,end))result=kIOReturnIOError;
+        }
+        for(unsigned q=0;q<2 && !result;++q)result=gpu.waitCompletion(notifications[q],completions[q],end,5000);
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        for(unsigned r=0;r<3 && !result;++r) {
+            const auto *memory=reinterpret_cast<const uint32_t *>(uintptr_t(resources[r].cpuAddress));
+            for(unsigned i=0;i<bytes/4;++i) {
+                const bool copied=i>=offset/4 && i<(offset+copyBytes)/4;
+                const uint32_t expected=copied?0x13000000u+(round<<12)+i:0xa5000000u+(r<<20)+(round<<12)+i;
+                if(memory[i]!=expected) {
+                    fprintf(stderr,"GPU_DEVICE_DEPENDENCY mismatch round=%u resource=%u word=%u actual=%x expected=%x\n",round,r,i,memory[i],expected);
+                    result=kIOReturnIOError;break;
+                }
+            }
+        }
+        if(!result)++passed;
+    }
+    // Registry counters are published on the existing sampled timer, not on
+    // every post. Give that timer a bounded opportunity to publish evidence.
+    if(!result)for(unsigned i=0;i<60;++i) {
+        if(property("GPUDeviceDependencyJobs",after) && after>before)break;
+        if(i==59)result=kIOReturnNotReady;else usleep(50000);
+    }
+    for(unsigned q=0;q<2;++q) {
+        if(queues[q].id){auto r=gpu.deleteQueue(queues[q].id);if(!result)result=r;}
+        if(notifications[q].id){auto r=gpu.deleteNotificationQueue(notifications[q].id);if(!result)result=r;}
+        if(shmem[q].id){auto r=gpu.deleteShmem(shmem[q].id);if(!result)result=r;}
+    }
+    for(auto &resource:resources)if(resource.id){auto r=gpu.deleteResource(resource.id);if(!result)result=r;}
+    printf("GPU_DEVICE_DEPENDENCY status=0x%x rounds=%u full_guards=checked jobs_before=%llu jobs_after=%llu\n",
+        result,passed,(unsigned long long)before,(unsigned long long)after);
+    return result;
+}
+
 static kern_return_t fillTest(GPU::Connection &gpu)
 {
     GPU::Info info{}; auto r = gpu.info(info);
@@ -912,6 +992,10 @@ int main(int argc, char **argv)
         GPU::NativeConnection gpu;auto status=gpu.open();
         if(!status)status=nativeCacheRangeTest(gpu);return status?1:0;
     }
+    if(argc==2 && !strcmp(argv[1],"native-dependency-test")) {
+        GPU::NativeConnection gpu;auto status=gpu.open();
+        if(!status)status=nativeDependencyTest(gpu);return status?1:0;
+    }
     if (argc == 2 && (!strcmp(argv[1], "native-fill-test") || !strcmp(argv[1],"native-async-test") || !strcmp(argv[1],"native-notify-test"))) {
         GPU::NativeConnection gpu; auto r = gpu.open();
         if (!r) r = nativeFillTest(gpu,strcmp(argv[1],"native-fill-test")!=0,!strcmp(argv[1],"native-notify-test"));
@@ -933,7 +1017,7 @@ int main(int argc, char **argv)
         return 0;
     }
     if (argc != 2 || (strcmp(argv[1], "info") && strcmp(argv[1], "resources") && strcmp(argv[1], "fill-test"))) {
-        fputs("usage: gpuctl --schema | registry | stats | stats-live | metal-timing | job-history | operation-profile | diagnose | shell-info | cpu-status | cpu-sample SECONDS [PERIOD_MS] | kernel-log [display] | restore-bootstrap | native-info | native-cache-range-test | native-fill-test | native-async-test | native-notify-test | info | resources | fill-test | reboot\n", stderr); return 2;
+        fputs("usage: gpuctl --schema | registry | stats | stats-live | metal-timing | job-history | operation-profile | diagnose | shell-info | cpu-status | cpu-sample SECONDS [PERIOD_MS] | kernel-log [display] | restore-bootstrap | native-info | native-cache-range-test | native-dependency-test | native-fill-test | native-async-test | native-notify-test | info | resources | fill-test | reboot\n", stderr); return 2;
     }
     GPU::Connection gpu; auto r = gpu.open();
     if (!r && !strcmp(argv[1], "fill-test")) r = fillTest(gpu);

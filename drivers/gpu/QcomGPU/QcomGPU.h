@@ -168,6 +168,8 @@ class QcomGPU : public IOGPU {
     UInt32 fFramebufferFetchMode=0;
     bool fPipelinedAdmission=false;
     bool fRingPipeline=false;
+    bool fDeviceDependencies=false;
+    UInt64 fDeviceDependencyJobs=0,fDeviceDependencySources=0;
     bool fCompactIndirectBuffers=false;
     bool fCompletionNotifications=false;
     bool fNativeSurfaceFences=false;
@@ -208,6 +210,7 @@ class QcomGPU : public IOGPU {
     void releaseHardware();
     bool finishJob(Job &, bool);
     bool synchronizeJobBuffers(const Job &,GPU::CacheMaintenance::Statistics &,bool stopOnFailure);
+    bool deviceDependenciesBlocked(unsigned,Adreno::ExecutionToken *,unsigned &) const;
     bool cancelFailedSurfaceAccess();
     QcomGPUBuffer *acquireIndirectBuffer();
     void recycleIndirectBuffer(QcomGPUBuffer *&);

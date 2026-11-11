@@ -258,6 +258,24 @@ struct EngineStartOptions {
 // Kernel-only receipt for one retained profiling cell. Sequences never wrap
 // within an engine epoch; a successful restart invalidates every old receipt.
 struct ExecutionToken {uint64_t epoch=0;uint32_t sequence=0,slot=0;};
+// A physical hazard may move from CPU retirement to device ordering only when
+// its owner proves that no CPU cache or external-surface transition is needed.
+// Earlier unsubmitted producers stay on the scheduler; never wait for one on
+// this ring. Future unsubmitted jobs cannot hold an earlier job hostage.
+enum class DependencyConflict {None,Retirement,Device};
+template<class View,class Conflict,class Wait> bool deviceDependenciesBlocked(unsigned candidate,unsigned count,
+    const View &view,const Conflict &conflict,const Wait &wait) {
+    if(candidate>=count)return true;
+    for(unsigned i=0;i<count;++i) {
+        if(i==candidate)continue;
+        const auto source=view(i);
+        if((source.cancelled && !source.issued) || (i>candidate && !source.issued))continue;
+        const auto hazard=conflict(candidate,i);
+        if(hazard==DependencyConflict::None)continue;
+        if(hazard!=DependencyConflict::Device || source.cancelled || !source.issued || !wait(i))return true;
+    }
+    return false;
+}
 enum : uint32_t {ExecutionSlots=GPU::MaxJobs,ExecutionBase=64,ExecutionStride=64};
 enum : uint32_t {EventProbeOffset=4096-32,EventProbeWords=8};
 static_assert(ExecutionBase+ExecutionSlots*ExecutionStride<=EventProbeOffset,"profiling and event probe cells are disjoint");
@@ -318,6 +336,10 @@ public:
     bool ownsHardware() const { return owned; }
     uint32_t lastIssued() const { return issued; }
     uint32_t lastCompleted() const { return completed; }
+    bool executionSubmitted(const ExecutionToken &token) const {
+        return ready() && token.epoch && token.epoch==executionEpoch && token.sequence &&
+            token.sequence<=issued && token.slot<ExecutionSlots && executions[token.slot].sequence==token.sequence;
+    }
     // Optional startup proof, under the GPU gate and kernel page table. All
     // cells stay in the CPU-NC kernel fence page, which no user job maps.
     // This proves the CP primitive only; it does not enable native events.
@@ -439,8 +461,9 @@ public:
         }
         broken = true; return GPU::Result::Timeout;
     }
-    GPU::Result post(uint64_t ibVA, uint32_t words, uint32_t &sequence,const PageTableContext *context=nullptr,ExecutionToken *profile=nullptr,uint64_t phaseVA=0) {
-        const IndirectBuffer buffer{ibVA,words,0};return postBatch(&buffer,1,sequence,context,profile,phaseVA);
+    GPU::Result post(uint64_t ibVA, uint32_t words, uint32_t &sequence,const PageTableContext *context=nullptr,ExecutionToken *profile=nullptr,uint64_t phaseVA=0,
+        const ExecutionToken *dependencies=nullptr,uint32_t dependencyCount=0) {
+        const IndirectBuffer buffer{ibVA,words,0};return postBatch(&buffer,1,sequence,context,profile,phaseVA,dependencies,dependencyCount);
     }
     bool submissionSpace(uint32_t count,bool profile) {
         if(!ready() || !count || count>MaxIndirectBuffers || !refreshRead())return false;
@@ -448,13 +471,24 @@ public:
             unsigned slot=0;while(slot<ExecutionSlots && executions[slot].sequence)++slot;
             if(slot==ExecutionSlots)return false;
         }
-        // Includes the maximum context switch, timestamps and counter packets
-        // emitted by postBatch(). The caller reserves this admission until post.
+        // Includes the maximum context switch, timestamps, counter packets and
+        // one coalesced dependency wait. The caller reserves this until post.
         return ((read-write-1)&(RingDwords-1))>=4*count+128;
     }
-    GPU::Result postBatch(const IndirectBuffer *buffers,uint32_t count,uint32_t &sequence,const PageTableContext *context=nullptr,ExecutionToken *profile=nullptr,uint64_t phaseVA=0) {
+    GPU::Result postBatch(const IndirectBuffer *buffers,uint32_t count,uint32_t &sequence,const PageTableContext *context=nullptr,ExecutionToken *profile=nullptr,uint64_t phaseVA=0,
+        const ExecutionToken *dependencies=nullptr,uint32_t dependencyCount=0) {
         if (!ready()) return GPU::Result::Offline;
         if(profile && (profile->epoch || profile->sequence || profile->slot))return GPU::Result::Invalid;
+        if(dependencyCount>ExecutionSlots || (dependencyCount && (!dependencies || !context || !profile)))return GPU::Result::Invalid;
+        uint32_t waitReference=0,waitWords[7]{};Encoder waiting(waitWords,7);
+        for(uint32_t i=0;i<dependencyCount;++i) {
+            // Only a still-owned receipt from an actual earlier post is valid.
+            // Sequences do not wrap. Coalesce transitive same-ring edges to
+            // their maximum; no user pointer/address or future stamp enters CP.
+            if(!executionSubmitted(dependencies[i]))return GPU::Result::Invalid;
+            if(dependencies[i].sequence>waitReference)waitReference=dependencies[i].sequence;
+        }
+        if(waitReference && waiting.waitMemoryGTE(fenceVA,waitReference)!=GPU::Result::Success)return GPU::Result::Invalid;
         if(phaseVA && (!profile || !context || (phaseVA&7) || !deviceRange(phaseVA,16)))return GPU::Result::Invalid;
         if(!buffers || !count || count>MaxIndirectBuffers)return GPU::Result::Invalid;
         for(uint32_t i=0;i<count;++i) {
@@ -481,9 +515,13 @@ public:
         const bool core=profile && r.read(0x0bb0*4)==0 && (r.read(0x0464*4)&1);
         const bool busy=profile && r.read(0x046b*4)==6 && (r.read(0x0464*4)&1);
         if(issued==UINT32_MAX)return GPU::Result::NoResources;
-        if (((read - write - 1) & (RingDwords - 1)) < 4*count+5+enter.size()+leave.size()+(profile?21:0)+(core?8:0)+(busy?8:0)+(phaseVA?8:0))
+        if (((read - write - 1) & (RingDwords - 1)) < 4*count+5+enter.size()+leave.size()+waiting.size()+(profile?21:0)+(core?8:0)+(busy?8:0)+(phaseVA?8:0))
             return GPU::Result::Busy;
         const uint32_t next=issued+1,offset=ExecutionBase+slot*ExecutionStride;
+        // Every preceding job exits to the kernel tree before signaling its
+        // global timestamp. Poll that protected backing BEFORE selecting the
+        // consumer's private tree, which never maps the global fence page.
+        for(unsigned i=0;i<waiting.size();++i)put(waitWords[i]);
         if(profile) {
             for(unsigned i=0;i<ExecutionStride/4;++i)fence[offset/4+i]=0;
             put(packet7(0x26,0));put(packet7(0x13,0));
