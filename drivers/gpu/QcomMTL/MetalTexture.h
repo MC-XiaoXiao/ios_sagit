@@ -80,7 +80,7 @@ public:
     uint64_t dataSize() const {return _layout.bytes;}
     uint64_t size() const {return _layout.levels?uint64_t(_layout.bytes)+sizeof(LayoutWatermark):0;}
     uint64_t alignment() const {return _layout.levels?LinearTextureAlignment:0;}
-    uint32_t copyGranularity() const {return Shader::formatBlockSize(_texture.format);}
+    Shader::BlockDimensions copyGranularity() const {return Shader::formatBlockDimensions(_texture.format);}
     bool initializeMemory(void *memory) const {
         if(!size() || !pointerSpan(memory,0,size()))return false;
         memset(memory,0,size_t(size()));return true;

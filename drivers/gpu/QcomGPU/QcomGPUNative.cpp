@@ -765,7 +765,7 @@ public:
             flag("IOGPUNativeSubmission",GPU::MetalCapabilities::Ready);
             flag("IOGPUNativeAddressSpaces",GPU::MetalCapabilities::AddressSpaces);
             flag("IOGPUNativeImmutableBlitParameters",GPU::MetalCapabilities::ImmutableBlit);
-            caps.flags|=GPU::MetalCapabilities::GMEM|GPU::MetalCapabilities::TiledMemoryless;
+            caps.flags|=GPU::MetalCapabilities::GMEM|GPU::MetalCapabilities::TiledMemoryless|GPU::MetalCapabilities::ASTCLDR;
             const struct Feature {const char *key;uint32_t bit;} features[]={
                 {"IOGPUNativeMixedShaderBatchVersion",GPU::MetalCapabilities::MixedBatch},
                 {"IOGPUNativePipelineVersion",GPU::MetalCapabilities::Pipeline},

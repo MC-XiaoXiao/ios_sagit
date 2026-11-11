@@ -145,6 +145,22 @@ uint32_t nativeColorFormat(MTLPixelFormat format) {
         case MTLPixelFormatASTC_10x10_sRGB: return GPU::Shader::ASTC10x10SRGB;
         case MTLPixelFormatASTC_12x12_LDR: return GPU::Shader::ASTC12x12;
         case MTLPixelFormatASTC_12x12_sRGB: return GPU::Shader::ASTC12x12SRGB;
+        case MTLPixelFormatASTC_5x4_LDR: return GPU::Shader::ASTC5x4;
+        case MTLPixelFormatASTC_5x4_sRGB: return GPU::Shader::ASTC5x4SRGB;
+        case MTLPixelFormatASTC_6x5_LDR: return GPU::Shader::ASTC6x5;
+        case MTLPixelFormatASTC_6x5_sRGB: return GPU::Shader::ASTC6x5SRGB;
+        case MTLPixelFormatASTC_8x5_LDR: return GPU::Shader::ASTC8x5;
+        case MTLPixelFormatASTC_8x5_sRGB: return GPU::Shader::ASTC8x5SRGB;
+        case MTLPixelFormatASTC_8x6_LDR: return GPU::Shader::ASTC8x6;
+        case MTLPixelFormatASTC_8x6_sRGB: return GPU::Shader::ASTC8x6SRGB;
+        case MTLPixelFormatASTC_10x5_LDR: return GPU::Shader::ASTC10x5;
+        case MTLPixelFormatASTC_10x5_sRGB: return GPU::Shader::ASTC10x5SRGB;
+        case MTLPixelFormatASTC_10x6_LDR: return GPU::Shader::ASTC10x6;
+        case MTLPixelFormatASTC_10x6_sRGB: return GPU::Shader::ASTC10x6SRGB;
+        case MTLPixelFormatASTC_10x8_LDR: return GPU::Shader::ASTC10x8;
+        case MTLPixelFormatASTC_10x8_sRGB: return GPU::Shader::ASTC10x8SRGB;
+        case MTLPixelFormatASTC_12x10_LDR: return GPU::Shader::ASTC12x10;
+        case MTLPixelFormatASTC_12x10_sRGB: return GPU::Shader::ASTC12x10SRGB;
         case MTLPixelFormatRG32Float: return GPU::Shader::RG32Float;
         case MTLPixelFormatR32Uint: return GPU::Shader::R32Uint;
         default: return 0;
@@ -1530,7 +1546,10 @@ QcomMTLLibrary *compileLibrary(QcomMTLDevice *device, NSData *data, BOOL msl, NS
         if(error)*error=failure([NSString stringWithFormat:@"%s failed: IOReturn=0x%08x (%@)",stage,status,transportError(status).localizedDescription]);
         return nil;
     }
-    const uint32_t required=GPU::MetalCapabilities::Ready|GPU::MetalCapabilities::AddressSpaces|GPU::MetalCapabilities::ImmutableBlit;
+    // The AOT ISA registry can stay identical when only texture format
+    // layouts change. Require the complete LDR format contract separately.
+    const uint32_t required=GPU::MetalCapabilities::Ready|GPU::MetalCapabilities::AddressSpaces|
+        GPU::MetalCapabilities::ImmutableBlit|GPU::MetalCapabilities::ASTCLDR;
     if(caps.version!=GPU::MetalCapabilities::Version || caps.bytes!=sizeof(caps) ||
         caps.command!=GPU::Native::CommandVersion || caps.completion!=GPU::Native::CompletionVersion ||
         caps.shader!=GPU::Shader::Version || caps.blit!=GPU::Blit::NativeLayoutVersion ||
@@ -2455,7 +2474,7 @@ static void reportUnsupportedMetalCall(id object,SEL selector) {
 }
 - (NSUInteger)size {return NSUInteger(_memoryLayout.size());}
 - (NSUInteger)alignment {return NSUInteger(_memoryLayout.alignment());}
-- (MTLSize)copyGranularity {auto block=_memoryLayout.copyGranularity();return MTLSizeMake(block,block,1);}
+- (MTLSize)copyGranularity {auto block=_memoryLayout.copyGranularity();return MTLSizeMake(block.width,block.height,1);}
 - (QcomNativeTextureLayoutWatermark)watermark {
     auto value=GPU::MetalTexture::LinearLayoutWatermark;return {{value.words[0],value.words[1]}};
 }
@@ -2535,7 +2554,7 @@ static void reportUnsupportedMetalCall(id object,SEL selector) {
     const bool tiled=tiledBacking && nativeFormat==GPU::Shader::RG32Float;
     _minSliceStride=tiled?3:0;
     NSUInteger alignment=(tiled || _depth || _samples>1 || _levels>1 || GPU::Shader::compressedFormat(nativeFormat))?64*_bytesPerPixel:64;
-    _pitch = (GPU::Shader::formatBlocks(uint32_t(_width),nativeFormat) * _bytesPerPixel + alignment-1) & ~(alignment-1);
+    _pitch = (GPU::Shader::formatBlockColumns(uint32_t(_width),nativeFormat) * _bytesPerPixel + alignment-1) & ~(alignment-1);
     _stencilPitch = combined ? (_width*_samples+64*_samples-1)&~NSUInteger(64*_samples-1) : d.pixelFormat==MTLPixelFormatStencil8 ? _pitch : 0;
     _stencilOffset = combined ? _pitch*_height : 0;
     _format = d.pixelFormat; _usage = d.usage;_swizzle=nativeSwizzle(d.swizzle);

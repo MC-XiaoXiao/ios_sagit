@@ -17,25 +17,34 @@ constexpr uint64_t MaxDrawInvocations = 16777216;
 enum Stage : uint32_t { Compute, Vertex, Fragment };
 enum Format : uint32_t { RGBA8 = 1, BGRA8 = 2, Depth32 = 3, Stencil8 = 4, RGBA8SRGB = 5, BGRA8SRGB = 6, R8 = 7, RG8 = 8, A8 = 9, RGBA16Float = 10, RG32Float = 11, RGBA16Unorm = 12, ASTC4x4 = 13, ASTC4x4SRGB = 14, R32Uint = 15,
     ASTC5x5=16,ASTC5x5SRGB=17,ASTC6x6=18,ASTC6x6SRGB=19,ASTC8x8=20,ASTC8x8SRGB=21,
-    ASTC10x10=22,ASTC10x10SRGB=23,ASTC12x12=24,ASTC12x12SRGB=25 };
+    ASTC10x10=22,ASTC10x10SRGB=23,ASTC12x12=24,ASTC12x12SRGB=25,
+    ASTC5x4=26,ASTC5x4SRGB=27,ASTC6x5=28,ASTC6x5SRGB=29,ASTC8x5=30,ASTC8x5SRGB=31,
+    ASTC8x6=32,ASTC8x6SRGB=33,ASTC10x5=34,ASTC10x5SRGB=35,ASTC10x6=36,ASTC10x6SRGB=37,
+    ASTC10x8=38,ASTC10x8SRGB=39,ASTC12x10=40,ASTC12x10SRGB=41 };
 inline bool unsignedIntegerFormat(uint32_t format) {return format==R32Uint;}
-inline bool compressedFormat(uint32_t format) {return format==ASTC4x4 || format==ASTC4x4SRGB || (format>=ASTC5x5 && format<=ASTC12x12SRGB);}
+inline bool compressedFormat(uint32_t format) {return format==ASTC4x4 || format==ASTC4x4SRGB || (format>=ASTC5x5 && format<=ASTC12x10SRGB);}
 inline bool sampledOnlyFormat(uint32_t format) { return format==A8 || format==RGBA16Unorm || compressedFormat(format); }
 inline bool renderableColorFormat(uint32_t format) { return format==RGBA8 || format==BGRA8 || format==RGBA8SRGB || format==BGRA8SRGB || format==R8 || format==RG8 || format==RGBA16Float || format==RG32Float; }
 inline bool colorFormat(uint32_t format) { return renderableColorFormat(format) || sampledOnlyFormat(format) || unsignedIntegerFormat(format); }
 // Storage bytes per block. Uncompressed formats have a one-texel block.
 inline uint32_t formatBytes(uint32_t format) { return compressedFormat(format)?16u:format==RGBA16Float || format==RGBA16Unorm || format==RG32Float?8u:format==R8 || format==A8 || format==Stencil8?1u:format==RG8?2u:colorFormat(format) || format==Depth32?4u:0u; }
-inline uint32_t formatBlockSize(uint32_t format) {
-    if(format==ASTC4x4 || format==ASTC4x4SRGB)return 4;
+struct BlockDimensions {uint32_t width,height;};
+inline BlockDimensions formatBlockDimensions(uint32_t format) {
+    if(format==ASTC4x4 || format==ASTC4x4SRGB)return {4,4};
     if(format>=ASTC5x5 && format<=ASTC12x12SRGB) {
-        const uint32_t sizes[]={5,6,8,10,12};return sizes[(format-ASTC5x5)/2];
+        const uint32_t sizes[]={5,6,8,10,12};auto size=sizes[(format-ASTC5x5)/2];return {size,size};
     }
-    return 1;
+    if(format>=ASTC5x4 && format<=ASTC12x10SRGB) {
+        const BlockDimensions sizes[]={{5,4},{6,5},{8,5},{8,6},{10,5},{10,6},{10,8},{12,10}};
+        return sizes[(format-ASTC5x4)/2];
+    }
+    return {1,1};
 }
-inline uint32_t formatBlocks(uint32_t extent,uint32_t format) {return extent/formatBlockSize(format)+bool(extent%formatBlockSize(format));}
-inline bool srgbFormat(uint32_t format) { return format==RGBA8SRGB || format==BGRA8SRGB || format==ASTC4x4SRGB || (format>=ASTC5x5 && format<=ASTC12x12SRGB && (format&1)); }
+inline uint32_t formatBlockColumns(uint32_t width,uint32_t format) {auto block=formatBlockDimensions(format).width;return width/block+bool(width%block);}
+inline uint32_t formatBlockRows(uint32_t height,uint32_t format) {auto block=formatBlockDimensions(format).height;return height/block+bool(height%block);}
+inline bool srgbFormat(uint32_t format) { return format==RGBA8SRGB || format==BGRA8SRGB || format==ASTC4x4SRGB || (format>=ASTC5x5 && format<=ASTC12x10SRGB && (format&1)); }
 inline bool bgraFormat(uint32_t format) { return format==BGRA8 || format==BGRA8SRGB; }
-inline uint32_t linearFormat(uint32_t format) { return format==RGBA8SRGB?RGBA8:format==BGRA8SRGB?BGRA8:format==ASTC4x4SRGB?ASTC4x4:format>=ASTC5x5 && format<=ASTC12x12SRGB?format&~1u:format; }
+inline uint32_t linearFormat(uint32_t format) { return format==RGBA8SRGB?RGBA8:format==BGRA8SRGB?BGRA8:format==ASTC4x4SRGB?ASTC4x4:format>=ASTC5x5 && format<=ASTC12x10SRGB?format&~1u:format; }
 struct Binding { uint32_t resource, offset, bytes, reserved; };
 constexpr uint32_t MaxMipLevels=15;
 enum TextureChannel : uint32_t { ChannelZero,ChannelOne,ChannelRed,ChannelGreen,ChannelBlue,ChannelAlpha };
@@ -77,15 +86,15 @@ inline bool validSamples(uint32_t samples) {return !samples || samples==2 || sam
 struct TextureCopyRegion {uint64_t offset=0,rowBytes=0,rows=0;};
 inline bool textureCopyRegion(const Texture &t,uint64_t x,uint64_t y,uint64_t width,uint64_t height,TextureCopyRegion &out) {
     out={};
-    const auto block=formatBlockSize(t.format),bytes=formatBytes(t.format)*textureSamples(t);
+    const auto block=formatBlockDimensions(t.format);const auto bytes=formatBytes(t.format)*textureSamples(t);
     if(!bytes || textureTileMode(t) || !validSamples(t.samples) || (compressedFormat(t.format) && t.samples) ||
         t.width>MaxTextureDimension || t.height>MaxTextureDimension ||
         x>t.width || width>t.width-x || y>t.height || height>t.height-y)return false;
     if(!width || !height)return true;
-    if(x%block || y%block || (width%block && x+width!=t.width) || (height%block && y+height!=t.height))return false;
-    out.offset=(y/block)*t.pitch+(x/block)*bytes;
-    out.rowBytes=(width/block+bool(width%block))*bytes;
-    out.rows=height/block+bool(height%block);return true;
+    if(x%block.width || y%block.height || (width%block.width && x+width!=t.width) || (height%block.height && y+height!=t.height))return false;
+    out.offset=(y/block.height)*t.pitch+(x/block.width)*bytes;
+    out.rowBytes=(width/block.width+bool(width%block.width))*bytes;
+    out.rows=height/block.height+bool(height%block.height);return true;
 }
 
 inline uint32_t textureSlices(const Texture &t) {return (t.layers?t.layers:1)*(t.cube?6u:1u);}
@@ -690,7 +699,7 @@ inline bool linearTextureLayout(const Texture &t,TextureLayout &out,bool allocat
     if(tiled && (tiled!=3 || t.format!=RG32Float || levels!=1 || t.layers || t.cube || t.samples ||
         t.layerStride || (t.pitch&511) || (t.offset&4095)))return false;
     if (!t.resource || !t.width || !t.height || t.width > MaxTextureDimension || t.height > MaxTextureDimension ||
-        (t.pitch & 63) || t.pitch > MaxTextureRowBytes || t.pitch < uint64_t(formatBlocks(t.width,t.format)) * cpp * textureSamples(t) || (t.offset & 63) ||
+        (t.pitch & 63) || t.pitch > MaxTextureRowBytes || t.pitch < uint64_t(formatBlockColumns(t.width,t.format)) * cpp * textureSamples(t) || (t.offset & 63) ||
         (compressedFormat(t.format) && (t.pitch&(alignment-1))) ||
         (!colorFormat(t.format) && !plane) || !validSamples(t.samples) || ((sampledOnlyFormat(t.format) || unsignedIntegerFormat(t.format)) && t.samples) || (t.samples && (levels!=1 || t.cube || (t.pitch%(alignment*textureSamples(t))))) || !validSwizzle(t.swizzle) || (plane && (t.swizzle || t.cube)) || levels>MaxMipLevels || t.layers>2048 ||
         t.cube>1 || (t.cube && t.width!=t.height) || (!t.layers && !t.cube && t.layerStride) || (t.layerStride&4095) ||
@@ -702,7 +711,7 @@ inline bool linearTextureLayout(const Texture &t,TextureLayout &out,bool allocat
         if (!height) height=1;
         if (!pitch) pitch=1;
         if (levels>1) pitch=(pitch+alignment-1)&~(alignment-1);
-        uint32_t blockRows=formatBlocks(height,t.format);
+        uint32_t blockRows=formatBlockRows(height,t.format);
         uint32_t rows=tiled?(blockRows+15)&~15u:(levels>1 || compressedFormat(t.format)) && i+1==levels?(blockRows+31)&~31u:blockRows;
         uint64_t size=uint64_t(pitch)*rows;
         uint64_t access=uint64_t(pitch)*(tiled?rows:blockRows);
@@ -781,7 +790,8 @@ inline bool textureSlice(const Texture &t,uint32_t slice,Texture &out) {
 }
 inline bool textureSubview(const Texture &source,uint32_t first,uint32_t count,uint32_t format,Texture &out,uint32_t swizzle=0) {
     out={};TextureLayout parent;
-    if (formatBlockSize(source.format)!=formatBlockSize(format) ||
+    const auto fromBlock=formatBlockDimensions(source.format),toBlock=formatBlockDimensions(format);
+    if (fromBlock.width!=toBlock.width || fromBlock.height!=toBlock.height ||
         !(colorFormat(source.format)?(colorFormat(format) && formatBytes(source.format)==formatBytes(format)):(format==source.format && !swizzle)) || !count || !textureStorageLayout(source,parent,false) ||
         first>=parent.levels || count>parent.levels-first) return false;
     Texture selected;if (!textureLevel(source,first,selected)) return false;
