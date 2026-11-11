@@ -31,20 +31,25 @@ def main(argv=None) -> int:
         parser.error('timeouts must be finite and positive')
     if args.no_console and args.command:
         parser.error('--command requires console collection')
-    expected = args.expected_sha256
-    if args.receipt:
-        recorded = json.loads(args.receipt.read_text())['packed_efi_sha256']
-        if expected and expected.lower() != recorded.lower():
-            parser.error('--receipt and --expected-sha256 disagree')
-        expected = recorded
-    if expected and not re.fullmatch(r'[a-fA-F0-9]{64}', expected):
-        parser.error('expected SHA256 must contain exactly 64 hexadecimal digits')
-    data = args.efi.read_bytes()
-    check_efi(data)
-    digest = hashlib.sha256(data).hexdigest()
-    if expected and digest != expected.lower():
-        parser.error('EFI SHA256 differs from the expected candidate; no USB operation performed')
-    args.output.mkdir(parents=True, exist_ok=False)
+    try:
+        expected = args.expected_sha256
+        if args.receipt:
+            recorded = json.loads(args.receipt.read_text())['packed_efi_sha256']
+            if not isinstance(recorded, str):
+                raise ValueError('receipt packed_efi_sha256 must be a string')
+            if expected and expected.lower() != recorded.lower():
+                raise ValueError('--receipt and --expected-sha256 disagree')
+            expected = recorded
+        if expected and not re.fullmatch(r'[a-fA-F0-9]{64}', expected):
+            raise ValueError('expected SHA256 must contain exactly 64 hexadecimal digits')
+        data = args.efi.read_bytes()
+        check_efi(data)
+        digest = hashlib.sha256(data).hexdigest()
+        if expected and digest != expected.lower():
+            raise ValueError('EFI SHA256 differs from the expected candidate; no USB operation performed')
+        args.output.mkdir(parents=True, exist_ok=False)
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        parser.error(str(error))
     # Stage a private snapshot: edits to the build output cannot change this run.
     snapshot = args.output / 'payload.efi'
     snapshot.write_bytes(data)
@@ -79,6 +84,8 @@ def main(argv=None) -> int:
                     options += ['--serial', args.console_serial]
                 try:
                     ready = usb_console.main(options) == 0
+                except InterruptedError:
+                    raise
                 except (OSError, RuntimeError, TimeoutError) as error:
                     report['last_readiness_error'] = str(error)
                 report['console_attempts'].append(str(attempt))

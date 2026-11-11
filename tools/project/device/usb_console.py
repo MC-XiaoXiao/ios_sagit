@@ -207,6 +207,8 @@ def main(argv=None):
                     os.close(fd)
                     fd = None
                     print('Disconnected; waiting for re-enumeration', file=sys.stderr)
+            if stopped:
+                raise InterruptedError('USB console interrupted')
             if (args.commands or args.require_bash) and not batch_started:
                 raise TimeoutError('USB console did not enumerate before the deadline')
             report['success'] = not bool(args.commands or args.require_bash)
