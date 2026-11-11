@@ -41,19 +41,24 @@ NATIVE_TOOL_ENTITLEMENTS = {
         'com.apple.system-task-ports',
     }),
 }
-# The native iOS Sandbox consumes a class-name array. Bind its exact contents
-# to this diagnostic identity; other tools still accept Boolean values only.
+# The native iOS Sandbox consumes a class-name array. Bind each accepted array
+# to its diagnostic identity; other tools still accept Boolean values only.
 NATIVE_TOOL_ARRAY_ENTITLEMENTS = {
     'org.darwin.development.powerctl': {
-        'com.apple.security.exception.iokit-user-client-class': ('PowerUserClient',),
+        'com.apple.security.exception.iokit-user-client-class': (('PowerUserClient',),),
     },
     # 22H374 rejects these development clients at the IOKit MACF check
     # without the actual driver class names in this per-executable array.
     'org.darwin.development.gpuctl': {
-        'com.apple.security.iokit-user-client-class': ('QcomGPUUserClient', 'QcomGPUDeviceUserClient'),
+        'com.apple.security.iokit-user-client-class': (('QcomGPUUserClient', 'QcomGPUDeviceUserClient'),),
     },
     'org.darwin.development.metalctl': {
-        'com.apple.security.iokit-user-client-class': ('QcomGPUDeviceUserClient',),
+        'com.apple.security.iokit-user-client-class': (
+            # Keep previously signed diagnostic candidates verifiable.
+            ('QcomGPUDeviceUserClient',),
+            # Native shared events and IOSurface textures open this client.
+            ('QcomGPUDeviceUserClient', 'IOSurfaceRootUserClient'),
+        ),
     },
 }
 # Explicitly authorized development derivatives of the pinned native service.
@@ -86,7 +91,7 @@ def boolean_entitlement_blobs(entitlements, identifier=None):
         if not isinstance(key, str) or '\0' in key:
             return False
         if key in arrays:
-            return type(value) is list and all(type(item) is str for item in value) and tuple(value) == arrays[key]
+            return type(value) is list and all(type(item) is str for item in value) and tuple(value) in arrays[key]
         return (key.startswith('org.darwin.') or key in native) and type(value) is bool
     if not isinstance(entitlements, dict) or not entitlements or any(
             not authorized(k, v)

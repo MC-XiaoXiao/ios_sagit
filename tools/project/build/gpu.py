@@ -37,7 +37,8 @@ def build_metal_client():
                        extra_exports=['IORegistryEntryGetRegistryEntryID', 'IORegistryEntryCreateCFProperty', 'IOConnectCallMethod'],
                        frameworks=['Foundation', 'Metal', 'IOSurface', 'QuartzCore', 'CoreGraphics'], include_dirs=[source],
                        adhoc_sign=True,
-                       entitlements={'com.apple.security.iokit-user-client-class':['QcomGPUDeviceUserClient']},
+                       entitlements={'com.apple.security.iokit-user-client-class':
+                                         ['QcomGPUDeviceUserClient','IOSurfaceRootUserClient']},
                        signing_identifier='org.darwin.development.metalctl')
 
 
