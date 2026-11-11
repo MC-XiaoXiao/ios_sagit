@@ -17,6 +17,8 @@ import termios
 import time
 import tty
 
+from project.device import usb_configuration
+
 
 def ports(serial=None, sysfs=Path('/sys/class/tty')):
     """Select an ACM interface alongside Apple's native DeviceMux interface."""
@@ -86,7 +88,7 @@ def run_command(fd, command, receive, timeout=30.0, byte_delay=0.001):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--port', type=Path, help='explicit CDC tty; otherwise discover DeviceMux + ACM')
-    parser.add_argument('--serial', help='native USB serial number for automatic discovery')
+    parser.add_argument('--serial', help='native USB serial; also recover its unconfigured MI6 composite')
     parser.add_argument('--output', type=Path, required=True, help='append raw console bytes to this file')
     parser.add_argument('--seconds', type=float, help='stop after this many seconds, including reconnect waits')
     parser.add_argument('--quiet', action='store_true', help='save logs without mirroring to stdout')
@@ -117,8 +119,9 @@ def main(argv=None):
     started = time.monotonic()
     stdin_state = None
     batch_started = False
+    configuration_attempts = set()
     report = {'transport': 'usb-cdc', 'uart_used': False, 'connections': [],
-              'commands': [], 'bytes': 0, 'success': False}
+              'commands': [], 'bytes': 0, 'success': False, 'configuration_recovery': []}
     args.output.parent.mkdir(parents=True, exist_ok=True)
     try:
         with args.output.open('ab', buffering=0) as log:
@@ -145,6 +148,10 @@ def main(argv=None):
                 tty.setraw(sys.stdin.fileno())
             while not stopped and (args.seconds is None or time.monotonic() - started < args.seconds):
                 if fd is None:
+                    if not args.port:
+                        recovery = usb_configuration.recover(args.serial, configuration_attempts)
+                        if recovery:
+                            report['configuration_recovery'].append(recovery)
                     candidates = [(args.port, '')] if args.port else ports(args.serial)
                     if len(candidates) > 1:
                         parser.error('multiple composite consoles; specify --serial or --port')
