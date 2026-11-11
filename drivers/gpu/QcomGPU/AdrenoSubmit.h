@@ -67,6 +67,21 @@ public:
     void rewind(const Checkpoint &point) {count=point.count;capacity=point.capacity;reserved=point.reserved;}
     bool reserveTail(uint32_t n) {if(count>capacity || n>capacity-count)return false;reserved=n;return true;}
     uint32_t size() const { return count; }
+    // Trusted CP accesses only. The caller owns the mapping and must publish
+    // prior shader/cache writes before using a store as an event signal.
+    GPU::Result writeMemory32(uint64_t address,uint32_t value) {
+        if((address&3) || !deviceRange(address,4))return GPU::Result::Invalid;
+        const uint32_t data[]={uint32_t(address),uint32_t(address>>32),value};
+        return packet(0x3d,data,3);
+    }
+    GPU::Result waitMemoryGTE(uint64_t address,uint32_t reference) {
+        if((address&3) || !deviceRange(address,4))return GPU::Result::Invalid;
+        // Pinned adreno_pm4.xml: unsigned WRITE_GE, POLL_MEMORY, full mask.
+        // The poll is on the ME; it cannot wait for a later producer on this
+        // same ring. Admission must prove that producer ordering separately.
+        const uint32_t data[]={5u|(1u<<4),uint32_t(address),uint32_t(address>>32),reference,UINT32_MAX,16};
+        return packet(0x3c,data,6);
+    }
     GPU::Result packet(uint32_t opcode, const uint32_t *data, uint32_t n) {
         if (n > 0x3fff || n+1 > available()) return GPU::Result::NoResources;
         auto *out=words+count;
@@ -244,7 +259,12 @@ struct EngineStartOptions {
 // within an engine epoch; a successful restart invalidates every old receipt.
 struct ExecutionToken {uint64_t epoch=0;uint32_t sequence=0,slot=0;};
 enum : uint32_t {ExecutionSlots=GPU::MaxJobs,ExecutionBase=64,ExecutionStride=64};
-static_assert(ExecutionBase+ExecutionSlots*ExecutionStride<=4096,"profiling fits private fence page");
+enum : uint32_t {EventProbeOffset=4096-32,EventProbeWords=8};
+static_assert(ExecutionBase+ExecutionSlots*ExecutionStride<=EventProbeOffset,"profiling and event probe cells are disjoint");
+struct EventProbeReport {
+    enum Phase : uint32_t {Preflight,Posted,Entered,Blocked,Released,Completed};
+    uint32_t phase=Preflight,blockedChecks=0,sequence=0;
+};
 template <class Registers> class Engine {
     Registers &r;
     volatile uint32_t *ring = nullptr, *fence = nullptr;
@@ -298,6 +318,74 @@ public:
     bool ownsHardware() const { return owned; }
     uint32_t lastIssued() const { return issued; }
     uint32_t lastCompleted() const { return completed; }
+    // Optional startup proof, under the GPU gate and kernel page table. All
+    // cells stay in the CPU-NC kernel fence page, which no user job maps.
+    // This proves the CP primitive only; it does not enable native events.
+    GPU::Result probeEvents(EventProbeReport &report) {
+        report={};
+        if(!ready())return GPU::Result::Offline;
+        if(issued!=completed)return GPU::Result::Busy;
+        if(!refreshRead())return GPU::Result::Fault;
+        if(read!=write)return GPU::Result::Busy;
+        for(const auto &record:executions)if(record.sequence)return GPU::Result::Busy;
+        if(issued==UINT32_MAX)return GPU::Result::NoResources;
+        uint32_t stream[32]={};Encoder encoder(stream,32);
+        const auto base=fenceVA+EventProbeOffset;
+        if(encoder.writeMemory32(base,1)!=GPU::Result::Success ||
+            encoder.packet(0x12,nullptr,0)!=GPU::Result::Success ||
+            encoder.waitMemoryGTE(base+4,1)!=GPU::Result::Success ||
+            encoder.writeMemory32(base+8,1)!=GPU::Result::Success ||
+            encoder.packet(0x12,nullptr,0)!=GPU::Result::Success)return GPU::Result::Invalid;
+        if(((read-write-1)&(RingDwords-1))<encoder.size()+5)return GPU::Result::Busy;
+        auto *cells=fence+EventProbeOffset/4;
+        constexpr uint32_t guard=0x59c4a13b;
+        cells[0]=cells[1]=cells[2]=0;
+        for(unsigned i=3;i<EventProbeWords;++i)cells[i]=guard;
+        for(unsigned i=0;i<encoder.size();++i)put(stream[i]);
+        report.sequence=++issued;timestamp(issued);report.phase=EventProbeReport::Posted;
+        r.publish();r.write(RBWrite,write);
+        auto fail=[&](GPU::Result result) {
+            // Release this diagnostic gate before the caller halts/drains CP.
+            // No user completion token or native stamp is published here.
+            cells[1]=1;r.publish();broken=true;return result;
+        };
+        auto intact=[&]() {
+            for(unsigned i=3;i<EventProbeWords;++i)if(cells[i]!=guard)return false;
+            return true;
+        };
+        bool entered=false;
+        for(unsigned us=0;us<100000;us+=10) {
+            r.acquire();
+            if(!intact() || cells[2] || *fence!=completed)return fail(GPU::Result::Fault);
+            if(cells[0]==1){entered=true;report.phase=EventProbeReport::Entered;break;}
+            if(cells[0])return fail(GPU::Result::Fault);
+            if((r.read(InterruptStatus)&ErrorIRQs) || (r.read(CPInterruptStatus)&0x3f))return fail(GPU::Result::Fault);
+            r.delay(10);
+        }
+        if(!entered)return fail(GPU::Result::Timeout);
+        // Four separate observations with an actually unsignalled gate.
+        // Merely seeing the final timestamp cannot establish a working wait.
+        for(unsigned i=0;i<4;++i) {
+            r.delay(10);r.acquire();
+            if(cells[0]!=1 || cells[1] || cells[2] || *fence!=completed || !intact())return fail(GPU::Result::Fault);
+            ++report.blockedChecks;
+        }
+        report.phase=EventProbeReport::Blocked;cells[1]=1;
+        report.phase=EventProbeReport::Released;r.publish();
+        for(unsigned us=0;us<100000;us+=10) {
+            uint32_t observed=0;auto result=poll(observed);
+            if(result!=GPU::Result::Success)return fail(result);
+            if(!intact() || cells[0]!=1 || cells[1]!=1 || cells[2]>1)return fail(GPU::Result::Fault);
+            if(observed==report.sequence) {
+                if(cells[2]!=1)return fail(GPU::Result::Fault);
+                if(r.read(RBRead)==write && !(r.read(Status)&~1u)) {
+                    report.phase=EventProbeReport::Completed;return GPU::Result::Success;
+                }
+            }
+            r.delay(10);
+        }
+        return fail(GPU::Result::Timeout);
+    }
     GPU::Result start(const PlatformContract &p, volatile uint32_t *ringCPU, uint64_t ringVA,
         volatile uint32_t *fenceCPU, uint64_t completionVA, EngineStartOptions options = {}) {
         if (owned || executionEpoch==UINT64_MAX || !p.valid() || !ringCPU || !fenceCPU || (ringVA & 4095) || (completionVA & 4095) ||

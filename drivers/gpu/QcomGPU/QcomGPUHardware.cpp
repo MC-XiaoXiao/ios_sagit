@@ -110,6 +110,21 @@ IOReturn QcomGPU::startEngineAction(OSObject *object,void *handoff,void *,void *
     if(status!=GPU::Result::Success || !gpu->platformReady() || (mapper && !mapper->healthy())) {
         IOLog("QcomGPU: retained CP/SMMU handoff self-test failed (%u)\n",unsigned(status));return kIOReturnIOError;
     }
+    UInt32 eventProbe=0;PE_parse_boot_argn("gpu-event-probe",&eventProbe,sizeof(eventProbe));
+    if(eventProbe) {
+        Adreno::EventProbeReport report;
+        status=(!mapper || !mapper->kernelContextSelected())?GPU::Result::Offline:gpu->fEngine.probeEvents(report);
+        gpu->setProperty("GPUHardwareEventProbeResult",unsigned(status),32);
+        gpu->setProperty("GPUHardwareEventProbePhase",report.phase,32);
+        gpu->setProperty("GPUHardwareEventProbeBlockedChecks",report.blockedChecks,32);
+        gpu->setProperty("GPUHardwareEventProbePassed",status==GPU::Result::Success);
+        kprintf("QcomGPU: hardware event probe result=%u phase=%u blocked=%u sequence=%u\n",
+            unsigned(status),report.phase,report.blockedChecks,report.sequence);
+        if(status!=GPU::Result::Success) {
+            if(!gpu->fEngine.stop())gpu->quarantineHardware();
+            return kIOReturnIOError;
+        }
+    }
     const auto verified=gpu->verifyAddressSpaces();
     kprintf("QcomGPU: private address-space self-test result=%x passed=%u\n",verified,gpu->fPrivateAddressSpacesVerified);
     return verified;
