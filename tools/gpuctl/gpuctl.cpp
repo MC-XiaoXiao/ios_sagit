@@ -940,6 +940,143 @@ static kern_return_t nativeDependencyTest(GPU::NativeConnection &gpu,bool explic
     return result;
 }
 
+// Native dependency handles are scoped to one Family device and generation.
+// Pending queues must refuse close without revoking their identity. After real
+// source retirement, close cannot invalidate the already-admitted consumer.
+static kern_return_t nativeDependencyBoundaryTest(GPU::NativeConnection &gpu)
+{
+    using namespace GPU;
+    struct Queue {
+        NativeConnection &gpu;Native::QueueData data{};Native::ShmemData shmem{};
+        Native::NotificationData notifications{};Native::CompletionWindow completions;
+        explicit Queue(NativeConnection &owner):gpu(owner) {}
+        kern_return_t create(const char *name) {
+            auto r=gpu.newQueue(name,data);
+            if(!r)r=gpu.newNotificationQueue(64,notifications);
+            if(!r)r=gpu.setNotificationQueue(data.id,notifications.id);
+            if(!r)r=gpu.newShmem(PageBytes,shmem);return r;
+        }
+        kern_return_t closeQueue() {
+            if(!data.id)return KERN_SUCCESS;
+            auto r=gpu.deleteQueue(uint32_t(data.id));if(!r)data.id=0;return r;
+        }
+        ~Queue() {
+            closeQueue();
+            if(notifications.id)gpu.deleteNotificationQueue(notifications.id);
+            if(shmem.id)gpu.deleteShmem(shmem.id);
+        }
+        kern_return_t submit(const Command &command) {
+            auto r=gpu.writeCommands(shmem,&command,1);if(r)return r;
+            const auto first=completions.issued()+1;
+            for(unsigned retry=0;retry<5000;++retry) {
+                r=gpu.submit(uint32_t(data.id),shmem.id,first,first+1);
+                if(uint32_t(r)!=Native::AdmissionDeferredStatus)break;
+                if(retry==4999)return kIOReturnTimeout;usleep(1000);
+            }
+            if(!r && !completions.admit(first,first+1))return kIOReturnIOError;return r;
+        }
+        kern_return_t wait() {return gpu.waitCompletion(notifications,completions,completions.issued(),5000);}
+        Native::Dependencies::Reference reference() const {return {data.id,data.uniqueID,completions.issued()};}
+    };
+    struct Resources {
+        NativeConnection &gpu;Native::ResourceData data[3]{};
+        explicit Resources(NativeConnection &owner):gpu(owner) {}
+        ~Resources(){for(auto &r:data)if(r.id)gpu.deleteResource(r.id);}
+    } resources(gpu);
+    Queue consumer(gpu);NativeConnection foreign;Queue foreignQueue(foreign);
+    constexpr unsigned rounds=32,bytes=16384,offset=4096,copyBytes=8192;
+    const Command barrier{Barrier,0,0,0,0,0};
+    const char *stage="setup";unsigned rejected=0,closed=0,pendingCloses=0,busyCloses=0,passed=0,checked=0,reused=0;
+    auto status=consumer.create("Dependency lifecycle consumer");
+    if(!status)status=foreign.open();
+    if(!status)status=foreignQueue.create("Foreign dependency producer");
+    if(!status)status=foreignQueue.submit(barrier);
+    if(!status)status=foreignQueue.wait();
+    Native::Dependencies::Statistics before{},after{};
+    if(!status)status=gpu.fenceDependencyStatistics(uint32_t(consumer.data.id),before);
+    // An actual successfully retired foreign token must still be unauthorized.
+    // The following real admissions reuse these same tokens to prove rejection
+    // happened before reserveTokens, rather than faulting the consumer queue.
+    auto reject=[&](Native::Dependencies::Reference reference) {
+        for(unsigned mode=0;mode<2;++mode) {
+            const bool submittedOnly=mode!=0;
+            auto command=Native::Dependencies::command(reference,submittedOnly);
+            auto r=gpu.writeCommands(consumer.shmem,&command,1);if(r)return r;
+            const auto first=consumer.completions.issued()+1;
+            r=gpu.submit(uint32_t(consumer.data.id),consumer.shmem.id,first,first+1);
+            if(r!=kIOReturnBadArgument)return kern_return_t(kIOReturnIOError);++rejected;
+        }
+        return kern_return_t(KERN_SUCCESS);
+    };
+    if(!status)stage="foreign-owner";
+    if(!status)status=reject(foreignQueue.reference());
+    if(!status)status=consumer.submit(barrier);
+    if(!status)status=consumer.wait();
+    if(!status)status=foreignQueue.closeQueue();foreign.close();
+    if(!status)stage="resources";
+    for(auto &r:resources.data)if(!status)status=gpu.newResource(bytes,r);
+    Native::Dependencies::Reference prior{};
+    for(unsigned round=0;round<rounds && !status;++round) {
+        Queue producer(gpu);if(!status)stage="producer-create";status=producer.create("Closing dependency producer");if(status)break;
+        if(prior.queue==producer.data.id)++reused;
+        if(!status)stage="stale-generation";
+        if(prior.token)status=reject(prior);
+        auto forged=Native::Dependencies::Reference{producer.data.id,
+            producer.data.uniqueID==UINT64_MAX?producer.data.uniqueID-1:producer.data.uniqueID+1,2};
+        if(!status)status=reject(forged);
+        for(unsigned r=0;r<3 && !status;++r) {
+            if(!resources.data[r].cpuAddress){status=kIOReturnNotReady;break;}
+            auto *memory=reinterpret_cast<uint32_t *>(uintptr_t(resources.data[r].cpuAddress));
+            for(unsigned i=0;i<bytes/4;++i)memory[i]=0xa5000000u+(r<<20)+(round<<12)+i;
+            if(!r)for(unsigned i=offset/4;i<(offset+copyBytes)/4;++i)memory[i]=0x13000000u+(round<<12)+i;
+        }
+        __atomic_thread_fence(__ATOMIC_RELEASE);
+        Command copy{Copy32,0,(uint64_t(resources.data[0].id)<<32)|resources.data[1].id,
+            (uint64_t(offset)<<32)|offset,copyBytes,0};
+        if(!status)stage="source-submit";if(!status)status=producer.submit(copy);
+        const auto source=producer.reference();const auto wait=Native::Dependencies::command(source);
+        if(!status)stage="consumer-retain";if(!status)status=consumer.submit(wait);
+        if(!status)stage="close-pending-source";
+        if(!status)status=gpu.pollCompletions(producer.notifications,producer.completions);
+        if(!status && producer.completions.pending())++pendingCloses;
+        if(!status) {
+            const auto close=producer.closeQueue();
+            if(close==kIOReturnBusy) {
+                ++busyCloses;
+                Native::Dependencies::Statistics retained;
+                status=gpu.fenceDependencyStatistics(uint32_t(producer.data.id),retained);
+                if(!status)status=producer.wait();
+                if(!status)status=producer.closeQueue();
+            } else status=close;
+        }
+        if(!status)++closed;
+        // Keep the source CPU mapping/notification alive, but its Family queue
+        // handle is gone. Only the already-admitted ticket remains authoritative.
+        if(!status)stage="closed-source-reference";if(!status)status=reject(source);
+        copy.destination=(uint64_t(resources.data[1].id)<<32)|resources.data[2].id;
+        if(!status)stage="consumer-copy";if(!status)status=consumer.submit(copy);
+        if(!status)status=consumer.wait();if(!status)status=producer.wait();
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        if(!status)stage="readback";
+        for(unsigned r=0;r<3 && !status;++r) {
+            const auto *memory=reinterpret_cast<const uint32_t *>(uintptr_t(resources.data[r].cpuAddress));
+            for(unsigned i=0;i<bytes/4;++i) {
+                const bool payload=i>=offset/4 && i<(offset+copyBytes)/4;
+                const uint32_t expected=payload?0x13000000u+(round<<12)+i:0xa5000000u+(r<<20)+(round<<12)+i;
+                if(memory[i]!=expected){status=kIOReturnIOError;break;}++checked;
+            }
+        }
+        if(!status){++passed;prior=source;}
+    }
+    stage=status?stage:"statistics";
+    if(!status)status=gpu.fenceDependencyStatistics(uint32_t(consumer.data.id),after);
+    if(!status && (!pendingCloses || !busyCloses || after.barriers-before.barriers!=rounds || after.gpuWaits<=before.gpuWaits))status=kIOReturnNotReady;
+    printf("GPU_DEPENDENCY_BOUNDARIES status=0x%x stage=%s rounds=%u pending_close_observations=%u busy_close_refusals=%u closed_sources=%u rejected_before_tokens=%u reused_ids=%u checked_words=%u barriers=%llu gpu_waits=%llu scope=owned-consumer-queue\n",
+        status,stage,passed,pendingCloses,busyCloses,closed,rejected,reused,checked,
+        (unsigned long long)(after.barriers-before.barriers),(unsigned long long)(after.gpuWaits-before.gpuWaits));
+    return status;
+}
+
 static kern_return_t fillTest(GPU::Connection &gpu)
 {
     GPU::Info info{}; auto r = gpu.info(info);
@@ -1034,6 +1171,10 @@ int main(int argc, char **argv)
         GPU::NativeConnection gpu;auto status=gpu.open();
         if(!status)status=nativeCacheRangeTest(gpu);return status?1:0;
     }
+    if(argc==2 && !strcmp(argv[1],"native-dependency-boundary-test")) {
+        GPU::NativeConnection gpu;auto status=gpu.open();
+        if(!status)status=nativeDependencyBoundaryTest(gpu);return status?1:0;
+    }
     if(argc==2 && (!strcmp(argv[1],"native-dependency-test") || !strcmp(argv[1],"native-fence-dependency-test"))) {
         GPU::NativeConnection gpu;auto status=gpu.open();
         if(!status)status=nativeDependencyTest(gpu,!strcmp(argv[1],"native-fence-dependency-test"));return status?1:0;
@@ -1059,7 +1200,7 @@ int main(int argc, char **argv)
         return 0;
     }
     if (argc != 2 || (strcmp(argv[1], "info") && strcmp(argv[1], "resources") && strcmp(argv[1], "fill-test"))) {
-        fputs("usage: gpuctl --schema | registry | stats | stats-live | metal-timing | job-history | operation-profile | diagnose | shell-info | cpu-status | cpu-sample SECONDS [PERIOD_MS] | kernel-log [display] | restore-bootstrap | native-info | native-cache-range-test | native-dependency-test | native-fence-dependency-test | native-fill-test | native-async-test | native-notify-test | info | resources | fill-test | reboot\n", stderr); return 2;
+        fputs("usage: gpuctl --schema | registry | stats | stats-live | metal-timing | job-history | operation-profile | diagnose | shell-info | cpu-status | cpu-sample SECONDS [PERIOD_MS] | kernel-log [display] | restore-bootstrap | native-info | native-cache-range-test | native-dependency-test | native-fence-dependency-test | native-dependency-boundary-test | native-fill-test | native-async-test | native-notify-test | info | resources | fill-test | reboot\n", stderr); return 2;
     }
     GPU::Connection gpu; auto r = gpu.open();
     if (!r && !strcmp(argv[1], "fill-test")) r = fillTest(gpu);
