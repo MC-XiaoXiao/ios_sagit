@@ -53,7 +53,7 @@ class Fastboot:
 
     def getvar(self, serial: str, name: str) -> str:
         output = self.run('getvar', name, serial=serial, timeout=min(self.timeout, 10))
-        match = re.search(r'^(?:\(bootloader\)\s*)?' + re.escape(name) + r':\s*([^\r\n]*)', output, re.M)
+        match = re.search(r'^(?:\(bootloader\)[ \t]*)?' + re.escape(name) + r':[ \t]*([^\r\n]*)', output, re.M)
         if not match or not match[1].strip():
             raise ValueError(f'Fastboot did not return {name}')
         return match[1].strip()
@@ -69,6 +69,12 @@ class Fastboot:
         version = self.getvar(serial, 'version-bootloader')
         if version != 'edk2-fastboot-1':
             raise ValueError('EFI launch requires EDK2 USB Fastboot; flash EDK2 first')
+        # The hosted Bridge delegates the same platform identity variables, but
+        # cannot execute run-efi. Firmware returns an empty value for this query.
+        service = self.run('getvar', 'bridge-service', serial=serial, timeout=min(self.timeout, 10))
+        match = re.search(r'^(?:\(bootloader\)[ \t]*)?bridge-service:[ \t]*([^\r\n]*)', service, re.M)
+        if match and match[1].strip():
+            raise ValueError('Bridge USB service is active; select Fastboot in its boot menu before launching an EFI')
 
     def limit(self, serial: str, name: str) -> int:
         value = self.getvar(serial, name)

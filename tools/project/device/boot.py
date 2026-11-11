@@ -113,8 +113,8 @@ def main(argv=None) -> int:
         report['phase'] = 'launch-pending'
         save()
         report['crc32'] = client.launch_efi(serial, snapshot)
-        report['efi_started'] = True
-        report['phase'] = 'efi-started'
+        report['efi_launch_acknowledged'] = True
+        report['phase'] = 'efi-launch-acknowledged'
         save()
         if kernel_data is not None:
             report['phase'] = 'bridge-wait'
@@ -127,6 +127,7 @@ def main(argv=None) -> int:
             save()
             # No fallback to the EFI's bundled kernel after an uncertain upload.
             client.run('continue', serial=serial)
+            report['kernel_boot_acknowledged'] = True
             report['phase'] = 'kernel-boot-requested'
             save()
         if not args.no_console:
@@ -155,6 +156,7 @@ def main(argv=None) -> int:
             if not ready:
                 raise TimeoutError('EFI acknowledged, but root USB Bash was not verified before the deadline')
             report['phase'] = 'root-ready'
+            report['root_bash_verified'] = True
             save()
             if args.command:
                 remaining = deadline - time.monotonic()
@@ -170,7 +172,8 @@ def main(argv=None) -> int:
                     raise RuntimeError('USB command batch failed; see console.json; commands were not retried')
             report['phase'] = 'console-complete'
         report['success'] = True
-        print(f'RAM boot verified: {digest}; session: {args.output / "session.json"}', flush=True)
+        outcome = 'RAM EFI launch acknowledged' if args.no_console else 'RAM USB diagnostic session completed'
+        print(f'{outcome}: {digest}; session: {args.output / "session.json"}', flush=True)
         return 0
     except (OSError, ValueError, RuntimeError, TimeoutError) as error:
         report['error'] = str(error)
