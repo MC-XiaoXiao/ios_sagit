@@ -5,9 +5,11 @@
 @protocol QcomGMEMDiagnostics
 - (BOOL)qcomSetGMEMEnabled:(BOOL)enabled;
 - (uint64_t)qcomGMEMPasses;
+- (BOOL)qcomSetGMEMAutomatic;
+- (NSDictionary *)qcomGMEMDecisions;
 @end
 
-static int gmemTest(id<MTLDevice> device) {
+static int gmemTest(id<MTLDevice> device,bool automatic=false) {
     auto control=(id<QcomGMEMDiagnostics>)device;
     if(![device respondsToSelector:@selector(qcomSetGMEMEnabled:)] || ![control qcomSetGMEMEnabled:NO])return 1;
     NSError *error=nil;
@@ -26,8 +28,8 @@ fragment float4 tile_consumer(float4 p [[position]],float4 previous [[color(1)]]
 )SHADER";
     auto library=[device newLibraryWithSource:source options:nil error:&error];
     auto queue=[device newCommandQueue];
-    const NSUInteger width=1080,height=1920,offset=512;
-    const NSUInteger pitches[]={4352,8704},sizes[]={offset+pitches[0]*height+512,offset+pitches[1]*height+512};
+    const NSUInteger width=automatic?128:1080,height=automatic?128:1920,offset=512;
+    const NSUInteger pitches[]={automatic?512u:4352u,automatic?1024u:8704u},sizes[]={offset+pitches[0]*height+512,offset+pitches[1]*height+512};
     const MTLPixelFormat formats[]={MTLPixelFormatBGRA8Unorm,MTLPixelFormatRGBA16Float};
     id<MTLBuffer> backing[2];id<MTLTexture> textures[2];
     for(unsigned i=0;i<2;++i) {
@@ -51,7 +53,8 @@ fragment float4 tile_consumer(float4 p [[position]],float4 previous [[color(1)]]
     for(unsigned phase=0;phase<3;++phase) {
         std::vector<uint8_t> reference[2];
         for(unsigned tile=0;tile<2;++tile) {
-            if(![control qcomSetGMEMEnabled:tile])return 1;
+            if(automatic && tile) {if(![control qcomSetGMEMAutomatic])return 1;}
+            else if(![control qcomSetGMEMEnabled:tile])return 1;
             for(unsigned i=0;i<2;++i)memset(backing[i].contents,0xa5,sizes[i]);
             for(NSUInteger y=0;y<height;++y)for(NSUInteger x=0;x<width;++x) {
                 const __fp16 pixel[]={__fp16(float((x/8)%8)*0.125f),__fp16(float((y/8)%8)*0.125f),__fp16(0.5f),__fp16(1)};
@@ -77,7 +80,7 @@ fragment float4 tile_consumer(float4 p [[position]],float4 previous [[color(1)]]
             [render drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];[render endEncoding];
             printf("GMEM_TEST phase=%u tiled=%u begin\n",phase,tile);fflush(stdout);
             if(!completed(commands))return 1;
-            if([control qcomGMEMPasses]-before!=tile){fputs("GMEM pass was not admitted as requested\n",stderr);return 1;}
+            if([control qcomGMEMPasses]-before!=(automatic?uint64_t(tile && phase>0):tile)){fputs("GMEM pass was not admitted as requested\n",stderr);return 1;}
             for(unsigned i=0;i<(phase==2?1u:2u);++i) {
                 const auto *actual=static_cast<const uint8_t *>(backing[i].contents);
                 if(!tile)reference[i].assign(actual,actual+sizes[i]);
@@ -94,6 +97,10 @@ fragment float4 tile_consumer(float4 p [[position]],float4 previous [[color(1)]]
             }
             printf("GMEM_TEST phase=%u tiled=%u completed=1\n",phase,tile);fflush(stdout);
         }
+    }
+    if(automatic) {
+        printf("GMEM_POLICY %s\n",[control qcomGMEMDecisions].description.UTF8String);
+        [control qcomSetGMEMAutomatic];puts("GMEM_POLICY passed: automatic single-tile and traffic fallback match BYPASS pixels and guards");return 0;
     }
     [control qcomSetGMEMEnabled:NO];
     puts("GMEM_TEST passed: 1080x1920 horizontal/vertical tiles, clear/load, BGRA store, readonly RGBA16F fetch, producer draw, global coordinates and guards match BYPASS");return 0;

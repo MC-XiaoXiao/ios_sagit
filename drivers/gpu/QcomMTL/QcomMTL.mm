@@ -9,6 +9,7 @@
 #include "MetalArchive.h"
 #include "CoreFSCache.h"
 #include "MetalBatch.h"
+#include "MetalGMEM.h"
 #include "MetalUploadPool.h"
 #include "MetalRetirement.h"
 #include "MetalShaderCapture.h"
@@ -211,6 +212,8 @@ static void reportUnsupportedMetalCall(id object,SEL selector);
 // other warnings remain errors; unsupported calls use forwarding above.
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wprotocol"
+enum : uint32_t {QcomGMEMAuto=MetalGMEM::Automatic,QcomGMEMBypass=MetalGMEM::Bypass,
+    QcomGMEMEligible=MetalGMEM::Replay};
 __attribute__((visibility("default")))
 @interface QcomMTLDevice : _MTLDevice <MTLDevice> {
 @public
@@ -230,8 +233,9 @@ __attribute__((visibility("default")))
     NSLock *_compilerLock;
     NSMapTable<NSString *, id> *_libraryCache;
     uint32_t _batchVersion,_batchCommandLimit,_commandShmemBytes;
-    BOOL _jit,_batchShaders,_mixedBatchShaders,_pipelinedAdmission,_completionNotifications,_surfaceFences,_gmem,_gmemSupported,_tiledMemoryless;
-    uint64_t _gmemPasses;
+    BOOL _jit,_batchShaders,_mixedBatchShaders,_pipelinedAdmission,_completionNotifications,_surfaceFences,_gmemSupported,_tiledMemoryless;
+    uint32_t _gmemMode;
+    uint64_t _gmemPasses,_gmemDecisions[MetalGMEM::ReasonCount];
     uint32_t _acceleratorService;
     QcomMTLDeviceLimits _nativeLimits;
     GPU::Native::Memory::Limits _memoryLimits;
@@ -804,7 +808,7 @@ static bool visibleTableMatches(QcomMTLBuffer *,QcomMTLFunction *);
     GPU::RenderPass::Description _renderPass;
     NSUInteger _passStart,_passDrawStart;
     BOOL _gmemCandidate;
-    uint32_t _framebufferReadMask;
+    uint32_t _gmemMode,_framebufferReadMask;
     uint64_t _encodingBegin,_drawEncodingTicks,_inlineEncodingTicks;
 }
 @property (atomic, copy) NSString *label;
@@ -1468,7 +1472,17 @@ QcomMTLLibrary *compileLibrary(QcomMTLDevice *device, NSData *data, BOOL msl, NS
 }
 - (BOOL)qcomSetGMEMEnabled:(BOOL)enabled {
     if(!_metalDiagnosticsEnabled || !_gmemSupported)return NO;
-    __atomic_store_n(&_gmem,enabled,__ATOMIC_RELAXED);return YES;
+    __atomic_store_n(&_gmemMode,enabled?QcomGMEMEligible:QcomGMEMBypass,__ATOMIC_RELAXED);return YES;
+}
+- (BOOL)qcomSetGMEMAutomatic {
+    if(!_metalDiagnosticsEnabled || !_gmemSupported)return NO;
+    __atomic_store_n(&_gmemMode,QcomGMEMAuto,__ATOMIC_RELAXED);return YES;
+}
+- (NSDictionary *)qcomGMEMDecisions {
+    NSMutableDictionary *counts=[NSMutableDictionary new];
+    for(unsigned i=0;i<MetalGMEM::ReasonCount;++i)
+        counts[@(MetalGMEM::reasonName(MetalGMEM::Reason(i)))]=@(__atomic_load_n(&_gmemDecisions[i],__ATOMIC_RELAXED));
+    return counts;
 }
 - (uint64_t)qcomGMEMPasses {return __atomic_load_n(&_gmemPasses,__ATOMIC_RELAXED);}
 - (instancetype)init { return [self initWithService:0 error:nullptr]; }
@@ -1525,10 +1539,9 @@ QcomMTLLibrary *compileLibrary(QcomMTLDevice *device, NSData *data, BOOL msl, NS
     _mixedBatchShaders=_batchShaders && (caps.flags&GPU::MetalCapabilities::MixedBatch);
     _gmemSupported=caps.flags&GPU::MetalCapabilities::GMEM;
     _tiledMemoryless=caps.flags&GPU::MetalCapabilities::TiledMemoryless;
-    // Tiled replay is correct, but without VSC binning the measured Hello
-    // pass costs more than BYPASS. Keep GMEM available for diagnostics until
-    // the geometry replay cost is addressed.
-    _gmem=NO;
+    // Automatic policy only selects a single tile; multi-tile replay remains
+    // explicit pending A540 crossover measurements.
+    _gmemMode=QcomGMEMAuto;
     _pipelinedAdmission=caps.flags&GPU::MetalCapabilities::Pipeline;
     _completionNotifications=caps.flags&GPU::MetalCapabilities::Notifications;
     _surfaceFences=caps.flags&GPU::MetalCapabilities::SurfaceFences;
@@ -5303,7 +5316,9 @@ void resourceBarrier(QcomMTLCommandBuffer *buffer,const id<MTLResource> resource
     }
     clearValues[QGPU_COLOR_TARGET_COUNT+1]=(d.stencilAttachment.clearStencil&255)*0x01010101u;
     _renderPass.registry=GPUPrograms::Registry;_renderPass.width=uint32_t(_width);_renderPass.height=uint32_t(_height);
-    _gmemCandidate=__atomic_load_n(&((QcomMTLDevice *)self.device)->_gmem,__ATOMIC_RELAXED) && !_depth.get() && !_stencil.get() && _samples==1;
+    auto *device=(QcomMTLDevice *)self.device;
+    _gmemMode=__atomic_load_n(&device->_gmemMode,__ATOMIC_RELAXED);
+    _gmemCandidate=device->_gmemSupported && _gmemMode!=QcomGMEMBypass && !_depth.get() && !_stencil.get() && _samples==1;
     for(unsigned i=0;i<QGPU_COLOR_TARGET_COUNT;++i)if(planes[i]) {
         auto &a=_renderPass.colors[i];a.texture=_attachments[i];_renderPass.colorMask|=1u<<i;
         a.load=uint32_t(attachments[i].loadAction);a.store=uint32_t(attachments[i].storeAction);
@@ -5390,13 +5405,18 @@ void resourceBarrier(QcomMTLCommandBuffer *buffer,const id<MTLResource> resource
     return self;
 }
 - (id<MTLDevice>)device { return _buffer.device; }
-- (void)preserveGMEMPass {
-    if(!_gmemCandidate)return;
+- (BOOL)preserveGMEMPass {
+    auto *device=(QcomMTLDevice *)self.device;
+    MetalGMEM::Decision decision;
+    if(!_gmemCandidate) {
+        decision.reason=_gmemMode==QcomGMEMBypass?MetalGMEM::ForcedBypass:
+            !device->_gmemSupported?MetalGMEM::Unsupported:MetalGMEM::Incompatible;
+        __atomic_add_fetch(&device->_gmemDecisions[decision.reason],1,__ATOMIC_RELAXED);return NO;
+    }
     [_buffer->_condition lock];
     const NSUInteger end=_buffer->_operations.count;
-    GPU::RenderPass::TileLayout tiles;
-    bool eligible=!_buffer->_error && end>_passDrawStart && GPU::RenderPass::tileLayout(_renderPass,tiles) &&
-        GPU::RenderPass::rootWords(_renderPass,tiles,uint32_t(end-_passDrawStart))<=16384;
+    bool eligible=!_buffer->_error;
+    MetalGMEM::Workload workload;
     GPU::MetalBatch::Plan plan(GPU::Native::MaxShmemBytes,GPU::Native::MaxResponsibleTaskIDs,GPU::Native::RenderPassCommandVersion);
     for(NSUInteger i=_passDrawStart;eligible && i<end;++i) {
         auto op=_buffer->_operations[i];
@@ -5404,11 +5424,10 @@ void resourceBarrier(QcomMTLCommandBuffer *buffer,const id<MTLResource> resource
             op.shaderPayload.length==sizeof(GPU::Shader::Draw) &&
             GPU::RenderPass::drawMatches(_renderPass,*static_cast<const GPU::Shader::Draw *>(op.shaderPayload.bytes)) &&
             plan.append(op.shaderOpcode,op.shaderPayload.bytes,op.shaderPayload.length);
+        if(eligible)workload.add(*static_cast<const GPU::Shader::Draw *>(op.shaderPayload.bytes),_framebufferReadMask);
     }
-    // The explicit diagnostics switch also permits ordinary blending passes.
-    // Default _gmem remains NO. Keep all whole-pass, alias, load/store, size
-    // and command-budget gates; compare real output/timing before UI policy.
-    if(eligible) {
+    if(eligible)decision=MetalGMEM::choose(_renderPass,workload,MetalGMEM::Mode(_gmemMode),16384);
+    if(decision.tiled) {
         auto first=_buffer->_operations[_passDrawStart];
         first.renderPass=[NSData dataWithBytes:&_renderPass length:sizeof(_renderPass)];first.renderPassDraws=end-_passDrawStart;
         // Draws keep their original retained/borrowed resource ownership.
@@ -5416,6 +5435,8 @@ void resourceBarrier(QcomMTLCommandBuffer *buffer,const id<MTLResource> resource
         [_buffer->_operations removeObjectsInRange:NSMakeRange(_passStart,_passDrawStart-_passStart)];
     }
     [_buffer->_condition unlock];
+    __atomic_add_fetch(&device->_gmemDecisions[decision.reason],1,__ATOMIC_RELAXED);
+    return decision.tiled;
 }
 - (void)endEncoding {
     checkEncoder(_ended);
@@ -5425,8 +5446,7 @@ void resourceBarrier(QcomMTLCommandBuffer *buffer,const id<MTLResource> resource
     if(_buffer->_queue->_owner->_metalTimingEnabled) {
         uint64_t detail=uint64_t(_renderPass.width)<<32|uint64_t(_renderPass.height)<<48;
         uint64_t argument=uint64_t(_framebufferReadMask)<<32;
-        const bool gmem=__atomic_load_n(&((QcomMTLDevice *)self.device)->_gmem,__ATOMIC_RELAXED);
-        argument|=uint64_t(gmem?2:1)<<48;
+        argument|=uint64_t(_gmemMode)<<48;
         for(unsigned i=0;i<QGPU_COLOR_TARGET_COUNT;++i)if(_renderPass.colorMask&(1u<<i)) {
             const auto &a=_renderPass.colors[i];const uint32_t bit=1u<<i;
             detail|=bit;if(a.load==GPU::RenderPass::Clear)detail|=uint64_t(bit)<<8;
