@@ -11,6 +11,7 @@
 #include "AdrenoSubmit.h"
 #include "AdrenoStartup.h"
 #include "QcomGPUBuffer.h"
+#include "GPUCacheMaintenance.h"
 #include <GPUNativeProtocol.h>
 #include <GPUNativeCompletion.h>
 #include <GPUDiagnostics.h>
@@ -156,6 +157,7 @@ class QcomGPU : public IOGPU {
     UInt64 fNativeBackpressure=0;
     UInt64 fStatisticsDeadline=0;
     GPU::Diagnostics::Snapshot fDiagnostics{};
+    GPU::CacheMaintenance::Statistics fCachePrepare{},fCacheRetire{};
     bool fSubmitTraceEnabled=false;
     bool fDirectShaderUploads=false;
     UInt32 fFramebuffer2DMode=0;

@@ -331,6 +331,16 @@ void QcomGPU::publishStatistics()
     setProperty("IOGPUNativeMemoryLimits",&memory.limits,sizeof(memory.limits));
     setProperty("GPUMemoryStatistics",&memory,sizeof(memory));
     setProperty("GPUNativeJobsSubmitted",fNativeSubmitted,64);
+    setProperty("GPUCachePrepareOperations",fCachePrepare.operations,64);
+    setProperty("GPUCachePrepareBytes",fCachePrepare.bytes,64);
+    setProperty("GPUCachePrepareDuplicateOperations",fCachePrepare.duplicateOperations,64);
+    setProperty("GPUCachePrepareDuplicateBytes",fCachePrepare.duplicateBytes,64);
+    setProperty("GPUCachePrepareFailures",fCachePrepare.failures,64);
+    setProperty("GPUCacheRetireOperations",fCacheRetire.operations,64);
+    setProperty("GPUCacheRetireBytes",fCacheRetire.bytes,64);
+    setProperty("GPUCacheRetireDuplicateOperations",fCacheRetire.duplicateOperations,64);
+    setProperty("GPUCacheRetireDuplicateBytes",fCacheRetire.duplicateBytes,64);
+    setProperty("GPUCacheRetireFailures",fCacheRetire.failures,64);
     setProperty("GPUNativeJobsCompleted",fNativeCompleted,64);
     setProperty("GPUNativeTicketsFailed",fNativeFailed,64);
     setProperty("GPUCompositorJobsSubmitted",fCompositorSubmitted,64);
@@ -735,8 +745,7 @@ bool QcomGPU::finishJob(Job &job, bool success)
     bool coherent=true;
     // Called only after a hardware timestamp or a proved CP/AXI drain. Make
     // GPU writes visible before publishing a successful native fence/token.
-    if (issued) for (unsigned i=0;i<job.bufferCount;++i)
-        if (!job.buffers[i]->synchronize()) coherent=false;
+    if (issued) coherent=GPU::CacheMaintenance::synchronize(job.buffers,job.bufferCount,fCacheRetire,false);
     // Keep the private sample cell until real completion, ASID retirement
     // and CPU coherence. Failed jobs retain it until a proved stop/restart.
     if(issued && success && coherent && job.execution.sequence && !fEngine.retireExecution(job.execution))coherent=false;
@@ -1329,7 +1338,7 @@ bool QcomGPU::dispatchNextJob(QcomGPUNativeSubmission *selected)
         const auto *addressSpace=job.addressSpace?&context:nullptr;
         if(job.native) {
             const auto cacheBegin=mach_absolute_time();
-            for(unsigned i=0;i<job.bufferCount;++i)if(!job.buffers[i]->synchronize()){faultHardware();return false;}
+            if(!GPU::CacheMaintenance::synchronize(job.buffers,job.bufferCount,fCachePrepare,true)){faultHardware();return false;}
             sampleNative(GPU::Diagnostics::CachePrepare,cacheBegin,mach_absolute_time(),job.native->compositor);
         }
         const auto depth=fEngine.lastIssued()-fEngine.lastCompleted()+1;

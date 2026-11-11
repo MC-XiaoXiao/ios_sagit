@@ -40,6 +40,7 @@ public:
     void endGPUUse() { if (pending) --pending; if (fParent && fParent->pending) --fParent->pending; }
     uint32_t pendingGPU() const { return root()->pending; }
     const QcomGPUBuffer *backing() const { return root(); }
+    uint64_t cacheMaintenanceBytes() const { return root()->fShared?root()->length:0; }
     bool mappedBy(const IOMapper *mapper) const {
         const auto *buffer=root();
         return buffer->fMapper==mapper && buffer->fPrepared && buffer->fDMAPrepared;
