@@ -69,14 +69,18 @@ def run_command(fd, command, receive, timeout=30.0, byte_delay=0.001):
     received = bytearray()
     pattern = re.compile(rb'(?:^|[\r\n])' + token.encode() + rb':([0-9]+)[\r\n]')
     position = 0
+    next_tx = time.monotonic()
     while time.monotonic() < deadline:
         if position < len(payload):
-            if select.select([], [fd], [], 0)[1]:
+            if time.monotonic() >= next_tx and select.select([], [fd], [], 0)[1]:
                 try:
                     position += os.write(fd, payload[position:position + 1])
+                    next_tx = time.monotonic() + byte_delay
                 except BlockingIOError:
                     pass
-            received.extend(receive(fd, byte_delay))
+            # A readable log stream returns immediately. Its activity must not
+            # bypass pacing and overflow the target's polled console input.
+            received.extend(receive(fd, max(0, min(next_tx, deadline) - time.monotonic())))
         else:
             received.extend(receive(fd, min(0.2, max(0, deadline - time.monotonic()))))
         match = pattern.search(received)
