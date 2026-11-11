@@ -36,6 +36,11 @@
 @protocol QcomMetalDiagnosticConfiguration
 - (BOOL)qcomMetalDiagnosticsEnabled;
 @end
+@protocol QcomBatchGMEMControl
+- (BOOL)qcomSetGMEMEnabled:(BOOL)enabled;
+- (BOOL)qcomSetGMEMAutomatic;
+- (uint64_t)qcomGMEMPasses;
+@end
 
 static bool commandReferences(id<MTLDevice> device);
 
@@ -294,6 +299,16 @@ static bool nativeRenderCounts(id<MTLDevice> device,RenderCounts &counts,
 // actually admits one mixed job. A later CPU-snapshotted index draw stays
 // behind the real GPU producer's completion, in its own job.
 static int mixedBatch(id<MTLDevice> device) {
+    auto gmem=(id<QcomBatchGMEMControl>)device;
+    // Count mixed compute/draw jobs with a fixed pass mode. Auto GMEM can
+    // legitimately replace a compute clear with an in-tile attachment clear.
+    if(![(id)device respondsToSelector:@selector(qcomSetGMEMEnabled:)] ||
+       ![(id)device respondsToSelector:@selector(qcomSetGMEMAutomatic)] ||
+       ![(id)device respondsToSelector:@selector(qcomGMEMPasses)] ||
+       ![gmem qcomSetGMEMEnabled:NO]) {
+        fputs("GPU_MIXED_BATCH stage=gmem-mode forced_bypass=0\n",stderr);return 1;
+    }
+    puts("GPU_MIXED_BATCH stage=gmem-mode forced_bypass=1");
     NSError *error=nil;
     NSString *source=@"#include <metal_stdlib>\nusing namespace metal;\n"
         "kernel void mixed_add(device const uint *a [[buffer(0)]],device uint *b [[buffer(1)]],uint i [[thread_position_in_grid]]) { b[i]=a[i]+7u; }\n"
@@ -431,7 +446,23 @@ static int mixedBatch(id<MTLDevice> device) {
     before=after;cb=[queue commandBuffer];recordDraw(cb,clientIndices,true);
     if(!completed(cb) || !sampledAfter(before,after,afterMixed,mixed?1:2,1,1) ||
         !verifyCounts(before,after,mixed?1:2,1,1,"private-clear-client-indices",mixed))return 1;
+    memset(backing.contents,0xa5,backing.length);
     cb=[queue commandBuffer];auto download=[cb blitCommandEncoder];
+    [download copyFromTexture:texture sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0) sourceSize:MTLSizeMake(64,64,1)
+        toTexture:sharedTexture destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0,0,0)];
+    [download endEncoding];texture=sharedTexture;
+    if(!completed(cb) || !pixelsCorrect())return 1;
+    // Repeat the private clear/index pass under Auto. Its native attachment
+    // clear must remove the compute job while preserving the same GPU pixels.
+    texture=[device newTextureWithDescriptor:privateDescriptor];if(!texture)return 1;
+    if(!counts(before,mixed) || ![gmem qcomSetGMEMAutomatic])return 1;
+    const auto gmemBefore=[gmem qcomGMEMPasses];
+    cb=[queue commandBuffer];recordDraw(cb,clientIndices,true);
+    if(!completed(cb) || [gmem qcomGMEMPasses]!=gmemBefore+1 ||
+       !sampledAfter(before,after,afterMixed,1,0,1) ||
+       !verifyCounts(before,after,1,0,1,"private-clear-client-indices-auto-gmem",mixed))return 1;
+    memset(backing.contents,0xa5,backing.length);
+    cb=[queue commandBuffer];download=[cb blitCommandEncoder];
     [download copyFromTexture:texture sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0) sourceSize:MTLSizeMake(64,64,1)
         toTexture:sharedTexture destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0,0,0)];
     [download endEncoding];texture=sharedTexture;
