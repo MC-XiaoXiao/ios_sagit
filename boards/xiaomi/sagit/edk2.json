@@ -7,7 +7,7 @@
       "commit": "ace27110b9b9b6c591387d50cf748ec646402b4a",
       "patch": {
         "file": "tools/patches/edk2-sagit/source-snapshot.patch",
-        "sha256": "6a09e92796cd289eaf9828134c483f7270c6a5269a50ce0b4cad7b9820a96a67",
+        "sha256": "8eda6754f2d4a50126b1201a33e218609eeba933a79a85641e7112dacad06bc5",
         "source_files": [
           "Config/sagit.conf",
           "Platforms/Msm8998FamilyPkg/Library/ArmPlatformLib/ArmPlatformLibMem.c",
@@ -36,8 +36,8 @@
           "Platforms/Msm8998FamilyPkg/Msm8998FamilyPkg.dec"
         ],
         "upgrade": {
-          "file": "tools/patches/edk2-sagit/0009-fastboot-use-serial-diagnostics.patch",
-          "sha256": "c9c1544cf80a836d1932b10e5cb40c84f8cd88df7196f62e1e333c7b9acfa438"
+          "file": "tools/patches/edk2-sagit/0010-fastboot-rearm-receive.patch",
+          "sha256": "318e81e79271c3685e2002be63b3194136992eed3b2250f3d1bd70bf9a16e81d"
         }
       }
     },

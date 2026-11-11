@@ -1,0 +1,62 @@
+--- a/Platforms/Msm8998FamilyPkg/Drivers/QcomFastboot/QcomFastboot.c
++++ b/Platforms/Msm8998FamilyPkg/Drivers/QcomFastboot/QcomFastboot.c
+@@ -21,7 +21,7 @@
+ STATIC QCOM_USB *mUsb;
+ STATIC EFI_EVENT mTimer, mReceive;
+ STATIC VOID *mRx, *mTx;
+-STATIC BOOLEAN mRunning, mRxPending, mTxDone;
++STATIC BOOLEAN mRunning, mConnected, mRxPending, mTxDone;
+ STATIC UINTN mDownloadRemaining;
+ STATIC LIST_ENTRY mPackets;
+ typedef struct { LIST_ENTRY Link; UINTN Size; VOID *Data; } PACKET;
+@@ -53,13 +53,15 @@
+   Status = mUsb->HandleEvent(&Event, &Size, &Data);
+   if (EFI_ERROR(Status)) return;
+   if (Event == 1) {
+-    if (Data.State == 0) QueueRx();
++    mConnected = Data.State == 0;
++    if (mConnected) QueueRx();
+     else mRxPending = FALSE;
+-  } else if (Event == 2 && Data.Transfer.Status == 1) {
+-    if (Data.Transfer.Endpoint == 0x81) mTxDone = TRUE;
++  } else if (Event == 2 && Data.Transfer.Status >= 1 && Data.Transfer.Status <= 3) {
++    if (Data.Transfer.Endpoint == 0x81 && Data.Transfer.Status == 1) mTxDone = TRUE;
+     else if (Data.Transfer.Endpoint == 1) {
+       PACKET *Packet;
+       mRxPending = FALSE;
++      if (Data.Transfer.Status != 1) return;
+       if (Data.Transfer.Bytes != 0 && Data.Transfer.Bytes <= RX_SIZE) {
+         Packet = AllocateZeroPool(sizeof(*Packet));
+         if (mDownloadRemaining) mDownloadRemaining-=MIN(mDownloadRemaining,Data.Transfer.Bytes);
+@@ -75,7 +77,13 @@
+     }
+   }
+ }
+-STATIC VOID EFIAPI Tick(EFI_EVENT Event, VOID *Context) { Pump(); }
++STATIC VOID EFIAPI Tick(EFI_EVENT Event, VOID *Context) {
++  Pump();
++  // Connection can precede endpoint configuration. Retry an unarmed RX even
++  // when no receive notification has fired; also recover cancelled requests.
++  // Keep one packet outstanding so the next DATA length is set before rearm.
++  if (mRunning && mConnected && !mRxPending && IsListEmpty(&mPackets)) QueueRx();
++}
+ STATIC VOID EFIAPI Dummy(EFI_EVENT Event, VOID *Context) { }
+ STATIC EFI_STATUS ConnectPeripheral(VOID) {
+   EFI_STATUS Status;
+@@ -144,14 +152,14 @@
+   if (EFI_ERROR(Status)) { mUsb->Stop(); return Status; }
+   Status = mUsb->Allocate(4096,&mTx);
+   if (EFI_ERROR(Status)) { mUsb->Free(mRx); mRx=NULL; mUsb->Stop(); return Status; }
+-  mRunning=TRUE; mRxPending=FALSE; mDownloadRemaining=0;
++  mRunning=TRUE; mConnected=FALSE; mRxPending=FALSE; mDownloadRemaining=0;
+   Status=gBS->CreateEvent(EVT_TIMER|EVT_NOTIFY_SIGNAL,TPL_CALLBACK,Tick,NULL,&mTimer);
+   if (!EFI_ERROR(Status)) Status=gBS->SetTimer(mTimer,TimerPeriodic,10000);
+   return Status;
+ }
+ STATIC EFI_STATUS Stop(VOID) {
+   if (!mRunning) return EFI_SUCCESS;
+-  mRunning=FALSE;
++  mRunning=FALSE; mConnected=FALSE;
+   if (mTimer) { gBS->CloseEvent(mTimer); mTimer=NULL; }
+   mUsb->Abort(1); mUsb->Abort(0x81);
+   mUsb->Free(mRx); mUsb->Free(mTx); mRx=mTx=NULL;
