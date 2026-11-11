@@ -719,6 +719,83 @@ static kern_return_t nativeFillTest(GPU::NativeConnection &gpu,bool batch=false,
     return r;
 }
 
+// Copy small, changing windows between real cached client descriptors. Checking
+// every untouched byte also catches invalidation that discards CPU-only guards.
+static kern_return_t nativeCacheRangeTest(GPU::NativeConnection &gpu)
+{
+    constexpr size_t bytes=2*1024*1024,words=bytes/4,rounds=64,copyBytes=256;
+    void *memory[2]{};GPU::Native::ResourceData resources[2]{};
+    GPU::Native::QueueData queue{};GPU::Native::NotificationData notifications{};
+    GPU::Native::ShmemData shmem{};GPU::Native::CompletionWindow completion;
+    kern_return_t result=0;unsigned passed=0;
+    auto property=[](const char *name,uint64_t &number) {
+        auto key=CFStringCreateWithCString(nullptr,name,kCFStringEncodingUTF8);
+        auto value=key?copyGPUProperty(key):nullptr;if(key)CFRelease(key);
+        int64_t integer=0;
+        bool valid=value && CFGetTypeID(value)==CFNumberGetTypeID() &&
+            CFNumberGetValue(static_cast<CFNumberRef>(value),kCFNumberSInt64Type,&integer) && integer>=0;
+        if(value)CFRelease(value);if(valid)number=uint64_t(integer);return valid;
+    };
+    uint64_t prepareBefore=0,retireBefore=0;
+    if(!property("GPUCachePrepareSelectedTransitions",prepareBefore) ||
+        !property("GPUCacheRetireSelectedTransitions",retireBefore))return kIOReturnUnsupported;
+    result=gpu.newQueue("GPU cache windows",queue);
+    if(!result)result=gpu.newNotificationQueue(64,notifications);
+    if(!result)result=gpu.setNotificationQueue(queue.id,notifications.id);
+    if(!result)result=gpu.newShmem(GPU::PageBytes,shmem);
+    for(unsigned i=0;i<2 && !result;++i) {
+        if(posix_memalign(&memory[i],size_t(getpagesize()),bytes)){result=kIOReturnNoMemory;break;}
+        result=gpu.importClientBuffer(memory[i],bytes,resources[i]);
+    }
+    for(unsigned round=0;round<rounds && !result;++round) {
+        auto *source=static_cast<uint32_t *>(memory[0]),*destination=static_cast<uint32_t *>(memory[1]);
+        const uint32_t sourceGuard=0x71980000u+round,destinationGuard=0xa5000000u+round;
+        for(size_t i=0;i<words;++i){source[i]=sourceGuard;destination[i]=destinationGuard;}
+        const uint32_t sourceOffset=(1+(round*37)%510)*GPU::PageBytes+64;
+        const uint32_t destinationOffset=(1+(round*53)%510)*GPU::PageBytes+128;
+        for(unsigned i=0;i<copyBytes/4;++i)source[sourceOffset/4+i]=0x13000000u+round*0x100u+i;
+        const GPU::Command command{GPU::Copy32,0,(uint64_t(resources[0].id)<<32)|resources[1].id,
+            (uint64_t(sourceOffset)<<32)|destinationOffset,copyBytes,0};
+        result=gpu.writeCommands(shmem,&command,1);
+        const uint64_t start=2*round+1,end=start+1;
+        if(!result)result=gpu.submit(queue.id,shmem.id,start,end);
+        if(!result && !completion.admit(start,end))result=kIOReturnIOError;
+        if(!result)result=gpu.waitCompletion(notifications,completion,end,5000);
+        if(result)break;
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        for(size_t i=0;i<words;++i) {
+            const bool copied=i>=destinationOffset/4 && i<(destinationOffset+copyBytes)/4;
+            const uint32_t expected=copied?0x13000000u+round*0x100u+uint32_t(i-destinationOffset/4):destinationGuard;
+            const bool input=i>=sourceOffset/4 && i<(sourceOffset+copyBytes)/4;
+            const uint32_t original=input?0x13000000u+round*0x100u+uint32_t(i-sourceOffset/4):sourceGuard;
+            if(destination[i]!=expected || source[i]!=original) {
+                fprintf(stderr,"GPU_CACHE_RANGE mismatch round=%u word=%zu source=0x%x destination=0x%x expected=0x%x\n",
+                    round,i,source[i],destination[i],expected);result=kIOReturnIOError;break;
+            }
+        }
+        if(!result)++passed;
+    }
+    uint64_t prepareAfter=0,retireAfter=0;
+    if(!result)for(unsigned attempt=0;attempt<40;++attempt) {
+        const bool valid=property("GPUCachePrepareSelectedTransitions",prepareAfter) &&
+            property("GPUCacheRetireSelectedTransitions",retireAfter);
+        if(valid && prepareAfter>=prepareBefore+rounds && retireAfter>=retireBefore+rounds)break;
+        if(attempt==39)result=kIOReturnNotReady;else usleep(50000);
+    }
+    // Imported storage remains alive through deletion, including failed submits.
+    if(queue.id){auto status=gpu.deleteQueue(queue.id);if(!result)result=status;}
+    if(notifications.id){auto status=gpu.deleteNotificationQueue(notifications.id);if(!result)result=status;}
+    if(shmem.id){auto status=gpu.deleteShmem(shmem.id);if(!result)result=status;}
+    for(auto &resource:resources)if(resource.id){auto status=gpu.deleteResource(resource.id);if(!result)result=status;}
+    gpu.close(); // Close before freeing client VM even when explicit deletion failed.
+    // Failure can retain DMA in quarantine. Do not recycle client allocations.
+    if(!result)for(auto pointer:memory)free(pointer);
+    printf("GPU_CACHE_RANGE status=0x%x rounds=%u backing_bytes=%zu copy_bytes=%zu full_guards=checked prepare_before=%llu prepare_after=%llu retire_before=%llu retire_after=%llu\n",
+        result,passed,bytes,copyBytes,(unsigned long long)prepareBefore,(unsigned long long)prepareAfter,
+        (unsigned long long)retireBefore,(unsigned long long)retireAfter);
+    return result;
+}
+
 static kern_return_t fillTest(GPU::Connection &gpu)
 {
     GPU::Info info{}; auto r = gpu.info(info);
@@ -809,6 +886,10 @@ int main(int argc, char **argv)
         puts("GPU_REBOOT requesting native orderly reboot"); fflush(stdout); sync();
         int result = request(0); if (result) perror("GPU_REBOOT"); return 1;
     }
+    if(argc==2 && !strcmp(argv[1],"native-cache-range-test")) {
+        GPU::NativeConnection gpu;auto status=gpu.open();
+        if(!status)status=nativeCacheRangeTest(gpu);return status?1:0;
+    }
     if (argc == 2 && (!strcmp(argv[1], "native-fill-test") || !strcmp(argv[1],"native-async-test") || !strcmp(argv[1],"native-notify-test"))) {
         GPU::NativeConnection gpu; auto r = gpu.open();
         if (!r) r = nativeFillTest(gpu,strcmp(argv[1],"native-fill-test")!=0,!strcmp(argv[1],"native-notify-test"));
@@ -830,7 +911,7 @@ int main(int argc, char **argv)
         return 0;
     }
     if (argc != 2 || (strcmp(argv[1], "info") && strcmp(argv[1], "resources") && strcmp(argv[1], "fill-test"))) {
-        fputs("usage: gpuctl --schema | registry | stats | stats-live | metal-timing | job-history | operation-profile | diagnose | shell-info | cpu-status | cpu-sample SECONDS [PERIOD_MS] | kernel-log [display] | restore-bootstrap | native-info | native-fill-test | native-async-test | native-notify-test | info | resources | fill-test | reboot\n", stderr); return 2;
+        fputs("usage: gpuctl --schema | registry | stats | stats-live | metal-timing | job-history | operation-profile | diagnose | shell-info | cpu-status | cpu-sample SECONDS [PERIOD_MS] | kernel-log [display] | restore-bootstrap | native-info | native-cache-range-test | native-fill-test | native-async-test | native-notify-test | info | resources | fill-test | reboot\n", stderr); return 2;
     }
     GPU::Connection gpu; auto r = gpu.open();
     if (!r && !strcmp(argv[1], "fill-test")) r = fillTest(gpu);
