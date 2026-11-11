@@ -100,6 +100,9 @@ def build_iokit_client(name, source_paths, extra_exports=(), headers=(), protoco
     if bundle:
         protocol_versions={name:int(re.search(r'\bVersion\s*=\s*(\d+)',
             (build_state.DRIVERS_ROOT/('include/GPU'+name+'Protocol.h')).read_text()).group(1)) for name in ('Shader','JIT','Surface')}
+        native_memory=(build_state.DRIVERS_ROOT/'include/GPUNativeMemory.h').read_text()
+        memory_limits={name:int(re.search(r'\b'+name+r'\s*=\s*(\d+)\b',native_memory).group(1))
+            for name in ('Version','ResourcesPerClient','ResourcesPerJob','MappingSlots')}
         report.update({'stage':'native-system-plugin-shader-render-compute-linear-textures',
                        'universal_air64_metallib_import':True,'metallib_parser_shared_with_aot':True,
                        'metallib_function_compilation':'on-demand, exact selected AIR entry',
@@ -119,10 +122,10 @@ def build_iokit_client(name, source_paths, extra_exports=(), headers=(), protoco
                        'native_commit_submission_scope':'drain FIFO through the requested buffer; YES only after complete real operation-list admission',
                        'native_commit_private_direct_drawable_wait':False,
                        'native_bounded_async_execution':True,'native_device_pending_jobs_max':16,
-                       'native_resource_namespace_limit':1024,'native_resources_per_job':64,
-                       'native_memory_limits':'version1 IORegistry data,64 bytes; effective client/global byte quotas from actual IOVA aperture',
+                       'native_resource_namespace_limit':memory_limits['ResourcesPerClient'],'native_resources_per_job':memory_limits['ResourcesPerJob'],
+                       'native_memory_limits':f"version{memory_limits['Version']} IORegistry data,64 bytes; effective client/global byte quotas from actual IOVA aperture",
                        'native_memory_accounting':'tracked namespace charges; actual live native objects and retained DMA mappings reported separately',
-                       'native_mapper_capacity':4096,'native_mapper_allocator':'stable records with address-ordered index; one pass for first fit',
+                       'native_mapper_capacity':memory_limits['MappingSlots'],'native_mapper_allocator':'stable records with address-ordered index; one pass for first fit',
                        'native_single_resource_limit_bytes':16777216,
                        'native_async_completion_consumer':'actual Family IODataQueue, matching FIFO end records, separate retirement executor',
                        'native_admission_backpressure':'pre-Family vendor status, unchanged tokens/fences; bounded asynchronous retry',
