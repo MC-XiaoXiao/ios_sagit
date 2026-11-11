@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause
+#include <GPUJobRing.h>
 #include "QcomGPU.h"
 #include "QcomGPUMapper.h"
 #include "QcomGPUPlatform.h"
@@ -926,7 +927,11 @@ bool QcomGPU::finishJob(Job &job, bool success)
             else activity.flags|=GPU::JobActivity::SurfaceOverflow;
         }
     }
-    job = {}; // Clear the FIFO before releasing a client which may enter free.
+    // Preserve all default sentinels without materializing another full Job
+    // on the stack used by the Family's synchronous completion notification.
+    static const Job emptyJob{};
+    static_assert(__is_trivially_copyable(Job),"constant empty job reset");
+    job=emptyJob; // Clear the FIFO before releasing a client which may enter free.
     if (native) {
         if(!success && issued && native->queue)native->queue->fail();
         if (!completeNative(native,success)) coherent=false;
@@ -1594,10 +1599,8 @@ void QcomGPU::retireJobs()
         if(!retired){faultHardware();return;}
         // Keep ownership in the fixed job storage while removing this entry
         // from admission order. finishJob clears the detached tail slot.
-        Job finished=job;
-        for(unsigned n=offset;n+1<fJobCount;++n)
-            fJobs[(fJobHead+n)%GPU::MaxJobs]=fJobs[(fJobHead+n+1)%GPU::MaxJobs];
-        const auto tail=(fJobHead+--fJobCount)%GPU::MaxJobs;fJobs[tail]=finished;
+        UInt32 tail=0;
+        if(!GPU::JobRing::detach(fJobs,GPU::MaxJobs,fJobHead,fJobCount,offset,tail)){faultHardware();return;}
         if(!finishJob(fJobs[tail],success)){faultHardware();return;}
     }
     // Compaction changes indices; the watchdog follows actual execution.
