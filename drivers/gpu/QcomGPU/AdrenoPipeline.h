@@ -10,6 +10,7 @@
 #include <GPUOperationActivity.h>
 #include <A5xxRegs.h>
 #include "AdrenoRasterState.h"
+#include "AdrenoTextureFormat.h"
 
 namespace Adreno {
 static_assert(GPU::OperationActivity::ScratchOffset+GPU::OperationActivity::CommandCapacity*16<=GPU::ShaderCounters::ScratchOffset &&
@@ -598,7 +599,7 @@ class PipelineEncoder {
         };
         // Pinned Mesa fd5_format.c / a5xx.xml: TFMT5_8_UNORM and
         // TFMT5_16_16_16_16_FLOAT. No CPU conversion or normalized repacking.
-        uint32_t format=GPU::Shader::compressedFormat(texture.format)?0xc1:texture.format==GPU::Shader::Depth32?0x4a:texture.format==GPU::Shader::RGBA16Float?0x62:texture.format==GPU::Shader::RGBA16Unorm?0x60:texture.format==GPU::Shader::RG32Float?0x67:
+        uint32_t format=GPU::Shader::compressedFormat(texture.format)?astcTextureFormat(texture.format):texture.format==GPU::Shader::Depth32?0x4a:texture.format==GPU::Shader::RGBA16Float?0x62:texture.format==GPU::Shader::RGBA16Unorm?0x60:texture.format==GPU::Shader::RG32Float?0x67:
             texture.format==GPU::Shader::R8 || texture.format==GPU::Shader::A8?0x03:texture.format==GPU::Shader::RG8?0x0f:0x30;
         values[3] = A5XX_TEX_CONST_0_FMT(format) | A5XX_TEX_CONST_0_TILE_MODE(tile?2:GPU::Shader::textureTileMode(texture)) | A5XX_TEX_CONST_0_MIPLVLS(layout.levels-1) | A5XX_TEX_CONST_0_SWIZ_X(channel(0)) |
             A5XX_TEX_CONST_0_SWIZ_Y(channel(1)) | A5XX_TEX_CONST_0_SWIZ_Z(channel(2)) | A5XX_TEX_CONST_0_SWIZ_W(channel(3)) |

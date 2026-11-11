@@ -1199,6 +1199,9 @@ static int inlineConstants(id<MTLDevice> device) {
 }
 
 static int astcTextures(id<MTLDevice> device) {
+    // Isolate sampler/layout validation from the automatic render-pass policy.
+    auto control=(id<QcomGMEMDiagnostics>)device;
+    if(![device respondsToSelector:@selector(qcomSetGMEMEnabled:)] || ![control qcomSetGMEMEnabled:NO])return 1;
     NSError *error=nil;auto library=diagnosticLibrary(device);auto queue=[device newCommandQueue];
     auto pd=[MTLRenderPipelineDescriptor new];pd.vertexFunction=[library newFunctionWithName:@"position"];
     pd.fragmentFunction=[library newFunctionWithName:@"textured"];pd.colorAttachments[0].pixelFormat=MTLPixelFormatRGBA8Unorm;
@@ -1220,29 +1223,39 @@ static int astcTextures(id<MTLDevice> device) {
         auto *block=blocks+i*16;memset(block,0xff,16);block[0]=0xfc;block[1]=0xfd;
         for(unsigned c=0;c<4;++c){block[8+c*2]=uint8_t(colors[i][c]);block[9+c*2]=uint8_t(colors[i][c]>>8);}
     }
-    for(unsigned phase=0;phase<2;++phase) {
-        auto d=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:phase?MTLPixelFormatASTC_4x4_sRGB:MTLPixelFormatASTC_4x4_LDR width:7 height:5 mipmapped:NO];
+    const MTLPixelFormat formats[][2]={
+        {MTLPixelFormatASTC_4x4_LDR,MTLPixelFormatASTC_4x4_sRGB},
+        {MTLPixelFormatASTC_5x5_LDR,MTLPixelFormatASTC_5x5_sRGB},
+        {MTLPixelFormatASTC_6x6_LDR,MTLPixelFormatASTC_6x6_sRGB},
+        {MTLPixelFormatASTC_8x8_LDR,MTLPixelFormatASTC_8x8_sRGB},
+        {MTLPixelFormatASTC_10x10_LDR,MTLPixelFormatASTC_10x10_sRGB},
+        {MTLPixelFormatASTC_12x12_LDR,MTLPixelFormatASTC_12x12_sRGB}};
+    const unsigned blockSizes[]={4,5,6,8,10,12};
+    for(unsigned phase=0;phase<12;++phase) {
+        const auto blockSize=blockSizes[phase/2],width=blockSize*2-1,height=blockSize+1;
+        const bool srgb=phase&1;
+        auto d=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:formats[phase/2][srgb] width:width height:height mipmapped:NO];
         d.storageMode=MTLStorageModeShared;d.usage=MTLTextureUsageShaderRead;
         auto layout=[(_MTLDevice *)device newTextureLayoutWithDescriptor:d isHeapOrBufferBacked:NO];
         auto granularity=layout.copyGranularity;
-        if(!layout || layout.size!=32784 || granularity.width!=4 || granularity.height!=4)return 1;
+        if(!layout || layout.size!=32784 || granularity.width!=blockSize || granularity.height!=blockSize)return 1;
         void *memory=nullptr;if(posix_memalign(&memory,layout.alignment,layout.size))return 1;
         [layout initializeTextureMemory:memory];
         [layout copyFromLinearBytes:blocks linearOffset:0 linearBytesPerRow:32 linearBytesPerImage:64
-            toTextureMemory:memory textureSlice:0 textureLevel:0 textureRegion:MTLRegionMake2D(0,0,7,5)];
+            toTextureMemory:memory textureSlice:0 textureLevel:0 textureRegion:MTLRegionMake2D(0,0,width,height)];
         [layout finalizeTextureMemory:memory];
         auto backing=[device newBufferWithBytes:memory length:layout.size options:MTLResourceStorageModeShared];free(memory);
         auto texture=[backing newTextureWithDescriptor:d offset:0 bytesPerRow:1024];
         if(!texture)return 1;
         uint8_t bytes[80];memset(bytes,0xa5,sizeof(bytes));
-        [texture getBytes:bytes bytesPerRow:40 fromRegion:MTLRegionMake2D(0,0,7,5) mipmapLevel:0];
+        [texture getBytes:bytes bytesPerRow:40 fromRegion:MTLRegionMake2D(0,0,width,height) mipmapLevel:0];
         if(memcmp(bytes,blocks,32) || memcmp(bytes+40,blocks+32,32))return 1;
         for(unsigned i=0;i<80;++i)if(i%40>=32 && bytes[i]!=0xa5)return 1;
         auto commands=[queue commandBuffer];
-        if(phase) {
+        if(srgb) {
             d.storageMode=MTLStorageModePrivate;auto copy=[device newTextureWithDescriptor:d];
             auto blit=[commands blitCommandEncoder];
-            [blit copyFromTexture:texture sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0) sourceSize:MTLSizeMake(7,5,1)
+            [blit copyFromTexture:texture sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0) sourceSize:MTLSizeMake(width,height,1)
                 toTexture:copy destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0,0,0)];
             [blit endEncoding];texture=copy;if(!texture)return 1;
         }
@@ -1255,17 +1268,18 @@ static int astcTextures(id<MTLDevice> device) {
         if(!completed(commands))return 1;
         uint8_t pixels[64*64*4];[target getBytes:pixels bytesPerRow:256 fromRegion:MTLRegionMake2D(0,0,64,64) mipmapLevel:0];
         for(unsigned y=0;y<64;++y)for(unsigned x=0;x<64;++x)for(unsigned c=0;c<4;++c) {
-            unsigned tx=unsigned((x+0.5)*7/64),ty=unsigned((y+0.5)*5/64),block=(ty/4)*2+tx/4;
+            unsigned tx=unsigned((x+0.5)*width/64),ty=unsigned((y+0.5)*height/64),block=(ty/blockSize)*2+tx/blockSize;
             double value=double(colors[block][c])/65535;
-            if(phase && c<3)value=value<=0.04045?value/12.92:pow((value+0.055)/1.055,2.4);
+            if(srgb && c<3)value=value<=0.04045?value/12.92:pow((value+0.055)/1.055,2.4);
             int wanted=int(lround(value*255));
             if(abs(int(pixels[(y*64+x)*4+c])-wanted)>2) {
                 fprintf(stderr,"ASTC mismatch phase=%u x=%u y=%u c=%u got=%u expected=%d\n",phase,x,y,c,pixels[(y*64+x)*4+c],wanted);return 1;
             }
         }
-        printf("ASTC_TEST phase=%u layout=pass block_copy=pass padding=pass sampled_pixels=4096 srgb=%u\n",phase,phase);
+        printf("ASTC_TEST phase=%u layout=pass block_copy=pass padding=pass sampled_pixels=4096 block=%u srgb=%u\n",phase,blockSize,srgb);
     }
-    puts("Metal ASTC4x4: native layout and watermark, CPU block copies, buffer texture, private GPU copy and8192 sampled RGBA pixels verified");return 0;
+    [control qcomSetGMEMAutomatic];
+    puts("Metal square ASTC4/5/6/8/10/12: native layout and watermark, CPU block copies, buffer texture, private GPU copy and49152 sampled RGBA pixels verified");return 0;
 }
 
 static int presentationPipeline(id<MTLDevice> device) {

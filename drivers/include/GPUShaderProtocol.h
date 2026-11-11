@@ -15,19 +15,27 @@ constexpr uint64_t MaxComputeInvocations = 16777216;
 constexpr uint32_t MaxDrawVertices = 1048576, MaxDrawInstances = 65535;
 constexpr uint64_t MaxDrawInvocations = 16777216;
 enum Stage : uint32_t { Compute, Vertex, Fragment };
-enum Format : uint32_t { RGBA8 = 1, BGRA8 = 2, Depth32 = 3, Stencil8 = 4, RGBA8SRGB = 5, BGRA8SRGB = 6, R8 = 7, RG8 = 8, A8 = 9, RGBA16Float = 10, RG32Float = 11, RGBA16Unorm = 12, ASTC4x4 = 13, ASTC4x4SRGB = 14, R32Uint = 15 };
+enum Format : uint32_t { RGBA8 = 1, BGRA8 = 2, Depth32 = 3, Stencil8 = 4, RGBA8SRGB = 5, BGRA8SRGB = 6, R8 = 7, RG8 = 8, A8 = 9, RGBA16Float = 10, RG32Float = 11, RGBA16Unorm = 12, ASTC4x4 = 13, ASTC4x4SRGB = 14, R32Uint = 15,
+    ASTC5x5=16,ASTC5x5SRGB=17,ASTC6x6=18,ASTC6x6SRGB=19,ASTC8x8=20,ASTC8x8SRGB=21,
+    ASTC10x10=22,ASTC10x10SRGB=23,ASTC12x12=24,ASTC12x12SRGB=25 };
 inline bool unsignedIntegerFormat(uint32_t format) {return format==R32Uint;}
-inline bool compressedFormat(uint32_t format) {return format==ASTC4x4 || format==ASTC4x4SRGB;}
+inline bool compressedFormat(uint32_t format) {return format==ASTC4x4 || format==ASTC4x4SRGB || (format>=ASTC5x5 && format<=ASTC12x12SRGB);}
 inline bool sampledOnlyFormat(uint32_t format) { return format==A8 || format==RGBA16Unorm || compressedFormat(format); }
 inline bool renderableColorFormat(uint32_t format) { return format==RGBA8 || format==BGRA8 || format==RGBA8SRGB || format==BGRA8SRGB || format==R8 || format==RG8 || format==RGBA16Float || format==RG32Float; }
 inline bool colorFormat(uint32_t format) { return renderableColorFormat(format) || sampledOnlyFormat(format) || unsignedIntegerFormat(format); }
 // Storage bytes per block. Uncompressed formats have a one-texel block.
 inline uint32_t formatBytes(uint32_t format) { return compressedFormat(format)?16u:format==RGBA16Float || format==RGBA16Unorm || format==RG32Float?8u:format==R8 || format==A8 || format==Stencil8?1u:format==RG8?2u:colorFormat(format) || format==Depth32?4u:0u; }
-inline uint32_t formatBlockSize(uint32_t format) {return compressedFormat(format)?4u:1u;}
+inline uint32_t formatBlockSize(uint32_t format) {
+    if(format==ASTC4x4 || format==ASTC4x4SRGB)return 4;
+    if(format>=ASTC5x5 && format<=ASTC12x12SRGB) {
+        const uint32_t sizes[]={5,6,8,10,12};return sizes[(format-ASTC5x5)/2];
+    }
+    return 1;
+}
 inline uint32_t formatBlocks(uint32_t extent,uint32_t format) {return extent/formatBlockSize(format)+bool(extent%formatBlockSize(format));}
-inline bool srgbFormat(uint32_t format) { return format==RGBA8SRGB || format==BGRA8SRGB || format==ASTC4x4SRGB; }
+inline bool srgbFormat(uint32_t format) { return format==RGBA8SRGB || format==BGRA8SRGB || format==ASTC4x4SRGB || (format>=ASTC5x5 && format<=ASTC12x12SRGB && (format&1)); }
 inline bool bgraFormat(uint32_t format) { return format==BGRA8 || format==BGRA8SRGB; }
-inline uint32_t linearFormat(uint32_t format) { return format==RGBA8SRGB?RGBA8:format==BGRA8SRGB?BGRA8:format==ASTC4x4SRGB?ASTC4x4:format; }
+inline uint32_t linearFormat(uint32_t format) { return format==RGBA8SRGB?RGBA8:format==BGRA8SRGB?BGRA8:format==ASTC4x4SRGB?ASTC4x4:format>=ASTC5x5 && format<=ASTC12x12SRGB?format&~1u:format; }
 struct Binding { uint32_t resource, offset, bytes, reserved; };
 constexpr uint32_t MaxMipLevels=15;
 enum TextureChannel : uint32_t { ChannelZero,ChannelOne,ChannelRed,ChannelGreen,ChannelBlue,ChannelAlpha };
@@ -773,7 +781,8 @@ inline bool textureSlice(const Texture &t,uint32_t slice,Texture &out) {
 }
 inline bool textureSubview(const Texture &source,uint32_t first,uint32_t count,uint32_t format,Texture &out,uint32_t swizzle=0) {
     out={};TextureLayout parent;
-    if (!(colorFormat(source.format)?(colorFormat(format) && formatBytes(source.format)==formatBytes(format)):(format==source.format && !swizzle)) || !count || !textureStorageLayout(source,parent,false) ||
+    if (formatBlockSize(source.format)!=formatBlockSize(format) ||
+        !(colorFormat(source.format)?(colorFormat(format) && formatBytes(source.format)==formatBytes(format)):(format==source.format && !swizzle)) || !count || !textureStorageLayout(source,parent,false) ||
         first>=parent.levels || count>parent.levels-first) return false;
     Texture selected;if (!textureLevel(source,first,selected)) return false;
     selected.format=format;selected.mipLevels=count>1?count:0;selected.swizzle=composeSwizzle(source.swizzle,swizzle);

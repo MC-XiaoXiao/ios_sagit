@@ -135,6 +135,16 @@ uint32_t nativeColorFormat(MTLPixelFormat format) {
         case MTLPixelFormatRGBA16Unorm: return GPU::Shader::RGBA16Unorm;
         case MTLPixelFormatASTC_4x4_LDR: return GPU::Shader::ASTC4x4;
         case MTLPixelFormatASTC_4x4_sRGB: return GPU::Shader::ASTC4x4SRGB;
+        case MTLPixelFormatASTC_5x5_LDR: return GPU::Shader::ASTC5x5;
+        case MTLPixelFormatASTC_5x5_sRGB: return GPU::Shader::ASTC5x5SRGB;
+        case MTLPixelFormatASTC_6x6_LDR: return GPU::Shader::ASTC6x6;
+        case MTLPixelFormatASTC_6x6_sRGB: return GPU::Shader::ASTC6x6SRGB;
+        case MTLPixelFormatASTC_8x8_LDR: return GPU::Shader::ASTC8x8;
+        case MTLPixelFormatASTC_8x8_sRGB: return GPU::Shader::ASTC8x8SRGB;
+        case MTLPixelFormatASTC_10x10_LDR: return GPU::Shader::ASTC10x10;
+        case MTLPixelFormatASTC_10x10_sRGB: return GPU::Shader::ASTC10x10SRGB;
+        case MTLPixelFormatASTC_12x12_LDR: return GPU::Shader::ASTC12x12;
+        case MTLPixelFormatASTC_12x12_sRGB: return GPU::Shader::ASTC12x12SRGB;
         case MTLPixelFormatRG32Float: return GPU::Shader::RG32Float;
         case MTLPixelFormatR32Uint: return GPU::Shader::R32Uint;
         default: return 0;
