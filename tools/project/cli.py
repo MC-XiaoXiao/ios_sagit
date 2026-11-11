@@ -37,7 +37,7 @@ DEVICE = {
     'cow': ('device.cow', []),
     'storage': ('device.storage', []), 'console': ('device.console', []),
     'usb-console': ('device.usb_console', []),
-    'bridge': ('device.bridge', []),
+    'bridge': ('device.bridge', []), 'boot': ('device.boot', []),
 }
 
 

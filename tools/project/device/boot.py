@@ -1,0 +1,118 @@
+"""Boot an explicit EFI in RAM, then collect a bounded USB diagnostic session."""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import math
+from pathlib import Path
+import re
+import time
+
+from project.build.boot_format import check_efi
+from project.device.fastboot import Fastboot
+from project.device import usb_console
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--efi', type=Path, required=True)
+    parser.add_argument('--output', type=Path, required=True, help='new session directory; existing paths are refused')
+    parser.add_argument('--serial', help='EDK2 Fastboot serial; auto-select only one device')
+    parser.add_argument('--console-serial', help='native XNU USB serial, distinct from Fastboot serial')
+    parser.add_argument('--expected-sha256', help='required identity of the EFI input')
+    parser.add_argument('--receipt', type=Path, help='candidate receipt containing packed_efi_sha256')
+    parser.add_argument('--timeout', type=float, default=45, help='Fastboot deadline in seconds')
+    parser.add_argument('--console-seconds', type=float, default=90, help='total console readiness and command deadline')
+    parser.add_argument('--command', action='append', default=[], help='root Bash command, executed once after readiness')
+    parser.add_argument('--no-console', action='store_true', help='return after the EFI launch acknowledgement')
+    args = parser.parse_args(argv)
+    if any(not math.isfinite(v) or v <= 0 for v in (args.timeout, args.console_seconds)):
+        parser.error('timeouts must be finite and positive')
+    if args.no_console and args.command:
+        parser.error('--command requires console collection')
+    expected = args.expected_sha256
+    if args.receipt:
+        recorded = json.loads(args.receipt.read_text())['packed_efi_sha256']
+        if expected and expected.lower() != recorded.lower():
+            parser.error('--receipt and --expected-sha256 disagree')
+        expected = recorded
+    if expected and not re.fullmatch(r'[a-fA-F0-9]{64}', expected):
+        parser.error('expected SHA256 must contain exactly 64 hexadecimal digits')
+    data = args.efi.read_bytes()
+    check_efi(data)
+    digest = hashlib.sha256(data).hexdigest()
+    if expected and digest != expected.lower():
+        parser.error('EFI SHA256 differs from the expected candidate; no USB operation performed')
+    args.output.mkdir(parents=True, exist_ok=False)
+    # Stage a private snapshot: edits to the build output cannot change this run.
+    snapshot = args.output / 'payload.efi'
+    snapshot.write_bytes(data)
+    client = Fastboot(timeout=args.timeout)
+    report = {'success': False, 'persistent_written': False, 'uart_used': False,
+              'input': str(args.efi.resolve()), 'sha256': digest, 'bytes': len(data),
+              'phase': 'prepared', 'commands': client.commands, 'console_attempts': []}
+    def save():
+        (args.output / 'session.json').write_text(json.dumps(report, indent=2) + '\n')
+    save()
+    try:
+        serial = client.select(args.serial, wait=True)
+        report['serial'] = serial
+        report['phase'] = 'launch-pending'
+        save()
+        report['crc32'] = client.launch_efi(serial, snapshot)
+        report['efi_started'] = True
+        report['phase'] = 'efi-started'
+        save()
+        if not args.no_console:
+            deadline = time.monotonic() + args.console_seconds
+            console_log = args.output / 'console.log'
+            ready = False
+            # Only this read-only root check may be repeated during early boot.
+            # User commands are never retried after uncertain execution.
+            while time.monotonic() < deadline:
+                attempt = args.output / f'readiness-{len(report["console_attempts"])}.json'
+                remaining = deadline - time.monotonic()
+                options = ['--output', str(console_log), '--report', str(attempt), '--require-bash',
+                           '--quiet', '--seconds', str(min(remaining, 12)), '--wait', str(min(remaining, 5))]
+                if args.console_serial:
+                    options += ['--serial', args.console_serial]
+                try:
+                    ready = usb_console.main(options) == 0
+                except (OSError, RuntimeError, TimeoutError) as error:
+                    report['last_readiness_error'] = str(error)
+                report['console_attempts'].append(str(attempt))
+                save()
+                if ready:
+                    break
+            if not ready:
+                raise TimeoutError('EFI acknowledged, but root USB Bash was not verified before the deadline')
+            report['phase'] = 'root-ready'
+            save()
+            if args.command:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError('console deadline expired before user commands; none sent')
+                options = ['--output', str(console_log), '--report', str(args.output / 'console.json'),
+                           '--require-bash', '--quiet', '--seconds', str(remaining), '--wait', str(remaining)]
+                if args.console_serial:
+                    options += ['--serial', args.console_serial]
+                report['phase'] = 'commands-pending'
+                save()
+                if usb_console.main([*options, *args.command]):
+                    raise RuntimeError('USB command batch failed; see console.json; commands were not retried')
+            report['phase'] = 'console-complete'
+        report['success'] = True
+        print(f'RAM boot verified: {digest}; session: {args.output / "session.json"}', flush=True)
+        return 0
+    except (OSError, ValueError, RuntimeError, TimeoutError) as error:
+        report['error'] = str(error)
+        report['operation_outcome_unknown'] = any('error' in item for item in client.commands)
+        print(f'{error}; session: {args.output / "session.json"}', flush=True)
+        return 1
+    finally:
+        save()
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())
