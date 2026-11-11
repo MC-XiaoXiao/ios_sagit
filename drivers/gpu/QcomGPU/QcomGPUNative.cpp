@@ -362,6 +362,7 @@ bool QcomGPUCommandQueue::eventStateValid() const
 }
 void QcomGPUNativeSubmission::free()
 {
+    releaseDependencies();
     // An admission failure can occur before this ticket is installed in a job.
     // A failed IOFence never exposes an unfinished surface as successful.
     finishSurfaceFences(kIOReturnAborted);
@@ -373,6 +374,11 @@ void QcomGPUNativeSubmission::free()
     // resources. Keep it alive even when the user closes after submission.
     // OSObject::free may destroy this object, so release a saved pointer.
     if (owner) owner->release();
+}
+void QcomGPUNativeSubmission::releaseDependencies()
+{
+    for(auto *&source:dependencies)OSSafeReleaseNULL(source);
+    dependencyCount=0;
 }
 
 void QcomGPUWorkQueue::submit(IOGPUCommandDescriptor *descriptor)
@@ -649,7 +655,7 @@ public:
         if ((selector==GPU::JIT::RegisterProgram || selector==GPU::JIT::DeleteProgram ||
              selector==GPU::Diagnostics::MetalFailureSelector || selector==GPU::Diagnostics::LiveSelector ||
              selector==GPU::Diagnostics::MetalConfigurationSelector || selector==GPU::MetalTiming::ReportSelector || selector==GPU::MetalTiming::CopySelector ||
-             selector==GPU::MetalCapabilities::Selector) &&
+             selector==GPU::MetalCapabilities::Selector || selector==GPU::Native::Dependencies::StatisticsSelector) &&
             (!device() || !QcomGPU::nativeShaderTask(device()->owningTask())))
             return kIOReturnNotPrivileged;
         if (selector < 6) ob = sizes[selector];
@@ -667,6 +673,7 @@ public:
             case GPU::MetalTiming::ReportSelector: ib=sizeof(GPU::MetalTiming::Record);break;
             case GPU::MetalTiming::CopySelector: ob=sizeof(uint64_t);break;
             case GPU::MetalCapabilities::Selector: ob=sizeof(GPU::MetalCapabilities::Snapshot);break;
+            case GPU::Native::Dependencies::StatisticsSelector: ni=1;ob=sizeof(GPU::Native::Dependencies::Statistics);break;
             case GPU::Diagnostics::MetalFailureSelector: ib=sizeof(GPU::Diagnostics::MetalFailure);break;
             case GPU::Diagnostics::MetalConfigurationSelector: ni=1;ob=sizeof(uint64_t);break;
             case GPU::Diagnostics::LiveSelector: ni=1;ob=sizeof(GPU::Diagnostics::LiveSnapshot);break;
@@ -747,6 +754,15 @@ public:
             return IOGPUDeviceUserClient::registerNotificationPort(
                 reinterpret_cast<mach_port_t>(uintptr_t(input[0])), 0, input[2]);
         }
+        if(selector==GPU::Native::Dependencies::StatisticsSelector) {
+            if(!fGPU->nativeFenceDependencies())return kIOReturnUnsupported;
+            const auto id=a->scalarInput[0];bool owned=false;
+            for(auto queue:fQueues)owned|=queue && queue==id;
+            if(!owned || id>UINT32_MAX)return kIOReturnBadArgument;
+            auto *object=device()->copyCommandQueue(UInt32(id));auto *queue=OSDynamicCast(QcomGPUCommandQueue,object);
+            if(queue)memcpy(a->structureOutput,&queue->dependencyStatistics(),sizeof(GPU::Native::Dependencies::Statistics));
+            if(object)object->release();return queue?kIOReturnSuccess:kIOReturnBadArgument;
+        }
         if(selector==GPU::MetalCapabilities::Selector) {
             GPU::MetalCapabilities::Snapshot caps;
             auto number=[&](const char *key)->uint64_t {
@@ -771,6 +787,7 @@ public:
                 {"IOGPUNativePipelineVersion",GPU::MetalCapabilities::Pipeline},
                 {"IOGPUNativeCompletionNotificationVersion",GPU::MetalCapabilities::Notifications},
                 {"IOGPUNativeSurfaceFenceVersion",GPU::MetalCapabilities::SurfaceFences},
+                {"IOGPUNativeFenceDependencyVersion",GPU::MetalCapabilities::FenceDependencies},
                 {"GPUMetalDiagnosticVersion",GPU::MetalCapabilities::Diagnostics},
                 {"GPUMetalShaderCaptureVersion",GPU::MetalCapabilities::ShaderCapture},
                 {"GPUMetalTimingVersion",GPU::MetalCapabilities::Timing}};
@@ -976,6 +993,12 @@ public:
                         (GPU::Native::shaderBatchVersion(h->version) || h->version==GPU::Native::RenderPassCommandVersion || (h->version==GPU::Native::CommandVersion && h->count==1)) &&
                         GPU::Native::shaderBatchLayout(commands,h->count,commandsOffset,copied,
                             sizeof(GPU::Shader::Dispatch),sizeof(GPU::Shader::Draw),end,h->version);
+                    if(commands) {
+                        bool waits=false;for(UInt32 i=0;i<h->count;++i)waits|=commands[i].opcode==GPU::Native::Dependencies::WaitOpcode;
+                        if(waits && (!fGPU->nativeFenceDependencies() || h->magic!=GPU::Native::CommandMagic ||
+                            !GPU::Native::Dependencies::layout(commands,h->count,h->version) ||
+                            fGPU->validateNativeDependencies(device(),commands,h->count)!=kIOReturnSuccess))planValid=false;
+                    }
                     const auto *pass=batch && h->version==GPU::Native::RenderPassCommandVersion?
                         static_cast<const GPU::RenderPass::Description *>(copy->getBytesNoCopy(
                             GPU::Native::commandOffset(h->responsibleTaskCount),sizeof(GPU::RenderPass::Description))):nullptr;
@@ -1041,8 +1064,14 @@ public:
         fActive = true; fActiveArguments = a; fGPU->beginNativeCall();
         auto result = IOGPUDeviceUserClient::externalMethod(selector, a, nullptr, nullptr, nullptr);
         if (!result) {
-            if (selector == GPU::Native::NewQueue) fQueues[empty(fQueues)] =
-                static_cast<UInt32>(static_cast<GPU::Native::QueueData *>(a->structureOutput)->id);
+            if (selector == GPU::Native::NewQueue) {
+                const auto &identity=*static_cast<GPU::Native::QueueData *>(a->structureOutput);
+                fQueues[empty(fQueues)]=static_cast<UInt32>(identity.id);
+                auto *object=identity.id<=UINT32_MAX?device()->copyCommandQueue(UInt32(identity.id)):nullptr;
+                auto *created=OSDynamicCast(QcomGPUCommandQueue,object);
+                if(!created || !created->bindIdentity(device(),identity)){fClosing=true;result=kIOReturnIOError;}
+                if(object)object->release();
+            }
             else if (selector == GPU::Native::NewResource) {
                 auto *out = static_cast<GPU::Native::ResourceData *>(a->structureOutput);
                 auto *native = device()->copyResource(out->id);
@@ -1187,6 +1216,7 @@ bool QcomGPU::completeNative(QcomGPUNativeSubmission *ticket,bool success)
         GPU::Diagnostics::add(fSurfaceFencesFailed,ticket->surfaceFenceCount);
         if(ticket->queue)ticket->queue->fail();
         ticket->done=true;ticket->result=kIOReturnAborted;
+        ticket->releaseDependencies();
         ++fNativeFailed;if(ticket->compositor)++fCompositorFailed;
         if(success || !cancelled)fRecoveryFailed=true;
         return !success && cancelled;
@@ -1223,7 +1253,9 @@ bool QcomGPU::completeNative(QcomGPUNativeSubmission *ticket,bool success)
     if (!success || !valid) ticket->queue->fail();
     if (!valid) fRecoveryFailed=true;
     ticket->done=true;ticket->result=success && valid?kIOReturnSuccess:kIOReturnIOError;
+    ticket->releaseDependencies(); // do not retain an unbounded chain of retired producer tickets
     if(success && valid) {
+        ticket->queue->retireToken(ticket->endToken);
         ++fNativeCompleted;if(ticket->compositor)++fCompositorCompleted;
         if(ticket->commandKinds&(GPU::Diagnostics::Transfer|GPU::Diagnostics::Compute|GPU::Diagnostics::Render))
             fLastResponsibleTasks=ticket->responsibleTasks;
@@ -1520,6 +1552,47 @@ QcomGPUBuffer *QcomGPU::mapNativeMemory(IOMemoryDescriptor *memory,bool shared)
     }
     return buffer;
 }
+IOReturn QcomGPU::resolveNativeDependency(IOGPUDevice *device,const GPU::Native::Dependencies::Reference &reference,
+    QcomGPUNativeSubmission *&source)
+{
+    source=nullptr;
+    if(!fFenceDependencies || !device || !GPU::Native::Dependencies::valid(reference))return kIOReturnBadArgument;
+    auto *object=device->copyCommandQueue(UInt32(reference.queue));
+    auto *queue=OSDynamicCast(QcomGPUCommandQueue,object);
+    const bool valid=queue && queue->matchesIdentity(device,reference);
+    const bool retired=valid && reference.token<=queue->retiredToken();
+    if(valid && !retired)for(unsigned j=0;j<fJobCount;++j) {
+        const auto &job=fJobs[(fJobHead+j)%GPU::MaxJobs];auto *candidate=job.native;
+        if(candidate && candidate->device==device && candidate->queue==queue &&
+            candidate->endToken==reference.token && !job.accessFailed){source=candidate;break;}
+    }
+    if(object)object->release();
+    return valid && (retired || source)?kIOReturnSuccess:kIOReturnBadArgument;
+}
+IOReturn QcomGPU::validateNativeDependencies(IOGPUDevice *device,const GPU::Command *commands,unsigned count)
+{
+    using namespace GPU::Native::Dependencies;
+    if(!layout(commands,count,GPU::Native::CommandVersion))return kIOReturnBadArgument;
+    for(unsigned i=0;i<count;++i) {
+        Reference reference;QcomGPUNativeSubmission *source=nullptr;
+        if(!decode(commands[i],reference) || resolveNativeDependency(device,reference,source)!=kIOReturnSuccess)return kIOReturnBadArgument;
+    }
+    return kIOReturnSuccess;
+}
+IOReturn QcomGPU::retainNativeDependencies(QcomGPUNativeSubmission *ticket,const GPU::Command *commands,unsigned count)
+{
+    using namespace GPU::Native::Dependencies;
+    if(!ticket || ticket->dependencyCount || !layout(commands,count,GPU::Native::CommandVersion))return kIOReturnBadArgument;
+    for(unsigned i=0;i<count;++i) {
+        Reference reference;QcomGPUNativeSubmission *source=nullptr;
+        if(!decode(commands[i],reference) || resolveNativeDependency(ticket->device,reference,source)!=kIOReturnSuccess)return kIOReturnBadArgument;
+        // Every edge points to an already admitted ticket. A future value,
+        // foreign namespace or recycled Family handle cannot create a node.
+        // Thus cycles cannot enter this bounded, backward-only admission DAG.
+        if(source){source->retain();ticket->dependencies[ticket->dependencyCount++]=source;}
+    }
+    ticket->dependencyBarrier=true;return kIOReturnSuccess;
+}
 static __attribute__((noinline,minsize)) bool snapshotIndices(QcomGPUBuffer *buffer,
     const GPU::Shader::Draw &draw,void *cached,void *destination,uint64_t &elements,
     GPU::MetalTiming::Record &timing)
@@ -1643,6 +1716,7 @@ IOReturn QcomGPU::submitNative(QcomGPUCommandQueue *queue, IOGPUDevice *device,
     auto *ticket = new QcomGPUNativeSubmission;
     if (!ticket || !ticket->initSubmission(this,queue)) { if (ticket) ticket->release(); return outcome(kIOReturnNoMemory); }
     ticket->queue = queue; queue->retain();ticket->device=device;device->retain();
+    ticket->endToken=args.endToken;
     ticket->responsibleTasks.count=header.responsibleTaskCount;
     if(header.responsibleTaskCount)memcpy(ticket->responsibleTasks.ids,bytes+sizeof(header),header.responsibleTaskCount*4);
     // Attribution is an immutable hint on this job. Resource authority and
@@ -1658,6 +1732,11 @@ IOReturn QcomGPU::submitNative(QcomGPUCommandQueue *queue, IOGPUDevice *device,
     trace.mark(GPU::Diagnostics::IBAcquire);
     const auto encodingBegin=mach_absolute_time();
     IOReturn result = job.ib ? kIOReturnSuccess : kIOReturnNoMemory;
+    bool waits=false;for(UInt32 i=0;i<header.count;++i)waits|=commands[i].opcode==GPU::Native::Dependencies::WaitOpcode;
+    if(waits && result==kIOReturnSuccess) {
+        if(!fFenceDependencies || !GPU::Native::Dependencies::layout(commands,header.count,header.version))result=kIOReturnBadArgument;
+        else result=retainNativeDependencies(ticket,commands,header.count);
+    }
     Adreno::Encoder encoder(job.ib ? static_cast<UInt32 *>(job.ib->bytes()) : nullptr, Adreno::IBDwords);
     auto retainBuffer = [&](UInt32 id,QcomGPUResource **out=nullptr,bool write=false) -> QcomGPUBuffer * {
         // The descriptor retains the resolved namespace objects for this
@@ -1905,7 +1984,13 @@ IOReturn QcomGPU::submitNative(QcomGPUCommandQueue *queue, IOGPUDevice *device,
             if(encoded!=GPU::Result::Success){result=encoded==GPU::Result::NoResources?kIOReturnNoResources:kIOReturnBadArgument;break;}
         }
         if(operation)pipeline.profileNextOperation(i,fShaderCounterProfile==i+1 && command.opcode==GPU::ShaderDraw);
-        if (command.opcode == GPU::Barrier) {
+        if (command.opcode == GPU::Native::Dependencies::WaitOpcode) {
+            // The retained dependency graph is enforced by prepare/post under
+            // the kernel tree. This private IB contains only an ordinary
+            // barrier, never a user-selected polling address or timestamp.
+            encoded=pipeline.operation(job.commandBuffers?&allocator:nullptr,fCompactIndirectBuffers,
+                [&](Adreno::IndirectBufferAllocator *) {return encoder.barrier();});
+        } else if (command.opcode == GPU::Barrier) {
             if (command.destination || command.offset || command.bytes || command.value) {
                 result = kIOReturnBadArgument; break;
             }

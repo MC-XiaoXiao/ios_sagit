@@ -5,6 +5,7 @@
 #include <GPUSurfaceProtocol.h>
 #include <GPUNativeMemory.h>
 #include <GPUSurfaceAccess.h>
+#include <GPUNativeDependencies.h>
 #include "QcomGPUBuffer.h"
 class QcomGPU;
 class QcomGPUAddressSpace;
@@ -79,6 +80,9 @@ class QcomGPUCommandQueue : public IOGPUCommandQueue {
     IOGPUDevice *fOwner = nullptr;
     IOReturn fResult = kIOReturnNotReady;
     UInt64 fLastToken = 0;
+    UInt64 fRetiredToken = 0;
+    GPU::Native::Dependencies::Identity fIdentity;
+    GPU::Native::Dependencies::Statistics fDependencyStatistics;
     UInt32 fPending = 0;
     UInt32 fPriority = 0;
     bool fNativeInitialized = false,fFaulted=false;
@@ -99,6 +103,19 @@ public:
     QcomGPUNativeSubmission *takeScheduledSubmission() {auto *result=fScheduledSubmission;fScheduledSubmission=nullptr;return result;}
     IOReturn result() const { return fResult; }
     bool reserveTokens(const GPU::Native::SubmitArgs &);
+    bool bindIdentity(IOGPUDevice *owner,const GPU::Native::QueueData &identity) {
+        return owner==fOwner && !fPending && !fLastToken && fIdentity.bind(identity);
+    }
+    bool matchesIdentity(IOGPUDevice *owner,const GPU::Native::Dependencies::Reference &r) const {
+        return owner==fOwner && !fFaulted && fIdentity.matches(r);
+    }
+    UInt64 retiredToken() const {return fRetiredToken;}
+    void retireToken(UInt64 token) {if(token>fRetiredToken)fRetiredToken=token;}
+    const GPU::Native::Dependencies::Statistics &dependencyStatistics() const {return fDependencyStatistics;}
+    void recordDependencyBarrier(bool gpuWait) {
+        if(fDependencyStatistics.barriers!=UINT64_MAX)++fDependencyStatistics.barriers;
+        if(gpuWait && fDependencyStatistics.gpuWaits!=UINT64_MAX)++fDependencyStatistics.gpuWaits;
+    }
     void fail() {fFaulted=true;}
     UInt32 pending() const { return fPending; }
     UInt32 priority() const { return __atomic_load_n(&fPriority,__ATOMIC_ACQUIRE); }
@@ -125,6 +142,11 @@ public:
     bool armed = false;
     bool compositor = false;
     UInt32 commandKinds=0;
+    UInt64 endToken=0;
+    QcomGPUNativeSubmission *dependencies[GPU::Native::Dependencies::MaxSources]{};
+    UInt32 dependencyCount=0;
+    bool dependencyBarrier=false;
+    void releaseDependencies();
     GPU::Native::ResponsibleTaskInfo responsibleTasks{};
     IOGPUResource *resources[GPU::Native::Memory::ResourcesPerJob] = {};
     UInt32 resourceCount = 0;

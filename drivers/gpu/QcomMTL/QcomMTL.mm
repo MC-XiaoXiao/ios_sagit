@@ -20,6 +20,7 @@
 #include <GPUBlit.h>
 #include <GPUMemoryRanges.h>
 #include <GPUNativeMemory.h>
+#include <GPUNativeDependencies.h>
 #include <GPUPrograms.h>
 #include "Compiler.h"
 #include <GPUSystemShaders.h>
@@ -259,7 +260,7 @@ __attribute__((visibility("default")))
     NSLock *_compilerLock;
     NSMapTable<NSString *, id> *_libraryCache;
     uint32_t _batchVersion,_batchCommandLimit,_commandShmemBytes;
-    BOOL _jit,_batchShaders,_mixedBatchShaders,_pipelinedAdmission,_completionNotifications,_surfaceFences,_gmemSupported,_tiledMemoryless;
+    BOOL _jit,_batchShaders,_mixedBatchShaders,_pipelinedAdmission,_completionNotifications,_surfaceFences,_gmemSupported,_tiledMemoryless,_fenceDependencies;
     uint32_t _gmemMode;
     uint64_t _gmemPasses,_gmemDecisions[MetalGMEM::ReasonCount];
     uint32_t _acceleratorService;
@@ -466,13 +467,15 @@ public:
     __weak QcomMTLCommandBuffer *_producer;
     NSLock *_lock;
     MetalSync::Point _point;
+    uint64_t _queueIdentity;
     NSMutableArray *_waiters;
 }
-- (BOOL)notifyWhenFinished:(dispatch_block_t)callback;
+- (BOOL)notifyWhenChanged:(dispatch_block_t)callback;
 - (kern_return_t)status;
 - (BOOL)pending;
-- (BOOL)admitForQueue:(uint64_t)queue token:(uint64_t)token;
-- (MetalSync::Observation)observationForQueue:(uint64_t)queue;
+- (BOOL)admitForQueue:(uint64_t)queue identity:(uint64_t)identity token:(uint64_t)token;
+- (BOOL)copyNativeWait:(GPU::Command *)command;
+- (MetalSync::Observation)observationForQueue:(uint64_t)queue identity:(uint64_t)identity;
 - (BOOL)retireThrough:(uint64_t)token;
 - (void)finish:(kern_return_t)status queue:(uint64_t)queue token:(uint64_t)token;
 @end
@@ -1574,6 +1577,7 @@ QcomMTLLibrary *compileLibrary(QcomMTLDevice *device, NSData *data, BOOL msl, NS
     _pipelinedAdmission=caps.flags&GPU::MetalCapabilities::Pipeline;
     _completionNotifications=caps.flags&GPU::MetalCapabilities::Notifications;
     _surfaceFences=caps.flags&GPU::MetalCapabilities::SurfaceFences;
+    _fenceDependencies=caps.flags&GPU::MetalCapabilities::FenceDependencies;
     _metalDiagnosticsEnabled=caps.flags&GPU::MetalCapabilities::Diagnostics;
     // A540 sysmem draws are slower than the vector compute clear. Keep the
     // draw path available to the diagnostic comparison only.
@@ -1993,7 +1997,7 @@ QCOM_FALSE_QUERY(supportsPrimitiveMotionBlur)
 - (instancetype)init {
     if ((self=[super init])) {_lock=[NSLock new];_waiters=[NSMutableArray new];}return self;
 }
-- (BOOL)notifyWhenFinished:(dispatch_block_t)callback {
+- (BOOL)notifyWhenChanged:(dispatch_block_t)callback {
     [_lock lock];BOOL pending=_point.pending();
     if (pending) [_waiters addObject:[callback copy]];
     [_lock unlock];return pending;
@@ -2003,11 +2007,24 @@ QCOM_FALSE_QUERY(supportsPrimitiveMotionBlur)
     [_lock unlock];return result;
 }
 - (BOOL)pending {[_lock lock];BOOL result=_point.pending();[_lock unlock];return result;}
-- (BOOL)admitForQueue:(uint64_t)queue token:(uint64_t)token {
-    [_lock lock];BOOL result=_point.admit(queue,token);[_lock unlock];return result;
+- (BOOL)admitForQueue:(uint64_t)queue identity:(uint64_t)identity token:(uint64_t)token {
+    [_lock lock];BOOL result=_point.admit(queue,token);
+    NSArray *ready=nil;
+    if(result){_queueIdentity=identity;ready=[_waiters copy];[_waiters removeAllObjects];}
+    [_lock unlock];
+    // Wake a suspended consumer when actual native admission becomes known.
+    // It rechecks pending/error state; this callback does not signal success.
+    for(dispatch_block_t callback in ready)dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT,0),callback);
+    return result;
 }
-- (MetalSync::Observation)observationForQueue:(uint64_t)queue {
-    [_lock lock];MetalSync::Observation result{_point.pending() && !_point.ordered(queue),_point.error()};
+- (BOOL)copyNativeWait:(GPU::Command *)command {
+    [_lock lock];GPU::Native::Dependencies::Reference r{_point.queue(),_queueIdentity,_point.token()};
+    BOOL valid=command && _point.pending() && GPU::Native::Dependencies::valid(r);
+    if(valid)*command=GPU::Native::Dependencies::command(r);
+    [_lock unlock];return valid;
+}
+- (MetalSync::Observation)observationForQueue:(uint64_t)queue identity:(uint64_t)identity {
+    [_lock lock];MetalSync::Observation result{_point.pending() && !(_point.ordered(queue) && _queueIdentity==identity),_point.error()};
     [_lock unlock];return result;
 }
 - (BOOL)retireThrough:(uint64_t)token {
@@ -3678,6 +3695,12 @@ static bool makeBlitDispatch(const GPU::Blit::ComputePlan &plan,GPU::Shader::Dis
 
 @implementation QcomMTLCommandQueue
 + (Protocol *)metalProtocol { return @protocol(MTLCommandQueue); }
+- (NSDictionary *)qcomFenceDependencyStatistics {
+    if(!_owner->_metalDiagnosticsEnabled || !_owner->_fenceDependencies)return nil;
+    GPU::Native::Dependencies::Statistics statistics;
+    [_owner->_transportLock lock];auto status=_owner->_connection.fenceDependencyStatistics(uint32_t(_queue.id),statistics);[_owner->_transportLock unlock];
+    return status?nil:@{@"barriers":@(statistics.barriers),@"gpu_waits":@(statistics.gpuWaits)};
+}
 - (instancetype)initWithDevice:(QcomMTLDevice *)device capacity:(NSUInteger)capacity {
     if (!(self = [super init])) return nil;
     _owner = device; _token = 1; _orderLock = [NSRecursiveLock new]; _pending = [NSMutableArray new];
@@ -4633,27 +4656,56 @@ static bool makeBlitDispatch(const GPU::Blit::ComputePlan &plan,GPU::Shader::Dis
                         if(!point){status=kIOReturnBadArgument;break;}
                         // The native FIFO orders subsequent passes on this
                         // queue. Publish that dependency without blocking CPU
-                        // admission; other queues still need real retirement.
-                        if(![point admitForQueue:_queue->_queue.id token:_queue->_completions.issued()]) {
+                        // admission; other queues use native dependencies when enabled.
+                        if(![point admitForQueue:_queue->_queue.id identity:_queue->_queue.uniqueID token:_queue->_completions.issued()]) {
                             status=kIOReturnIOError;break;
                         }
                         if(![point retireThrough:_queue->_retiredToken])[_queue->_fenceUpdates addObject:point];
                     } else {
                         auto points=operation.fencePoints;
                         if(!points.count){status=kIOReturnBadArgument;break;}
-                        auto read=[&](uint64_t i) {return [points[NSUInteger(i)] observationForQueue:_queue->_queue.id];};
+                        auto read=[&](uint64_t i) {return [points[NSUInteger(i)] observationForQueue:_queue->_queue.id identity:_queue->_queue.uniqueID];};
                         auto dependencies=MetalSync::dependencies(points.count,read);
-                        if(dependencies.state==MetalSync::DependencyState::Pending) {
+                        if(dependencies.state==MetalSync::DependencyState::Pending && _queue->_owner->_fenceDependencies) {
+                            GPU::Command commands[GPU::Native::Dependencies::MaxSources]{};unsigned count=0;BOOL eligible=YES;
+                            for(QcomMTLFencePoint *point in points) {
+                                const auto observed=[point observationForQueue:_queue->_queue.id identity:_queue->_queue.uniqueID];
+                                if(!observed.pending && observed.error){status=kern_return_t(observed.error);eligible=NO;break;}
+                                if(!observed.pending)continue;
+                                GPU::Command command;
+                                if(![point copyNativeWait:&command]){eligible=NO;break;}
+                                BOOL duplicate=NO;
+                                for(unsigned i=0;i<count;++i)duplicate|=commands[i].destination==command.destination &&
+                                    commands[i].offset==command.offset && commands[i].bytes==command.bytes && commands[i].value==command.value;
+                                if(duplicate)continue;
+                                if(count==GPU::Native::Dependencies::MaxSources){eligible=NO;break;}
+                                commands[count++]=command;
+                            }
+                            if(eligible && count) {
+                                status=[_queue submitCommands:commands count:count];
+                                // Native FIFO orders all subsequent queue work
+                                // behind the retained producer GPU timestamps.
+                                // Scheduled remains whole-list admission; only
+                                // real native end records authorize Completed.
+                                if(!status){++_nextOperation;continue;}
+                            }
+                        }
+                        if(!status && dependencies.state==MetalSync::DependencyState::Pending) {
                             [_condition lock];_blocked=YES;[_condition unlock];
                             if(!operation.fenceSubscribed) {
                                 operation.fenceSubscribed=YES;__weak QcomMTLCommandBuffer *weak=self;
-                                for(QcomMTLFencePoint *point in points)[point notifyWhenFinished:^{[weak wake];}];
+                                __weak QcomMTLDevice *device=_queue->_owner;
+                                __weak QcomMTLOperation *watched=operation;
+                                for(QcomMTLFencePoint *point in points)[point notifyWhenChanged:^{
+                                    QcomMTLDevice *owner=device;QcomMTLOperation *live=watched;if(!owner || !live)return;
+                                    [owner->_transportLock lock];live.fenceSubscribed=NO;[owner->_transportLock unlock];[weak wake];
+                                }];
                             }
                             dependencies=MetalSync::dependencies(points.count,read);
                             if(dependencies.state==MetalSync::DependencyState::Pending){paused=YES;break;}
                             [_condition lock];_blocked=NO;[_condition unlock];
                         }
-                        status=kern_return_t(dependencies.error);
+                        if(!status)status=kern_return_t(dependencies.error);
                     }
                 } else if(operation.event && !operation.signalEvent) {
                     [_condition lock];BOOL ready=_eventPending && _eventReady,launch=!_eventPending;

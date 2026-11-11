@@ -977,6 +977,63 @@ static bool packedClearGuards(id<MTLDevice> device) {
 - (BOOL)commitAndWaitUntilSubmitted;
 @end
 
+@protocol QcomFenceDependencyDiagnostics
+- (NSDictionary *)qcomFenceDependencyStatistics;
+@end
+
+static int fenceDependencies(id<MTLDevice> device) {
+    NSError *error=nil;
+    auto library=[device newLibraryWithSource:@"#include <metal_stdlib>\nusing namespace metal;\n"
+        "kernel void dependency_store(device uint *o [[buffer(0)]],constant uint &seed [[buffer(1)]],uint i [[thread_position_in_grid]]) {o[i]=((i*17u)^305419896u)+seed;}\n"
+        options:nil error:&error];
+    auto pipeline=library?[device newComputePipelineStateWithFunction:[library newFunctionWithName:@"dependency_store"] error:&error]:nil;
+    auto producer=[device newCommandQueue],consumer=[device newCommandQueue];
+    if(!pipeline || !producer || !consumer || ![consumer respondsToSelector:@selector(qcomFenceDependencyStatistics)]) {
+        fprintf(stderr,"Fence dependency setup failed: %s\n",error.localizedDescription.UTF8String);return 1;
+    }
+    auto before=[(id<QcomFenceDependencyDiagnostics>)consumer qcomFenceDependencyStatistics];
+    if(!before)return 1;
+    constexpr NSUInteger words=262144,rounds=4,repeats=256;const NSUInteger guard=getpagesize(),bytes=words*4+guard*2;
+    auto source=[device newBufferWithLength:bytes options:MTLResourceStorageModePrivate|MTLResourceHazardTrackingModeUntracked];
+    auto readback=[device newBufferWithLength:bytes options:MTLResourceStorageModeShared|MTLResourceHazardTrackingModeUntracked];
+    if(!source || !readback.contents)return 1;
+    for(NSUInteger round=0;round<rounds;++round) {@autoreleasepool {
+        auto fence=[device newFence];auto a=[producer commandBuffer],b=[consumer commandBuffer];
+        if(!fence || !a || !b)return 1;
+        memset(readback.contents,0xcc,bytes);
+        auto fill=[a blitCommandEncoder];[fill fillBuffer:source range:NSMakeRange(0,bytes) value:0xa5];[fill endEncoding];
+        auto compute=[a computeCommandEncoder];if(!fill || !compute)return 1;
+        const uint32_t seed=0x71890000u+uint32_t(round);
+        [compute setComputePipelineState:pipeline];[compute setBuffer:source offset:guard atIndex:0];[compute setBytes:&seed length:sizeof(seed) atIndex:1];
+        // One bounded native batch keeps the producer active after its native
+        // admission is published. The consumer must not wait for a CPU finish
+        // callback before posting the explicit barrier on its own queue.
+        for(NSUInteger i=0;i<repeats;++i)[compute dispatchThreads:MTLSizeMake(words,1,1) threadsPerThreadgroup:MTLSizeMake(64,1,1)];
+        [compute updateFence:fence];[compute endEncoding];
+        auto copy=[b blitCommandEncoder];if(!copy)return 1;
+        [copy waitForFence:fence];[copy copyFromBuffer:source sourceOffset:0 toBuffer:readback destinationOffset:0 size:bytes];[copy endEncoding];
+        [a commit];[b commit];[b waitUntilCompleted];[a waitUntilCompleted];
+        if(a.status!=MTLCommandBufferStatusCompleted || b.status!=MTLCommandBufferStatusCompleted) {
+            fprintf(stderr,"Fence dependency completion failed: %s / %s\n",a.error.localizedDescription.UTF8String,b.error.localizedDescription.UTF8String);return 1;
+        }
+        const auto *actual=static_cast<const uint32_t *>(readback.contents);
+        for(NSUInteger i=0;i<bytes/4;++i) {
+            const bool payload=i>=guard/4 && i<guard/4+words;
+            const uint32_t expected=payload?((uint32_t(i-guard/4)*17u)^0x12345678u)+seed:0xa5a5a5a5;
+            if(actual[i]!=expected){fprintf(stderr,"Fence dependency mismatch round=%lu word=%lu actual=%x expected=%x\n",(unsigned long)round,(unsigned long)i,actual[i],expected);return 1;}
+        }
+    }}
+    auto after=[(id<QcomFenceDependencyDiagnostics>)consumer qcomFenceDependencyStatistics];
+    if(!after)return 1;
+    if([after[@"barriers"] unsignedLongLongValue]<[before[@"barriers"] unsignedLongLongValue] ||
+        [after[@"gpu_waits"] unsignedLongLongValue]<[before[@"gpu_waits"] unsignedLongLongValue])return 1;
+    const auto barriers=[after[@"barriers"] unsignedLongLongValue]-[before[@"barriers"] unsignedLongLongValue];
+    const auto waits=[after[@"gpu_waits"] unsignedLongLongValue]-[before[@"gpu_waits"] unsignedLongLongValue];
+    printf("METAL_FENCE_DEPENDENCY rounds=%lu dispatches_per_producer=%lu checked_words=%lu barriers=%llu gpu_waits=%llu scope=owned-consumer-queue\n",
+        (unsigned long)rounds,(unsigned long)repeats,(unsigned long)(rounds*words),barriers,waits);
+    return barriers>=rounds && waits && waits<=barriers?0:1;
+}
+
 static int fences(id<MTLDevice> device) {
     id<MTLCommandQueue> producer=[device newCommandQueue],consumer=[device newCommandQueue];
     id<MTLFence> first=[device newFence],second=[device newFence];id<MTLEvent> event=[device newEvent];
@@ -2506,8 +2563,8 @@ int main(int argc, char **argv) {
         }
         if(argc==5 && strcmp(argv[4],"iosurface"))return 64;
     }
-    if ((argc != 2 && !sized && !cornerLayout) || (strcmp(argv[1], "render-feedback-test") && strcmp(argv[1], "gmem-test") && strcmp(argv[1], "gmem-policy-test") && strcmp(argv[1], "clear-target-test") && strcmp(argv[1], "clear-tail-target-test") && strcmp(argv[1], "clear-test") && strcmp(argv[1], "word-window-test") && strcmp(argv[1], "readonly-feedback-test") && strcmp(argv[1], "astc-test") && strcmp(argv[1], "fluidity-assets") && strcmp(argv[1], "fluidity-test") && strcmp(argv[1], "rg32-test") && strcmp(argv[1], "uint-texture-test") && strcmp(argv[1], "air-nir-output-test") && strcmp(argv[1], "render-clear-test") && strcmp(argv[1], "info") && strcmp(argv[1], "cleanup-test") && strcmp(argv[1], "mixed-test") && strcmp(argv[1], "constant-window-test") && strcmp(argv[1], "shader-probe") && strcmp(argv[1], "shader-empty-probe") && strcmp(argv[1], "shader-store-probe") && strcmp(argv[1], "render-probe") && strcmp(argv[1], "ca-render-probe") && strcmp(argv[1], "ca-corner-probe") && strcmp(argv[1], "blit-test") && strcmp(argv[1], "fence-test") && strcmp(argv[1], "pipeline-test") && strcmp(argv[1], "air-test") && strcmp(argv[1], "jit-test") && strcmp(argv[1], "render-state-test") && strcmp(argv[1], "indexed-test") && strcmp(argv[1], "varying-test") && strcmp(argv[1], "depth-stencil-test") && strcmp(argv[1], "vertex-test") && strcmp(argv[1], "vertex-air-test") && strcmp(argv[1], "surface-test") && strcmp(argv[1], "direct-drawable-test") && strcmp(argv[1], "presentation-test") && strcmp(argv[1], "inline-test"))) {
-        fprintf(stderr, "usage: metalctl [--system] info|render-feedback-test|gmem-test|gmem-policy-test|clear-test|clear-target-test|clear-tail-target-test|word-window-test|readonly-feedback-test|astc-test|fluidity-assets|fluidity-test|rg32-test|uint-texture-test|air-nir-output-test|render-clear-test|cleanup-test|mixed-test|constant-window-test|shader-probe|shader-empty-probe|shader-store-probe|render-probe|ca-render-probe|ca-corner-probe|blit-test|fence-test|pipeline-test|air-test|jit-test|render-state-test|indexed-test|varying-test|depth-stencil-test|vertex-test|vertex-air-test|surface-test|direct-drawable-test|presentation-test|inline-test\n       metalctl [--system] ca-corner-probe [x,y,width,height,radius[,scale[,clipRadius[,borderWidth]]]]\n       metalctl [--system] ca-render-probe [width height [iosurface]]\n       metalctl [--system] render-state-test [width height]\n"); return 64;
+    if ((argc != 2 && !sized && !cornerLayout) || (strcmp(argv[1], "render-feedback-test") && strcmp(argv[1], "gmem-test") && strcmp(argv[1], "gmem-policy-test") && strcmp(argv[1], "clear-target-test") && strcmp(argv[1], "clear-tail-target-test") && strcmp(argv[1], "clear-test") && strcmp(argv[1], "word-window-test") && strcmp(argv[1], "readonly-feedback-test") && strcmp(argv[1], "astc-test") && strcmp(argv[1], "fluidity-assets") && strcmp(argv[1], "fluidity-test") && strcmp(argv[1], "rg32-test") && strcmp(argv[1], "uint-texture-test") && strcmp(argv[1], "air-nir-output-test") && strcmp(argv[1], "render-clear-test") && strcmp(argv[1], "info") && strcmp(argv[1], "cleanup-test") && strcmp(argv[1], "mixed-test") && strcmp(argv[1], "constant-window-test") && strcmp(argv[1], "shader-probe") && strcmp(argv[1], "shader-empty-probe") && strcmp(argv[1], "shader-store-probe") && strcmp(argv[1], "render-probe") && strcmp(argv[1], "ca-render-probe") && strcmp(argv[1], "ca-corner-probe") && strcmp(argv[1], "blit-test") && strcmp(argv[1], "fence-test") && strcmp(argv[1], "fence-dependency-test") && strcmp(argv[1], "pipeline-test") && strcmp(argv[1], "air-test") && strcmp(argv[1], "jit-test") && strcmp(argv[1], "render-state-test") && strcmp(argv[1], "indexed-test") && strcmp(argv[1], "varying-test") && strcmp(argv[1], "depth-stencil-test") && strcmp(argv[1], "vertex-test") && strcmp(argv[1], "vertex-air-test") && strcmp(argv[1], "surface-test") && strcmp(argv[1], "direct-drawable-test") && strcmp(argv[1], "presentation-test") && strcmp(argv[1], "inline-test"))) {
+        fprintf(stderr, "usage: metalctl [--system] info|render-feedback-test|gmem-test|gmem-policy-test|clear-test|clear-target-test|clear-tail-target-test|word-window-test|readonly-feedback-test|astc-test|fluidity-assets|fluidity-test|rg32-test|uint-texture-test|air-nir-output-test|render-clear-test|cleanup-test|mixed-test|constant-window-test|shader-probe|shader-empty-probe|shader-store-probe|render-probe|ca-render-probe|ca-corner-probe|blit-test|fence-test|fence-dependency-test|pipeline-test|air-test|jit-test|render-state-test|indexed-test|varying-test|depth-stencil-test|vertex-test|vertex-air-test|surface-test|direct-drawable-test|presentation-test|inline-test\n       metalctl [--system] ca-corner-probe [x,y,width,height,radius[,scale[,clipRadius[,borderWidth]]]]\n       metalctl [--system] ca-render-probe [width height [iosurface]]\n       metalctl [--system] render-state-test [width height]\n"); return 64;
     }
     @autoreleasepool {
         NSError *error = nil;
@@ -2554,6 +2611,7 @@ int main(int argc, char **argv) {
         if (!strcmp(argv[1], "ca-corner-probe")) return nativeCornerProbe(device,cornerLayout?argv[2]:nullptr);
         if (!strcmp(argv[1], "ca-render-probe")) return nativeRendererProbe(device,width,height,argc==5);
         if (!strcmp(argv[1], "fence-test")) return fences(device);
+        if (!strcmp(argv[1], "fence-dependency-test")) return fenceDependencies(device);
         if (!strcmp(argv[1], "astc-test")) return astcTextures(device);
         if (!strcmp(argv[1], "gmem-test")) return gmemTest(device);
         if (!strcmp(argv[1], "gmem-policy-test")) return gmemTest(device,true);

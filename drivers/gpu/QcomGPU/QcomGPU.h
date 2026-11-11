@@ -13,6 +13,7 @@
 #include "QcomGPUBuffer.h"
 #include "GPUCacheMaintenance.h"
 #include <GPUNativeProtocol.h>
+#include <GPUNativeDependencies.h>
 #include <GPUNativeCompletion.h>
 #include <GPUDiagnostics.h>
 #include <GPUMetalTiming.h>
@@ -170,6 +171,8 @@ class QcomGPU : public IOGPU {
     bool fRingPipeline=false;
     bool fDeviceDependencies=false;
     UInt64 fDeviceDependencyJobs=0,fDeviceDependencySources=0;
+    bool fFenceDependencies=false;
+    UInt64 fFenceDependencyBarriers=0,fFenceDependencyGPUWaits=0;
     bool fCompactIndirectBuffers=false;
     bool fCompletionNotifications=false;
     bool fNativeSurfaceFences=false;
@@ -211,6 +214,9 @@ class QcomGPU : public IOGPU {
     bool finishJob(Job &, bool);
     bool synchronizeJobBuffers(const Job &,GPU::CacheMaintenance::Statistics &,bool stopOnFailure);
     bool deviceDependenciesBlocked(unsigned,Adreno::ExecutionToken *,unsigned &) const;
+    bool deviceOnlyJob(const Job &) const;
+    IOReturn retainNativeDependencies(QcomGPUNativeSubmission *,const GPU::Command *,unsigned);
+    IOReturn resolveNativeDependency(IOGPUDevice *,const GPU::Native::Dependencies::Reference &,QcomGPUNativeSubmission *&);
     bool cancelFailedSurfaceAccess();
     QcomGPUBuffer *acquireIndirectBuffer();
     void recycleIndirectBuffer(QcomGPUBuffer *&);
@@ -259,6 +265,8 @@ public:
     bool nativeAdmissionBlocked(bool indexed,bool framebuffer,const GPU::Native::AdmissionMemory &,bool cpuReadHazard);
     bool nativeCPUReadBlocked(const QcomGPUBuffer *,UInt32 ownUses=0) const;
     bool nativePipelinedAdmission() const {return fPipelinedAdmission;}
+    bool nativeFenceDependencies() const {return fFenceDependencies;}
+    IOReturn validateNativeDependencies(IOGPUDevice *,const GPU::Command *,unsigned);
     bool nativeFramebufferInplace(task_t) const;
     bool nativeFramebufferCompact() const {return fFramebufferFetchMode!=3;}
     bool nativeSubmissionReady() const;

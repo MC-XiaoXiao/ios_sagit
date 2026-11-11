@@ -6,7 +6,8 @@ namespace GPU { namespace MetalCapabilities {
 constexpr uint32_t Version=1,Selector=0x1007;
 enum : uint32_t {
     Ready=1,AddressSpaces=2,ImmutableBlit=4,MixedBatch=8,Pipeline=16,
-    Notifications=32,SurfaceFences=64,Diagnostics=128,ShaderCapture=256,Timing=512,GMEM=1024,TiledMemoryless=2048,ASTCLDR=4096
+    Notifications=32,SurfaceFences=64,Diagnostics=128,ShaderCapture=256,Timing=512,GMEM=1024,TiledMemoryless=2048,ASTCLDR=4096,
+    FenceDependencies=8192 // explicit native barrier contract; not shared-event hardware support
 };
 // One native-connection snapshot, independent of IORegistry property filtering.
 // All versions and limits describe this connection's actual kernel backend.

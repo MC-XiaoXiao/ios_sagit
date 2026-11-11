@@ -3,6 +3,7 @@
 #include <IOKitUser.h>
 #include <GPUUserProtocol.h>
 #include <GPUNativeProtocol.h>
+#include <GPUNativeDependencies.h>
 #include <GPUNativeCompletion.h>
 #include <GPUJITProtocol.h>
 #include <GPUDiagnostics.h>
@@ -30,6 +31,7 @@ public:
     kern_return_t newQueue(const char *, Native::QueueData &);
     kern_return_t deleteQueue(uint32_t);
     kern_return_t setQueuePriority(uint32_t, const Native::QueuePriority &, uint32_t &);
+    kern_return_t fenceDependencyStatistics(uint32_t, Native::Dependencies::Statistics &);
     kern_return_t newResource(uint64_t, Native::ResourceData &);
     kern_return_t importClientBuffer(void *, uint64_t, Native::ResourceData &);
     kern_return_t importSurface(uint32_t id, uint32_t plane, Native::ResourceData &);

@@ -92,6 +92,13 @@ kern_return_t NativeConnection::newQueue(const char *name, Native::QueueData &ou
 kern_return_t NativeConnection::deleteQueue(uint32_t id) {
     uint64_t in[] = {id}; return call(Native::DeleteQueue, in, 1, nullptr, 0, nullptr, 0);
 }
+kern_return_t NativeConnection::fenceDependencyStatistics(uint32_t id,Native::Dependencies::Statistics &out) {
+    if(!id)return BadArgument;
+    uint64_t input=id;Native::Dependencies::Statistics value;
+    auto status=call(Native::Dependencies::StatisticsSelector,&input,1,nullptr,0,&value,sizeof(value));
+    if(!status && (value.version!=1 || value.bytes!=sizeof(value) || value.gpuWaits>value.barriers))return Error;
+    if(!status)out=value;return status;
+}
 kern_return_t NativeConnection::setQueuePriority(uint32_t id,const Native::QueuePriority &priority,uint32_t &applied) {
     if(!port)return NotOpen;
     if(!id || !Native::validQueuePriority(priority))return BadArgument;
