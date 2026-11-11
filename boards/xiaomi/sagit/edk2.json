@@ -7,7 +7,7 @@
       "commit": "ace27110b9b9b6c591387d50cf748ec646402b4a",
       "patch": {
         "file": "tools/patches/edk2-sagit/source-snapshot.patch",
-        "sha256": "8eda6754f2d4a50126b1201a33e218609eeba933a79a85641e7112dacad06bc5",
+        "sha256": "1c64cab05931b6cdde25df5741c8f2219b04e4dd4e4b4c35519d3ca2bc94c897",
         "source_files": [
           "Config/sagit.conf",
           "Platforms/Msm8998FamilyPkg/Library/ArmPlatformLib/ArmPlatformLibMem.c",
@@ -36,8 +36,8 @@
           "Platforms/Msm8998FamilyPkg/Msm8998FamilyPkg.dec"
         ],
         "upgrade": {
-          "file": "tools/patches/edk2-sagit/0010-fastboot-rearm-receive.patch",
-          "sha256": "318e81e79271c3685e2002be63b3194136992eed3b2250f3d1bd70bf9a16e81d"
+          "file": "tools/patches/edk2-sagit/0011-fastboot-caller-receive-boundary.patch",
+          "sha256": "3d61682c2a46c84168c7dfd84dad5b4cc436452d589ca1553b03ea863e1358bd"
         }
       }
     },

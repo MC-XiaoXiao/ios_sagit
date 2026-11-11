@@ -1,0 +1,52 @@
+diff --git a/Platforms/Msm8998FamilyPkg/Drivers/QcomFastboot/QcomFastboot.c b/Platforms/Msm8998FamilyPkg/Drivers/QcomFastboot/QcomFastboot.c
+index 9cef960e1049581b4712e2dd8f2685c985084315..ebdd0fd06305e3c682d1d20ed7de4336d46aaa0d 100644
+--- a/Platforms/Msm8998FamilyPkg/Drivers/QcomFastboot/QcomFastboot.c
++++ b/Platforms/Msm8998FamilyPkg/Drivers/QcomFastboot/QcomFastboot.c
+@@ -21,7 +21,7 @@ STATIC EFI_GUID mUsbInitGuid = {0x1c0cffce,0xfc8d,0x4e44,{0x8c,0x78,0x9c,0x9e,0x
+ STATIC QCOM_USB *mUsb;
+ STATIC EFI_EVENT mTimer, mReceive;
+ STATIC VOID *mRx, *mTx;
+-STATIC BOOLEAN mRunning, mConnected, mRxPending, mTxDone;
++STATIC BOOLEAN mRunning, mConnected, mRxPending, mRxReady, mTxDone;
+ STATIC UINTN mDownloadRemaining;
+ STATIC LIST_ENTRY mPackets;
+ typedef struct { LIST_ENTRY Link; UINTN Size; VOID *Data; } PACKET;
+@@ -43,7 +43,7 @@ STATIC EFI_USB_STRING_DESCRIPTOR *mStrings[] = {(VOID *)mLanguage,(VOID *)mManuf
+ 
+ STATIC VOID QueueRx(VOID) {
+   UINTN Size=mDownloadRemaining ? MIN(mDownloadRemaining,RX_SIZE) : 64;
+-  if (mRunning && !mRxPending && !EFI_ERROR(mUsb->Send(1, Size, mRx))) mRxPending = TRUE;
++  if (mRunning && mConnected && mRxReady && !mRxPending && !EFI_ERROR(mUsb->Send(1, Size, mRx))) mRxPending = TRUE;
+ }
+ STATIC VOID Pump(VOID) {
+   UINT32 Event; UINTN Size; QCOM_USB_EVENT_DATA Data;
+@@ -82,7 +82,7 @@ STATIC VOID EFIAPI Tick(EFI_EVENT Event, VOID *Context) {
+   // Connection can precede endpoint configuration. Retry an unarmed RX even
+   // when no receive notification has fired; also recover cancelled requests.
+   // Keep one packet outstanding so the next DATA length is set before rearm.
+-  if (mRunning && mConnected && !mRxPending && IsListEmpty(&mPackets)) QueueRx();
++  if (mRunning && mConnected && mRxReady && !mRxPending && IsListEmpty(&mPackets)) QueueRx();
+ }
+ STATIC VOID EFIAPI Dummy(EFI_EVENT Event, VOID *Context) { }
+ STATIC EFI_STATUS ConnectPeripheral(VOID) {
+@@ -152,7 +152,7 @@ STATIC EFI_STATUS Start(EFI_EVENT Receive) {
+   if (EFI_ERROR(Status)) { mUsb->Stop(); return Status; }
+   Status = mUsb->Allocate(4096,&mTx);
+   if (EFI_ERROR(Status)) { mUsb->Free(mRx); mRx=NULL; mUsb->Stop(); return Status; }
+-  mRunning=TRUE; mConnected=FALSE; mRxPending=FALSE; mDownloadRemaining=0;
++  mRunning=TRUE; mConnected=FALSE; mRxPending=FALSE; mRxReady=TRUE; mDownloadRemaining=0;
+   Status=gBS->CreateEvent(EVT_TIMER|EVT_NOTIFY_SIGNAL,TPL_CALLBACK,Tick,NULL,&mTimer);
+   if (!EFI_ERROR(Status)) Status=gBS->SetTimer(mTimer,TimerPeriodic,10000);
+   return Status;
+@@ -188,7 +188,10 @@ STATIC EFI_STATUS Send(UINTN Size, CONST VOID *Buffer, EFI_EVENT *Fatal) {
+ }
+ STATIC EFI_STATUS Receive(UINTN *Size, VOID **Buffer) {
+   PACKET *Packet;
+-  if (IsListEmpty(&mPackets)) { QueueRx(); return EFI_NOT_READY; }
++  if (IsListEmpty(&mPackets)) { mRxReady=TRUE; QueueRx(); return EFI_NOT_READY; }
++  // The caller must interpret this packet (including DATA length) before a
++  // timer callback can arm the next RX. Receive(NOT_READY) releases the pause.
++  mRxReady=FALSE;
+   Packet=(PACKET *)GetFirstNode(&mPackets); RemoveEntryList(&Packet->Link);
+   *Size=Packet->Size; *Buffer=Packet->Data; FreePool(Packet);
+   return EFI_SUCCESS;
