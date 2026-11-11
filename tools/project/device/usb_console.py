@@ -89,7 +89,15 @@ def run_command(fd, command, receive, timeout=30.0, byte_delay=0.001):
     raise TimeoutError('USB command completion not received; execution state is unknown and the command was not retried')
 
 
-def main(argv=None):
+def cancel_readiness_input(fd, receive):
+    """Cancel only our previous incomplete boot probe, before sending another."""
+    os.write(fd, b'\x03')
+    deadline = time.monotonic() + 0.1
+    while time.monotonic() < deadline:
+        receive(fd, max(0, deadline - time.monotonic()))
+
+
+def main(argv=None, *, cancel_readiness=False):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--port', type=Path, help='explicit CDC tty; otherwise discover DeviceMux + ACM')
     parser.add_argument('--serial', help='native USB serial; also recover its unconfigured MI6 composite')
@@ -189,6 +197,9 @@ def main(argv=None):
                             if remaining <= 0:
                                 raise TimeoutError('USB command batch deadline expired')
                             return remaining
+                        if cancel_readiness:
+                            cancel_readiness_input(fd, receive)
+                            report['previous_readiness_input_cancelled'] = True
                         if run_command(fd, check, receive, command_timeout(), args.byte_delay):
                             raise RuntimeError('USB root Bash verification failed')
                         report['root_bash_verified'] = bool(args.require_bash)

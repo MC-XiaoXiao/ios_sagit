@@ -140,11 +140,15 @@ def main(argv=None) -> int:
                 attempt = args.output / f'readiness-{len(report["console_attempts"])}.json'
                 remaining = deadline - time.monotonic()
                 options = ['--output', str(console_log), '--report', str(attempt), '--require-bash',
-                           '--quiet', '--seconds', str(min(remaining, 12)), '--wait', str(min(remaining, 5))]
+                           '--quiet', '--seconds', str(min(remaining, 12)), '--wait', str(min(remaining, 5)),
+                           '--byte-delay', '0.01']
                 if args.console_serial:
                     options += ['--serial', args.console_serial]
                 try:
-                    ready = usb_console.main(options) == 0
+                    # No user command has been sent. Cancel only an incomplete
+                    # earlier readiness probe so its open quote cannot swallow
+                    # every later probe. Never do this in the command batch.
+                    ready = usb_console.main(options, cancel_readiness=bool(report['console_attempts'])) == 0
                 except InterruptedError:
                     raise
                 except (OSError, RuntimeError, TimeoutError) as error:
@@ -163,7 +167,8 @@ def main(argv=None) -> int:
                 if remaining <= 0:
                     raise TimeoutError('console deadline expired before user commands; none sent')
                 options = ['--output', str(console_log), '--report', str(args.output / 'console.json'),
-                           '--require-bash', '--quiet', '--seconds', str(remaining), '--wait', str(remaining)]
+                           '--require-bash', '--quiet', '--seconds', str(remaining), '--wait', str(remaining),
+                           '--byte-delay', '0.01']
                 if args.console_serial:
                     options += ['--serial', args.console_serial]
                 report['phase'] = 'commands-pending'
