@@ -1096,6 +1096,88 @@ static int fenceDependencies(id<MTLDevice> device,bool events=false) {
 - (NSDictionary *)qcomComputePrivateMemoryStatistics;
 @end
 
+@protocol QcomGraphicsPrivateMemoryDiagnostics
+- (NSDictionary *)qcomGraphicsPrivateMemoryStatistics;
+@end
+
+static int graphicsPrivateMemory(id<MTLDevice> device) {
+    NSError *error=nil;
+    NSString *source=@R"SHADER(
+#include <metal_stdlib>
+using namespace metal;
+vertex float4 private_vertex(uint i [[vertex_id]],constant uint &seed [[buffer(0)]]) {
+    uint values[128];
+    for(uint j=0;j<128;j++){values[j]=(j*1664525u)^seed^(i*1013904223u);}
+    uint k=(i*37u+seed)&127u;
+    uint expected=(k*1664525u)^seed^(i*1013904223u);
+    float x=i==1?3.0:-1.0;float y=i==2?3.0:-1.0;
+    if(values[k]!=expected){x=100.0;}
+    return float4(x,y,0.0,1.0);
+}
+fragment float4 private_fragment(float4 p [[position]],constant uint &seed [[buffer(0)]]) {
+    uint x=uint(p.x),y=uint(p.y);uint values[256];
+    for(uint j=0;j<256;j++){values[j]=(j*1664525u)^seed^(x*1013904223u)^(y*747796405u);}
+    uint k=(x*17u+y*19u+seed)&255u;uint v=values[k]+values[(k+93u)&255u];
+    return float4(float(v&255u)/255.0,float((v>>8)&255u)/255.0,float((v>>16)&255u)/255.0,1.0);
+}
+)SHADER";
+    auto library=[device newLibraryWithSource:source options:nil error:&error];
+    auto descriptor=[MTLRenderPipelineDescriptor new];descriptor.vertexFunction=[library newFunctionWithName:@"private_vertex"];
+    descriptor.fragmentFunction=[library newFunctionWithName:@"private_fragment"];descriptor.colorAttachments[0].pixelFormat=MTLPixelFormatRGBA8Unorm;
+    auto pipeline=library?[device newRenderPipelineStateWithDescriptor:descriptor error:&error]:nil;
+    if(!pipeline || ![pipeline respondsToSelector:@selector(qcomGraphicsPrivateMemoryStatistics)]) {
+        fprintf(stderr,"Graphics private memory setup: %s\n",error.localizedDescription.UTF8String);return 1;
+    }
+    auto stats=[(id<QcomGraphicsPrivateMemoryDiagnostics>)pipeline qcomGraphicsPrivateMemoryStatistics];
+    if([stats[@"vertex_per_fiber"] unsignedIntValue]!=512 || [stats[@"fragment_per_fiber"] unsignedIntValue]!=1024 ||
+        [stats[@"vertex_backing_bytes"] unsignedIntValue]!=2097152 || [stats[@"fragment_backing_bytes"] unsignedIntValue]!=4194304 ||
+        ![stats[@"separate_stage_banks"] boolValue])return 1;
+    MTLRenderPipelineDescriptor *multisampleDescriptor=[descriptor copy];multisampleDescriptor.rasterSampleCount=4;
+    auto multisamplePipeline=[device newRenderPipelineStateWithDescriptor:multisampleDescriptor error:&error];
+    if(!multisamplePipeline)return 1;
+    auto multisampleStats=[(id<QcomGraphicsPrivateMemoryDiagnostics>)multisamplePipeline qcomGraphicsPrivateMemoryStatistics];
+    if([multisampleStats[@"fragment_per_fiber"] unsignedIntValue]!=1024)return 1;
+    constexpr unsigned width=64,height=64,pitch=256,rounds=12;const unsigned guard=getpagesize(),bytes=pitch*height+guard*2;
+    auto backing=[device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+    auto td=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:width height:height mipmapped:NO];
+    td.storageMode=MTLStorageModeShared;td.usage=MTLTextureUsageRenderTarget;
+    auto target=[backing newTextureWithDescriptor:td offset:guard bytesPerRow:pitch];auto queue=[device newCommandQueue];
+    MTLTextureDescriptor *msaaDescriptor=[td copy];msaaDescriptor.textureType=MTLTextureType2DMultisample;
+    msaaDescriptor.sampleCount=4;msaaDescriptor.storageMode=MTLStorageModePrivate;
+    auto multisampleTarget=[device newTextureWithDescriptor:msaaDescriptor];
+    if(!backing.contents || !target || !multisampleTarget || !queue || ![device respondsToSelector:@selector(qcomSetGMEMEnabled:)])return 1;
+    auto control=(id<QcomBatchGMEMControl>)device;
+    struct Restore {id<QcomBatchGMEMControl> control;~Restore(){[control qcomSetGMEMAutomatic];}} restore{control};
+    unsigned gmemPasses=0;
+    for(unsigned round=0;round<rounds;++round) {@autoreleasepool {
+        const bool gmem=round>=4 && round<8,multisample=round>=8;if(![control qcomSetGMEMEnabled:gmem])return 1;
+        const auto before=[control qcomGMEMPasses];memset(backing.contents,0xa5,bytes);
+        const uint32_t seed=0x63970000u+round*0x137u;
+        auto pass=[MTLRenderPassDescriptor renderPassDescriptor];pass.colorAttachments[0].texture=multisample?multisampleTarget:target;
+        pass.colorAttachments[0].loadAction=MTLLoadActionClear;
+        pass.colorAttachments[0].storeAction=multisample?MTLStoreActionMultisampleResolve:MTLStoreActionStore;
+        if(multisample)pass.colorAttachments[0].resolveTexture=target;
+        pass.colorAttachments[0].clearColor=MTLClearColorMake(0,0,0,1);
+        auto commands=[queue commandBuffer];auto encoder=[commands renderCommandEncoderWithDescriptor:pass];if(!encoder)return 1;
+        [encoder setRenderPipelineState:multisample?multisamplePipeline:pipeline];[encoder setVertexBytes:&seed length:4 atIndex:0];[encoder setFragmentBytes:&seed length:4 atIndex:0];
+        [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];[encoder endEncoding];
+        if(!completed(commands))return 1;
+        const auto after=[control qcomGMEMPasses];if(after-before!=(gmem?1u:0u))return 1;if(gmem)++gmemPasses;
+        const auto *data=static_cast<const uint8_t *>(backing.contents);
+        for(unsigned at=0;at<bytes;++at) {
+            unsigned expected=0xa5;
+            if(at>=guard && at<guard+pitch*height) {
+                const uint32_t pixel=(at-guard)/4,x=pixel%width,y=pixel/width,k=(x*17u+y*19u+seed)&255u;
+                const uint32_t v=((k*1664525u)^seed^(x*1013904223u)^(y*747796405u))+((((k+93u)&255u)*1664525u)^seed^(x*1013904223u)^(y*747796405u));
+                const auto channel=(at-guard)%4;expected=channel==3?255:(v>>(channel*8))&255;
+                if(abs(int(data[at])-int(expected))<=1)continue;
+            } else if(data[at]==expected)continue;
+            fprintf(stderr,"Graphics private mismatch round=%u byte=%u actual=%u expected=%u\n",round,at,data[at],expected);return 1;
+        }
+    }}
+    printf("METAL_GRAPHICS_PRIVATE_MEMORY rounds=%u checked_pixels=%u vertex_per_fiber=512 fragment_per_fiber=1024 bypass_rounds=4 gmem_rounds=%u msaa4_rounds=4 separate_banks=pass full_guards=pass\n",rounds,rounds*width*height,gmemPasses);return 0;
+}
+
 static int privateMemory(id<MTLDevice> device) {
     NSError *error=nil;NSMutableString *source=[NSMutableString stringWithString:@"#include <metal_stdlib>\nusing namespace metal;\n"];
     const unsigned counts[]={128,256};
@@ -2676,8 +2758,8 @@ int main(int argc, char **argv) {
         }
         if(argc==5 && strcmp(argv[4],"iosurface"))return 64;
     }
-    if ((argc != 2 && !sized && !cornerLayout) || (strcmp(argv[1], "render-feedback-test") && strcmp(argv[1], "gmem-test") && strcmp(argv[1], "gmem-policy-test") && strcmp(argv[1], "clear-target-test") && strcmp(argv[1], "clear-tail-target-test") && strcmp(argv[1], "clear-test") && strcmp(argv[1], "word-window-test") && strcmp(argv[1], "readonly-feedback-test") && strcmp(argv[1], "astc-test") && strcmp(argv[1], "fluidity-assets") && strcmp(argv[1], "fluidity-test") && strcmp(argv[1], "rg32-test") && strcmp(argv[1], "uint-texture-test") && strcmp(argv[1], "air-nir-output-test") && strcmp(argv[1], "render-clear-test") && strcmp(argv[1], "info") && strcmp(argv[1], "cleanup-test") && strcmp(argv[1], "mixed-test") && strcmp(argv[1], "constant-window-test") && strcmp(argv[1], "shader-probe") && strcmp(argv[1], "shader-empty-probe") && strcmp(argv[1], "shader-store-probe") && strcmp(argv[1], "render-probe") && strcmp(argv[1], "ca-render-probe") && strcmp(argv[1], "ca-corner-probe") && strcmp(argv[1], "blit-test") && strcmp(argv[1], "fence-test") && strcmp(argv[1], "fence-dependency-test") && strcmp(argv[1], "local-event-dependency-test") && strcmp(argv[1], "private-memory-test") && strcmp(argv[1], "pipeline-test") && strcmp(argv[1], "air-test") && strcmp(argv[1], "jit-test") && strcmp(argv[1], "render-state-test") && strcmp(argv[1], "indexed-test") && strcmp(argv[1], "varying-test") && strcmp(argv[1], "depth-stencil-test") && strcmp(argv[1], "vertex-test") && strcmp(argv[1], "vertex-air-test") && strcmp(argv[1], "surface-test") && strcmp(argv[1], "direct-drawable-test") && strcmp(argv[1], "presentation-test") && strcmp(argv[1], "inline-test"))) {
-        fprintf(stderr, "usage: metalctl [--system] info|render-feedback-test|gmem-test|gmem-policy-test|clear-test|clear-target-test|clear-tail-target-test|word-window-test|readonly-feedback-test|astc-test|fluidity-assets|fluidity-test|rg32-test|uint-texture-test|air-nir-output-test|render-clear-test|cleanup-test|mixed-test|constant-window-test|shader-probe|shader-empty-probe|shader-store-probe|render-probe|ca-render-probe|ca-corner-probe|blit-test|fence-test|fence-dependency-test|local-event-dependency-test|private-memory-test|pipeline-test|air-test|jit-test|render-state-test|indexed-test|varying-test|depth-stencil-test|vertex-test|vertex-air-test|surface-test|direct-drawable-test|presentation-test|inline-test\n       metalctl [--system] ca-corner-probe [x,y,width,height,radius[,scale[,clipRadius[,borderWidth]]]]\n       metalctl [--system] ca-render-probe [width height [iosurface]]\n       metalctl [--system] render-state-test [width height]\n"); return 64;
+    if ((argc != 2 && !sized && !cornerLayout) || (strcmp(argv[1], "render-feedback-test") && strcmp(argv[1], "gmem-test") && strcmp(argv[1], "gmem-policy-test") && strcmp(argv[1], "clear-target-test") && strcmp(argv[1], "clear-tail-target-test") && strcmp(argv[1], "clear-test") && strcmp(argv[1], "word-window-test") && strcmp(argv[1], "readonly-feedback-test") && strcmp(argv[1], "astc-test") && strcmp(argv[1], "fluidity-assets") && strcmp(argv[1], "fluidity-test") && strcmp(argv[1], "rg32-test") && strcmp(argv[1], "uint-texture-test") && strcmp(argv[1], "air-nir-output-test") && strcmp(argv[1], "render-clear-test") && strcmp(argv[1], "info") && strcmp(argv[1], "cleanup-test") && strcmp(argv[1], "mixed-test") && strcmp(argv[1], "constant-window-test") && strcmp(argv[1], "shader-probe") && strcmp(argv[1], "shader-empty-probe") && strcmp(argv[1], "shader-store-probe") && strcmp(argv[1], "render-probe") && strcmp(argv[1], "ca-render-probe") && strcmp(argv[1], "ca-corner-probe") && strcmp(argv[1], "blit-test") && strcmp(argv[1], "fence-test") && strcmp(argv[1], "fence-dependency-test") && strcmp(argv[1], "local-event-dependency-test") && strcmp(argv[1], "graphics-private-memory-test") && strcmp(argv[1], "private-memory-test") && strcmp(argv[1], "pipeline-test") && strcmp(argv[1], "air-test") && strcmp(argv[1], "jit-test") && strcmp(argv[1], "render-state-test") && strcmp(argv[1], "indexed-test") && strcmp(argv[1], "varying-test") && strcmp(argv[1], "depth-stencil-test") && strcmp(argv[1], "vertex-test") && strcmp(argv[1], "vertex-air-test") && strcmp(argv[1], "surface-test") && strcmp(argv[1], "direct-drawable-test") && strcmp(argv[1], "presentation-test") && strcmp(argv[1], "inline-test"))) {
+        fprintf(stderr, "usage: metalctl [--system] info|render-feedback-test|gmem-test|gmem-policy-test|clear-test|clear-target-test|clear-tail-target-test|word-window-test|readonly-feedback-test|astc-test|fluidity-assets|fluidity-test|rg32-test|uint-texture-test|air-nir-output-test|render-clear-test|cleanup-test|mixed-test|constant-window-test|shader-probe|shader-empty-probe|shader-store-probe|render-probe|ca-render-probe|ca-corner-probe|blit-test|fence-test|fence-dependency-test|local-event-dependency-test|graphics-private-memory-test|private-memory-test|pipeline-test|air-test|jit-test|render-state-test|indexed-test|varying-test|depth-stencil-test|vertex-test|vertex-air-test|surface-test|direct-drawable-test|presentation-test|inline-test\n       metalctl [--system] ca-corner-probe [x,y,width,height,radius[,scale[,clipRadius[,borderWidth]]]]\n       metalctl [--system] ca-render-probe [width height [iosurface]]\n       metalctl [--system] render-state-test [width height]\n"); return 64;
     }
     @autoreleasepool {
         NSError *error = nil;
@@ -2726,6 +2808,7 @@ int main(int argc, char **argv) {
         if (!strcmp(argv[1], "fence-test")) return fences(device);
         if (!strcmp(argv[1], "fence-dependency-test")) return fenceDependencies(device);
         if (!strcmp(argv[1], "local-event-dependency-test")) return fenceDependencies(device,true);
+        if (!strcmp(argv[1], "graphics-private-memory-test")) return graphicsPrivateMemory(device);
         if (!strcmp(argv[1], "private-memory-test")) return privateMemory(device);
         if (!strcmp(argv[1], "astc-test")) return astcTextures(device);
         if (!strcmp(argv[1], "gmem-test")) return gmemTest(device);

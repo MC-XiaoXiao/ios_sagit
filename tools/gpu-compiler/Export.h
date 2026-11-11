@@ -43,7 +43,7 @@ static void qcom_export_program(struct ir3_shader_variant *v, const uint32_t *co
     const char *path = getenv("QCOM_IR3_OUTPUT");
     if (!path) return;
     const struct ir3_const_state *c = ir3_const_state(v);
-    if ((v->pvtmem_size && (v->type!=MESA_SHADER_COMPUTE || v->pvtmem_per_wave || v->pvtmem_size>QGPU_MAX_PRIVATE_BYTES || (v->pvtmem_size&511))) || v->shared_size>QGPU_MAX_THREADGROUP_BYTES || v->constant_data_size || c->num_ubos ||
+    if ((v->pvtmem_size && (v->pvtmem_per_wave || v->pvtmem_size>QGPU_MAX_PRIVATE_BYTES || (v->pvtmem_size&511))) || v->shared_size>QGPU_MAX_THREADGROUP_BYTES || v->constant_data_size || c->num_ubos ||
         v->info.size > QGPU_MAX_CODE_WORDS*4 || v->instrlen > QGPU_MAX_INSTRUCTION_UNITS || v->constlen > 128 ||
         v->num_samp > (v->type==MESA_SHADER_COMPUTE?QGPU_STAGE_TEXTURE_COUNT:QGPU_GRAPHICS_TEXTURE_COUNT) || !qgpu_export_interface(v,&qcom_interface))
         errx(1, "shader exceeds A540 profile (code=%u bytes, instrlen=%u, constants=%u, private=%u, shared=%u, data=%u, UBOs=%u)",

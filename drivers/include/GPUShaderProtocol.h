@@ -300,7 +300,7 @@ struct Program {
     uint32_t textureBindings; // Zero is identity; otherwise eight logical-index nibbles.
     uint32_t constantWindowCount;
     QGPUConstantWindow constantWindows[QGPU_MAX_CONSTANT_WINDOWS];
-    uint32_t privateBytes; // per physical fiber; compute only, not threadgroup memory
+    uint32_t privateBytes; // per physical fiber and shader stage; not threadgroup memory
     const uint32_t *code, *immediates;
     const char *name;
     const Program *msaa;

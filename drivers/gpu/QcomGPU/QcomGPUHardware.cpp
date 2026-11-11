@@ -154,6 +154,7 @@ bool QcomGPU::publishHardwareState()
     setProperty("IOGPUNativeFenceDependencyVersion",fFenceDependencies?1:0,32);
     setProperty("IOGPUNativeLocalEventDependencyVersion",fLocalEventDependencies?1:0,32);
     setProperty("IOGPUNativeComputePrivateMemoryVersion",1,32);
+    setProperty("IOGPUNativeGraphicsPrivateMemoryVersion",1,32);
     setProperty("IOGPUNativeCompletionNotificationVersion",fCompletionNotifications?1:0,32);
     setProperty("IOGPUNativeSurfaceFenceVersion",fNativeSurfaceFences?1:0,32);
     publishStatistics();

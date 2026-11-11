@@ -29,6 +29,14 @@ static_assert(Adreno::IBDwords == GPU::Blit::IBDwords, "Metal blit PM4 budget mu
 static_assert(uint64_t(Adreno::MaxIndirectBuffers)*Adreno::IBDwords*4<=GPU::Native::FramebufferIndirectLimit,
     "a complete maximum-size IB chain must fit the pre-Family admission budget");
 
+static bool nativePrivateMemory(const GPU::Shader::Program *program,GPU::PrivateMemory::Request &request) {
+    if(!program)return false;
+    const GPU::Shader::Program *variants[]={program,program->msaa,program->constantWindow,
+        program->msaa?program->msaa->constantWindow:nullptr};
+    for(const auto *p:variants)if(p && (p->stage!=program->stage || !request.include(p->stage,p->privateBytes)))return false;
+    return true;
+}
+
 static bool nativeCPUParameterBinding(const GPU::Shader::Program *program,unsigned &slot,unsigned &bytes) {
     if(!program || program!=GPUPrograms::lookup(program->id))return false;
     const bool words=!strcmp(program->name,"blit_copy_words") || !strcmp(program->name,"blit_fill_words");
@@ -1008,12 +1016,15 @@ public:
                             GPU::Native::commandOffset(h->responsibleTaskCount),sizeof(GPU::RenderPass::Description))):nullptr;
                     framebuffer|=pass!=nullptr;
                     if(pass && (!GPU::RenderPass::valid(*pass) || pass->registry!=GPUPrograms::Registry))planValid=false;
+                    GPU::PrivateMemory::Request privateRequest;
                     if(batch) {for(UInt32 i=0;i<h->count;++i)if(commands[i].opcode==GPU::ShaderDraw) {
                         const auto *draw=static_cast<const GPU::Shader::Draw *>(copy->getBytesNoCopy(commands[i].offset,sizeof(GPU::Shader::Draw)));
                         indexed|=draw->indexSize!=0;
                         if(pass && !GPU::RenderPass::drawMatches(*pass,*draw))planValid=false;
                         auto *program=draw->fragment<GPU::JIT::FirstID?GPUPrograms::lookup(draw->fragment):lookupProgram(draw->fragment);
                         if(program)framebuffer|=GPU::Shader::rasterProgram(*program,draw->rasterSamples).framebufferMask!=0;
+                        const auto *vertex=draw->vertex<GPU::JIT::FirstID?GPUPrograms::lookup(draw->vertex):lookupProgram(draw->vertex);
+                        if(!nativePrivateMemory(vertex,privateRequest) || !nativePrivateMemory(program,privateRequest))planValid=false;
                         if(pipelined) {
                             Adreno::FramebufferStorage storage;
                             if(pass) {
@@ -1030,23 +1041,21 @@ public:
                             }
                         }
                     } else if(pass)planValid=false;
-                    else if(pipelined && commands[i].opcode==GPU::ShaderDispatch) {
+                    else if(commands[i].opcode==GPU::ShaderDispatch) {
                         const auto *dispatch=static_cast<const GPU::Shader::Dispatch *>(copy->getBytesNoCopy(commands[i].offset,sizeof(GPU::Shader::Dispatch)));
                         const auto *program=GPUPrograms::lookup(dispatch->program);unsigned slot=0,bytes=0;
                         const auto *privateProgram=dispatch->program<GPU::JIT::FirstID?program:lookupProgram(dispatch->program);
-                        GPU::PrivateMemory::Plan privateMemory;
-                        if(privateProgram && !GPU::PrivateMemory::plan(privateProgram->stage,privateProgram->privateBytes,privateMemory))planValid=false;
-                        if(privateMemory.bytes>request.privateBytes)request.privateBytes=privateMemory.bytes;
-                        if(nativeCPUParameterBinding(program,slot,bytes)) {
+                        if(!nativePrivateMemory(privateProgram,privateRequest))planValid=false;
+                        if(pipelined && nativeCPUParameterBinding(program,slot,bytes)) {
                             const auto &parameters=dispatch->buffers[slot];
                             if(parameters.bytes<bytes || !cpuRead(parameters.resource,parameters.offset,bytes))planValid=false;
                         }
                     }}
+                    if(batch)request.privateBytes=privateRequest.bytes();
                     if(batch && pipelined) {
                         if(request.privateBytes) {
-                            GPU::PrivateMemory::Layout privateStorage;
-                            const auto perFiber=uint32_t(request.privateBytes/(GPU::PrivateMemory::FibersPerSP*GPU::PrivateMemory::SPCores));
-                            if(request.snapshotBytes>GPU::MaxBufferBytes || !GPU::PrivateMemory::append(uint32_t(request.snapshotBytes),perFiber,privateStorage))planValid=false;
+                            GPU::PrivateMemory::JobLayout privateStorage;
+                            if(request.snapshotBytes>GPU::MaxBufferBytes || !GPU::PrivateMemory::layout(uint32_t(request.snapshotBytes),privateRequest,privateStorage))planValid=false;
                             else if(framebuffer || pass)request.snapshotBytes=privateStorage.total;
                         }
                         request.indexBytes=GPU::Native::indexSnapshotAllocation(request.indexBytes);
@@ -1169,7 +1178,10 @@ bool QcomGPU::nativeAdmissionBlocked(bool indexed,bool framebuffer,const GPU::Na
     // the Family so a continuous asynchronous stream can drain naturally.
     const bool epochDrain=events && events->needsRebase() && (fJobCount || fNativeCalls);
     const GPU::Native::AdmissionMemory live{fFramebufferSnapshotBytes,fFramebufferIBBytes,fIndexSnapshotBytes,fPrivateMemoryBytes};
-    const bool blocked=epochDrain || (fPipelinedAdmission?GPU::Native::pipelinedAdmissionBlocked(fJobCount,cpuReadHazard,request,live):
+    // Private banks are an independent global budget in every submit mode.
+    // Defer before Family token reservation, including gpu-pipe=0.
+    const bool blocked=epochDrain || !GPU::Native::admissionFits(live.privateBytes,request.privateBytes,GPU::PrivateMemory::LiveLimit) ||
+        (fPipelinedAdmission?GPU::Native::pipelinedAdmissionBlocked(fJobCount,cpuReadHazard,request,live):
         GPU::Native::admissionBlocked(fJobCount,indexed,framebuffer,fFramebufferSnapshotBytes,fFramebufferIBBytes));
     if(blocked) {
         GPU::Diagnostics::add(fNativeBackpressure);
@@ -1904,15 +1916,19 @@ IOReturn QcomGPU::submitNative(QcomGPUCommandQueue *queue, IOGPUDevice *device,
             }
         }
     }
-    UInt32 privatePerFiber=0;GPU::PrivateMemory::Layout privateStorage;
-    for(UInt32 i=0;result==kIOReturnSuccess && i<header.count;++i)if(commands[i].opcode==GPU::ShaderDispatch) {
-        const auto &d=*reinterpret_cast<const GPU::Shader::Dispatch *>(bytes+commands[i].offset);
-        const auto *program=lookupProgram(d.program);GPU::PrivateMemory::Plan privateMemory;
-        if(!program || !GPU::PrivateMemory::plan(program->stage,program->privateBytes,privateMemory))result=kIOReturnBadArgument;
-        else if(program->privateBytes>privatePerFiber)privatePerFiber=program->privateBytes;
+    GPU::PrivateMemory::Request privateRequest;GPU::PrivateMemory::JobLayout privateStorage;
+    for(UInt32 i=0;result==kIOReturnSuccess && i<header.count;++i) {
+        if(commands[i].opcode==GPU::ShaderDispatch) {
+            const auto &d=*reinterpret_cast<const GPU::Shader::Dispatch *>(bytes+commands[i].offset);
+            if(!nativePrivateMemory(lookupProgram(d.program),privateRequest))result=kIOReturnBadArgument;
+        } else if(commands[i].opcode==GPU::ShaderDraw) {
+            const auto &d=*reinterpret_cast<const GPU::Shader::Draw *>(bytes+commands[i].offset);
+            if(!nativePrivateMemory(lookupProgram(d.vertex),privateRequest) ||
+                !nativePrivateMemory(lookupProgram(d.fragment),privateRequest))result=kIOReturnBadArgument;
+        }
     }
-    if(result==kIOReturnSuccess && privatePerFiber) {
-        if(!GPU::PrivateMemory::append(scratchBytes,privatePerFiber,privateStorage))result=kIOReturnBadArgument;
+    if(result==kIOReturnSuccess && privateRequest.bytes()) {
+        if(!GPU::PrivateMemory::layout(scratchBytes,privateRequest,privateStorage))result=kIOReturnBadArgument;
         else {fullScratchBytes+=privateStorage.total-scratchBytes;scratchBytes=privateStorage.total;}
     }
     if(result==kIOReturnSuccess && indexBytes) {
@@ -1973,8 +1989,10 @@ IOReturn QcomGPU::submitNative(QcomGPUCommandQueue *queue, IOGPUDevice *device,
     auto &pipeline=*new(const_cast<void *>(snapshot.encoding->getBytesNoCopy())) Adreno::PipelineEncoder(
         encoder,ibAddress,job.scratch?job.scratch->address:0,
         job.scratch?UInt32(job.scratch->length):GPU::PageBytes,fDirectShaderUploads);
-    if(result==kIOReturnSuccess && privateStorage.bytes)
-        pipeline.setComputePrivateMemory(job.scratch->address+privateStorage.offset,privateStorage.bytes);
+    if(result==kIOReturnSuccess && privateStorage.bytes)for(unsigned stage=0;stage<3;++stage) {
+        const auto &bank=privateStorage.stages[stage];
+        if(bank.bytes)pipeline.setPrivateMemory(stage,job.scratch->address+bank.offset,bank.bytes);
+    }
     pipeline.selectColorCounters(fShaderCounters.version==GPU::ShaderCounters::ColorLayout);
     if(renderPass)pipeline.renderInGMEM(encodingBindings.gmem);
     pipeline.enableFramebuffer2D(fFramebuffer2DMode==2 || (fFramebuffer2DMode==1 && !ticket->compositor &&
