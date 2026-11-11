@@ -20,11 +20,11 @@ inline bool overlaps(uint32_t a,uint32_t n,uint32_t b,uint32_t m) {
 template<class P> inline bool valid(const P &p,uint32_t prefix) {
     const auto &a=p.aux;
     if(p.constlen>128 || a.bytes>QGPU_MAX_AUX_BYTES || (a.bytes&3) ||
-        a.rangeCount>QGPU_MAX_AUX_RANGES || a.pointerCount>2)return false;
-    if(!a.bytes && (a.pointerBase || a.pointerCount || a.constantIndex || a.rangeCount))return false;
+        a.rangeCount>QGPU_MAX_AUX_RANGES || a.pointerCount>(p.ubo.mask?9u:2u))return false;
+    if(!a.bytes && (a.constantIndex || a.rangeCount || (!p.ubo.mask && (a.pointerBase || a.pointerCount))))return false;
     if(!a.pointerCount && (a.pointerBase || a.constantIndex))return false;
-    const uint32_t table=a.pointerCount?4:0,limit=p.constlen*4;
-    if(a.pointerCount && (!a.bytes || a.constantIndex>=a.pointerCount || (a.pointerBase&3) ||
+    const uint32_t table=((a.pointerCount+1)&~1u)*2,limit=p.constlen*4;
+    if(a.pointerCount && ((!a.bytes && !p.ubo.mask) || (a.bytes && a.constantIndex>=a.pointerCount) || (a.pointerBase&3) ||
         a.pointerBase>limit || table>limit-a.pointerBase || a.pointerBase<prefix ||
         overlaps(a.pointerBase,table,p.driverBase,p.driverCount) ||
         overlaps(a.pointerBase,table,p.immediateBase,p.immediateCount)))return false;
@@ -41,6 +41,21 @@ template<class P> inline bool valid(const P &p,uint32_t prefix) {
             overlaps(r.destination,r.words,a.pointerBase,table))return false;
         for(unsigned j=0;j<i;++j)
             if(overlaps(r.destination,r.words,a.ranges[j].destination,a.ranges[j].words))return false;
+    }
+    if(p.ubo.rangeCount>8 || p.ubo.rangeCount+a.rangeCount>8)return false;
+    for(unsigned i=0;i<p.ubo.rangeCount;++i) {
+        const auto &r=p.ubo.ranges[i];
+        if(overlaps(r.destination,r.words,p.driverBase,p.driverCount) ||
+            overlaps(r.destination,r.words,p.immediateBase,p.immediateCount) ||
+            overlaps(r.destination,r.words,a.pointerBase,table))return false;
+        for(unsigned j=0;j<a.rangeCount;++j)
+            if(overlaps(r.destination,r.words,a.ranges[j].destination,a.ranges[j].words))return false;
+        for(unsigned j=0;j<i;++j)
+            if(overlaps(r.destination,r.words,p.ubo.ranges[j].destination,p.ubo.ranges[j].words))return false;
+    }
+    if(a.pointerCount && p.ubo.mask) {
+        const auto count=32u-unsigned(__builtin_clz(p.ubo.mask));
+        if(count>a.pointerCount || (a.bytes && a.constantIndex<count))return false;
     }
     return !a.bytes || a.pointerCount || a.rangeCount;
 }

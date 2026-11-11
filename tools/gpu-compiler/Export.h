@@ -138,6 +138,10 @@ static void qcom_export_program(struct ir3_shader_variant *v, const uint32_t *co
         aux->bytes,aux->pointerBase,aux->pointerCount,aux->constantIndex,aux->rangeCount);
     for(unsigned i=0;i<QGPU_MAX_AUX_RANGES;++i)fprintf(out,"%s{\"source\":%u,\"destination\":%u,\"words\":%u}",
         i?",":"",aux->ranges[i].source,aux->ranges[i].destination,aux->ranges[i].words);
+    const QGPUUniformConstants *u=&qcom_interface.ubo;
+    fprintf(out, "]},\"ubo\":{\"mask\":%u,\"flagBase\":%u,\"rangeCount\":%u,\"ranges\":[",u->mask,u->flagBase,u->rangeCount);
+    for(unsigned i=0;i<QGPU_MAX_UNIFORM_RANGES;++i)fprintf(out,"%s{\"buffer\":%u,\"source\":%u,\"destination\":%u,\"words\":%u}",
+        i?",":"",u->ranges[i].buffer,u->ranges[i].source,u->ranges[i].destination,u->ranges[i].words);
     fprintf(out, "]}},\"code\":[");
 #undef FIELD
     const uint32_t isaBytes=v->constant_data_size?v->info.constant_data_offset:v->info.size;

@@ -283,6 +283,8 @@ __attribute__((visibility("default")))
 - (instancetype)initWithService:(uint32_t)service error:(NSError **)error;
 - (void)reportMetalFailure:(GPU::Diagnostics::MetalStage)stage error:(NSError *)error;
 - (BOOL)qcomMetalDiagnosticsEnabled;
+- (BOOL)qcomSetUniformBuffersEnabled:(BOOL)enabled;
+- (NSDictionary *)qcomUniformBufferStatistics;
 - (BOOL)qcomRenderClearEnabled;
 - (BOOL)qcomSetRenderClearEnabled:(BOOL)enabled;
 - (void)reportMetalTiming:(const GPU::MetalTiming::Record &)record;
@@ -1514,6 +1516,18 @@ QcomMTLLibrary *compileLibrary(QcomMTLDevice *device, NSData *data, BOOL msl, NS
 }
 + (Protocol *)metalProtocol { return @protocol(MTLDevice); }
 - (BOOL)qcomMetalDiagnosticsEnabled {return _metalDiagnosticsEnabled;}
+- (BOOL)qcomSetUniformBuffersEnabled:(BOOL)enabled {
+    if(!_metalDiagnosticsEnabled)return NO;
+    [_transportLock lock];const auto status=_connection.uniformBufferPolicy(enabled);[_transportLock unlock];
+    return status==KERN_SUCCESS;
+}
+- (NSDictionary *)qcomUniformBufferStatistics {
+    if(!_metalDiagnosticsEnabled)return nil;
+    GPU::UniformBuffers::Statistics value;
+    [_transportLock lock];const auto status=_connection.uniformBufferStatistics(value);[_transportLock unlock];
+    if(status)return nil;
+    return @{@"bindings":@(value.bindings),@"fallbacks":@(value.fallbacks),@"ranges":@(value.ranges),@"staged_bytes":@(value.stagedBytes)};
+}
 - (BOOL)qcomRenderClearEnabled {return __atomic_load_n(&_renderClearEnabled,__ATOMIC_RELAXED);}
 - (BOOL)qcomSetRenderClearEnabled:(BOOL)enabled {
     if(!_metalDiagnosticsEnabled)return NO;
@@ -3568,6 +3582,12 @@ static bool visibleTableMatches(QcomMTLBuffer *buffer,QcomMTLFunction *function)
     QcomMTLDevice *owner=(QcomMTLDevice *)self.device;if(!owner->_metalDiagnosticsEnabled)return nil;
     const auto &a=_function->_program->aux;
     return @{@"bytes":@(a.bytes),@"pointers":@(a.pointerCount),@"ranges":@(a.rangeCount)};
+}
+- (NSDictionary *)qcomUniformBufferLayout {
+    QcomMTLDevice *owner=(QcomMTLDevice *)self.device;if(!owner->_metalDiagnosticsEnabled)return nil;
+    const auto &p=*_function->_program;
+    return @{@"mask":@(p.ubo.mask),@"ranges":@(p.ubo.rangeCount),@"pointers":@(p.aux.pointerCount),
+        @"registers":@(p.fullRegs),@"code_words":@(p.codeWords),@"constant_vec4":@(p.constlen)};
 }
 - (NSDictionary *)qcomComputePrivateMemoryStatistics {
     QcomMTLDevice *owner=(QcomMTLDevice *)self.device;if(!owner->_metalDiagnosticsEnabled)return nil;

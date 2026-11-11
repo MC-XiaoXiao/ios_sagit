@@ -352,6 +352,10 @@ void QcomGPU::publishStatistics()
     setProperty("GPUPrivateMemoryLiveBytes",fPrivateMemoryBytes,64);
     setProperty("GPUPrivateMemoryJobs",fPrivateMemoryJobs,64);
     setProperty("GPUPrivateMemorySubmittedBytes",fPrivateMemorySubmittedBytes,64);
+    setProperty("GPUUniformBufferSubmittedBindings",fUniformBindings,64);
+    setProperty("GPUUniformBufferSubmittedFallbacks",fUniformFallbacks,64);
+    setProperty("GPUUniformBufferSubmittedRanges",fUniformRanges,64);
+    setProperty("GPUUniformBufferSubmittedStagedBytes",fUniformStagedBytes,64);
     GPU::Native::Memory::Snapshot memory;
     memory.limits=nativeMemoryLimits();memory.native=fNativeMemoryUsage;
     memory.flags=fNativeAccountingFault?1:0;
@@ -1474,6 +1478,11 @@ bool QcomGPU::dispatchNextJob(QcomGPUNativeSubmission *selected)
         }
         job.hardwarePhases=phaseVA!=0;
         if(job.privateBytes){++fPrivateMemoryJobs;GPU::Diagnostics::add(fPrivateMemorySubmittedBytes,job.privateBytes);}
+        GPU::Diagnostics::add(fUniformBindings,job.uniformBindings);
+        GPU::Diagnostics::add(fUniformFallbacks,job.uniformFallbacks);
+        GPU::Diagnostics::add(fUniformRanges,job.uniformRanges);
+        GPU::Diagnostics::add(fUniformStagedBytes,job.uniformStagedBytes);
+        if(job.native)recordNativeUniformStatistics(job);
         if(dependencyCount){++fDeviceDependencyJobs;fDeviceDependencySources+=dependencyCount;}
         if(job.native && job.native->dependencyBarrier){
             ++fFenceDependencyBarriers;if(dependencyCount)++fFenceDependencyGPUWaits;

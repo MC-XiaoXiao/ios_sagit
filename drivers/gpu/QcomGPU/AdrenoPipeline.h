@@ -4,6 +4,7 @@
 #pragma once
 #include "AdrenoSubmit.h"
 #include "AdrenoConstantWindow.h"
+#include "AdrenoUniformBuffers.h"
 #include "AdrenoGMEM.h"
 #include <GPUShaderProtocol.h>
 #include <GPUShaderCounters.h>
@@ -18,7 +19,12 @@ static_assert(GPU::OperationActivity::ScratchOffset+GPU::OperationActivity::Comm
     ConstantWindowScratch+QGPU_MAX_CONSTANT_WINDOWS*QGPU_CONSTANT_WINDOW_BYTES<=GMEMOrigin &&
     GMEMOrigin+64<=GPU::PageBytes,"private progress, counter, constant and tile-origin banks must not overlap");
 // All addresses here were resolved and retained by the native device namespace.
-struct ShaderBuffers { uint64_t addresses[QGPU_GRAPHICS_BUFFER_COUNT]; uint32_t bytes[QGPU_GRAPHICS_BUFFER_COUNT]; };
+struct ShaderBuffers {
+    uint64_t addresses[QGPU_GRAPHICS_BUFFER_COUNT];
+    uint32_t bytes[QGPU_GRAPHICS_BUFFER_COUNT];
+    // Only native physical-backing admission may enable a binding.
+    uint32_t uniformAllowed[3]{};
+};
 struct GraphicsTextures { uint64_t fragment[QGPU_STAGE_TEXTURE_COUNT]={},vertex[QGPU_STAGE_TEXTURE_COUNT]={}; };
 // Native admission has already reconstructed and frozen the builtin fill
 // parameters. Use integer render formats so every pattern bit is preserved.
@@ -197,8 +203,10 @@ class PipelineEncoder {
         ShaderBuffers copyBindings;
         Framebuffer2DRegion rectangles[Framebuffer2DRegionCount];
         uint32_t vertexParams[40],fragmentParams[4];
-        uint32_t vertexMemory[QGPU_MEMORY_CONSTANT_WORDS],fragmentMemory[QGPU_MAX_MEMORY_CONSTANT_WORDS];
+        uint32_t computeMemory[QGPU_MAX_STORAGE_CONSTANT_WORDS],vertexMemory[QGPU_MAX_STORAGE_CONSTANT_WORDS],fragmentMemory[QGPU_MAX_STORAGE_CONSTANT_WORDS];
         ConstantWindowPlan constantWindowPlans[QGPU_MAX_CONSTANT_WINDOWS];
+        UniformRangePlan uniformPlans[3][QGPU_MAX_UNIFORM_RANGES];
+        uint32_t uniformZero[32]{};
         uint32_t constantWindowMask;
         RasterCache rasterCache;
     } workspace;
@@ -206,6 +214,8 @@ class PipelineEncoder {
     uint64_t ib,completionScratch,borderAddress=0,snapshotBytes=0,snapshotPrimitives=0,snapshot2DBytes=0,snapshotUncroppedBytes=0,inplacePrimitives=0;
     uint32_t scratchBytes,flushSequence=0;
     uint64_t privateAddresses[3]{};uint32_t privateCapacities[3]{};
+    uint64_t uniformAddresses[3]{};uint32_t uniformCapacities[3]{},uniformMasks[3]{};
+    uint32_t uniformRangeCounts[3]{},uniformStagedBytes[3]{};
     // The encoded stream has a CACHE_FLUSH_TS plus timestamp wait since its
     // last shader memory write. This plans GPU ordering, not CPU-observed
     // completion. Read-only draws preserve it; color/depth and CP stores keep
@@ -455,7 +465,50 @@ class PipelineEncoder {
         if(cached && status==GPU::Result::Success)cached->auxAddress=address;
         return address;
     }
-    void constants(const GPU::Shader::Program &program, const uint32_t *driver, uint32_t driverWords,const uint32_t *threadgroup=nullptr) {
+    void prepareUniforms(const GPU::Shader::Program &program,const ShaderBuffers &bindings) {
+        const unsigned stage=program.stage;
+        uniformMasks[stage]=program.ubo.mask&bindings.uniformAllowed[stage];
+        uniformRangeCounts[stage]=uniformStagedBytes[stage]=0;
+        auto &plans=workspace.uniformPlans[stage];
+        uint32_t words=0,rangeMask=0;
+        for(unsigned i=0;i<program.ubo.rangeCount;++i) {
+            const auto bit=1u<<program.ubo.ranges[i].buffer;rangeMask|=bit;
+            if(!planUniformRange(program,i,bindings,uniformMasks[stage],uniformAddresses[stage],uniformCapacities[stage],plans[i])) {
+                // Optional promotion must preserve the original guarded SSBO.
+                uniformMasks[stage]&=~bit;plans[i]={};continue;
+            }
+            if(plans[i].active) {
+                words+=4;
+                if(plans[i].destination){words+=plans[i].clearBytes/4+3+plans[i].bytes/4*6;}
+            }
+        }
+        // Leave space for the remaining fixed state, both auxiliary uploads
+        // and the two complete constant files. An IB retry may re-enable it.
+        const auto point=e.checkpoint();
+        const auto remaining=point.count<=point.capacity && point.reserved<=point.capacity-point.count?point.capacity-point.count-point.reserved:0;
+        if(words && (remaining<8192 || words>remaining-8192))uniformMasks[stage]&=~rangeMask;
+        bool active=false,copied=false;
+        for(unsigned i=0;i<program.ubo.rangeCount;++i) {
+            auto &plan=plans[i];
+            if(!(uniformMasks[stage]&(1u<<program.ubo.ranges[i].buffer))){plan={};continue;}
+            active|=plan.active;
+        }
+        if(!active)return;
+        // CP reads happen after the producer's real GPU publication and before
+        // this operation's HLSQ allocation update. No CPU source-byte reads.
+        if(!shaderMemoryPublished)flush(4,2);
+        p(0x12,nullptr,0);idle();
+        for(unsigned i=0;i<program.ubo.rangeCount && status==GPU::Result::Success;++i) {
+            const auto &plan=plans[i];if(!plan.active)continue;
+            ++uniformRangeCounts[stage];
+            if(!plan.destination)continue;
+            status=e.fill(plan.destination,plan.clearBytes,0);
+            if(plan.bytes && status==GPU::Result::Success)status=e.copy(plan.source,plan.destination,plan.bytes);
+            uniformStagedBytes[stage]+=plan.clearBytes;copied=true;
+        }
+        if(copied && status==GPU::Result::Success)status=e.barrier();
+    }
+    void constants(const GPU::Shader::Program &program, const uint32_t *driver, uint32_t driverWords,const uint32_t *threadgroup=nullptr,const ShaderBuffers *bindings=nullptr) {
         uint32_t values[515] = {}; uint32_t n = program.constlen*4;
         if (n > 512 || (program.immediateCount && program.immediateBase+program.immediateCount > n) ||
             (program.driverCount && (program.driverBase+program.driverCount > n || program.driverCount > driverWords))) {
@@ -463,12 +516,14 @@ class PipelineEncoder {
         }
         uint32_t prefix=GPU::Shader::memoryConstantWords(program);
         if (prefix && (!threadgroup || n<prefix)) {status=GPU::Result::Invalid;return;}
-        if(!GPU::AuxConstants::valid(program,prefix) || (program.aux.bytes && !program.auxData)) {
+        if(!GPU::AuxConstants::valid(program,prefix) || (program.aux.bytes && !program.auxData) ||
+            (program.ubo.mask && !bindings)) {
             status=GPU::Result::Invalid;return;
         }
         if (!n) return;
         values[0] = (block(program)<<18) | (program.constlen<<22); values[1] = 1; // direct constants
         for (uint32_t i=0;i<prefix;++i) values[3+i]=threadgroup[i];
+        if(program.ubo.mask)values[3+program.ubo.flagBase]=uniformMasks[program.stage];
         for (uint32_t i=0;i<program.immediateCount;++i) values[3+program.immediateBase+i] = program.immediates[i];
         for (uint32_t i=0;i<program.driverCount;++i) values[3+program.driverBase+i] = driver[i];
         for(unsigned j=0;j<program.aux.rangeCount;++j) {
@@ -476,14 +531,28 @@ class PipelineEncoder {
             for(unsigned i=0;i<range.words;++i)values[3+range.destination+i]=program.auxData[range.source+i];
         }
         if(program.aux.pointerCount) {
-            const auto address=auxiliaryAddress(program);
-            if(status!=GPU::Result::Success)return;
-            const auto at=3+program.aux.pointerBase+2*program.aux.constantIndex;
-            values[at]=uint32_t(address);values[at+1]=uint32_t(address>>32);
-            // Other entries are unused GL default-uniform holes, proven by
-            // the compiler before its own constant UBO is introduced.
+            if(program.ubo.mask) {
+                uint64_t zero=0;
+                for(unsigned i=0;i<8;++i)if(program.ubo.mask&(1u<<i)) {
+                    if(bindings->bytes[uniformPhysicalSlot(program.stage,i)]<4 && !zero) {
+                        zero=upload(workspace.uniformZero,32);
+                    }
+                    uint64_t address=0;
+                    if(!uniformPointer(program,i,*bindings,zero,address)){status=GPU::Result::Invalid;return;}
+                    const auto at=3+program.aux.pointerBase+i*2;
+                    values[at]=uint32_t(address);values[at+1]=uint32_t(address>>32);
+                }
+            }
+            if(program.aux.bytes) {
+                const auto address=auxiliaryAddress(program);
+                if(status!=GPU::Result::Success)return;
+                const auto at=3+program.aux.pointerBase+2*program.aux.constantIndex;
+                values[at]=uint32_t(address);values[at+1]=uint32_t(address>>32);
+            }
         }
         p(0x30,values,n+3);
+        for(unsigned i=0;i<program.ubo.rangeCount;++i)
+            if(workspace.uniformPlans[program.stage][i].active)p(0x30,workspace.uniformPlans[program.stage][i].packet,3);
     }
     void vertexDriverConstants(const GPU::Shader::Program &program,const uint32_t *driver,const uint32_t *memory) {
         // fd5 direct constant loads address vec4 units. Preserve the adjacent
@@ -943,6 +1012,13 @@ public:
         privateAddresses[stage]=address;privateCapacities[stage]=bytes;
     }
     void setComputePrivateMemory(uint64_t address,uint32_t bytes) {setPrivateMemory(0,address,bytes);}
+    void setUniformMemory(uint32_t stage,uint64_t address,uint32_t bytes) {
+        if(stage>=3){status=GPU::Result::Invalid;return;}
+        uniformAddresses[stage]=address;uniformCapacities[stage]=bytes;
+    }
+    uint32_t uniformMask(unsigned stage) const {return stage<3?uniformMasks[stage]:0;}
+    uint32_t uniformRanges(unsigned stage) const {return stage<3?uniformRangeCounts[stage]:0;}
+    uint32_t uniformBytes(unsigned stage) const {return stage<3?uniformStagedBytes[stage]:0;}
     PipelineEncoder(Encoder &encoder,uint64_t address,uint64_t scratch=0,uint32_t bytes=GPU::PageBytes,bool direct=false) :
         e(encoder),ib(address),completionScratch(scratch),scratchBytes(bytes),directShaders(direct) {}
     void renderInGMEM(const GMEMLayout &layout){drainPendingColor();deferredColorWrites=false;gmem=&layout;rasterBaselineValid=false;rasterState.invalidate();colorMemoryPublished=false;rasterCache.valid=false;}
@@ -978,7 +1054,8 @@ public:
         if (!GPU::Shader::validInterface(program) || !GPU::Shader::dispatchFootprint(d,program,elements,dimensions)) return GPU::Result::Invalid;
         GPU::Shader::DispatchTile tiles[8];uint32_t tileCount=0;
         if (!GPU::Shader::dispatchTiles(d,tiles,tileCount)) return GPU::Result::Invalid;
-        uint32_t memory[QGPU_MEMORY_CONSTANT_WORDS]={},group[QGPU_THREADGROUP_CONSTANT_WORDS],images[QGPU_IMAGE_CONSTANT_WORDS],total;
+        auto &memory=workspace.computeMemory;__builtin_memset(memory,0,sizeof(memory));
+        uint32_t group[QGPU_THREADGROUP_CONSTANT_WORDS],images[QGPU_IMAGE_CONSTANT_WORDS],total;
         for(unsigned i=0;i<QGPU_BUFFER_SIZE_CONSTANT_WORDS;++i)memory[QGPU_BUFFER_SIZE_CONSTANT_BASE+i]=bindings.bytes[i];
         if (!GPU::Shader::threadgroupFootprint(d,program,group,total) || !GPU::Shader::imageFootprint(d,program,images)) return GPU::Result::Invalid;
         for(unsigned i=0;i<QGPU_THREADGROUP_CONSTANT_WORDS;++i)memory[i]=group[i];
@@ -989,6 +1066,7 @@ public:
             memory[QGPU_ARRAY_CONSTANT_BASE+i*2+1]=layout.layerStride;
         }
         for(unsigned i=0;i<QGPU_COMPUTE_IMAGE_COUNT;++i)if(program.samplerMask&(1u<<i))memory[QGPU_SAMPLER_CONSTANT_BASE+i]=GPU::Shader::samplerInfoFlags(d.samplers[i]);
+        prepareUniforms(program,bindings);
         restore(); r(REG_A5XX_SP_SP_CNTL,0);
         r(REG_A5XX_HLSQ_CONTROL_0_REG,A5XX_HLSQ_CONTROL_0_REG_CSTHREADSIZE(program.threadSize)|0x880);
         r(REG_A5XX_SP_VS_CONFIG,0); r(REG_A5XX_SP_FS_CONFIG,0);
@@ -1033,7 +1111,7 @@ public:
         uint32_t driver[16] = {tile.groups[0],tile.groups[1],tile.groups[2],dimensions,0,0,0,program.subgroupSize,
             tile.local[0],tile.local[1],tile.local[2],0,0,0,0,0};
         driver[11] = program.subgroupSize ? 31-__builtin_clz(program.subgroupSize) : 0;
-        constants(program,driver,16,memory);
+        constants(program,driver,16,memory,&bindings);
         r(REG_A5XX_HLSQ_CS_NDRANGE_0,A5XX_HLSQ_CS_NDRANGE_0_KERNELDIM(dimensions)|
             A5XX_HLSQ_CS_NDRANGE_0_LOCALSIZEX(tile.local[0]-1)|A5XX_HLSQ_CS_NDRANGE_0_LOCALSIZEY(tile.local[1]-1)|
             A5XX_HLSQ_CS_NDRANGE_0_LOCALSIZEZ(tile.local[2]-1));
@@ -1249,7 +1327,8 @@ private:
                 stagedConstants|=workspace.constantWindowPlans[i].destination!=0;
             }
         }
-        workspace.rasterCache.ucheReusable=workspace.rasterCache.valid && !d.rasterSamples && !depth && !stencil && !stagedConstants;
+        workspace.rasterCache.ucheReusable=workspace.rasterCache.valid && !d.rasterSamples && !depth && !stencil && !stagedConstants &&
+            !vs.ubo.rangeCount && !fs.ubo.rangeCount; // CP staging is outside the imported-input cache proof.
         const bool preserveUCHE=rasterCacheReuse && rasterCache.ucheReusable && workspace.rasterCache.ucheReusable &&
             rasterCache.matches(workspace.rasterCache);
         // Mesa24.3.4 fd5_emit_sysmem_prep invalidates color at batch start,
@@ -1372,9 +1451,10 @@ private:
             // Retire CP stores before LOAD_STATE reads the staged bank.
             if(copied && status==GPU::Result::Success)status=e.barrier();
         }
+        prepareUniforms(vs,bindings);prepareUniforms(fs,bindings);
         r(REG_A5XX_HLSQ_UPDATE_CNTL,0x020fffff);
         loadShader(fs,fragmentAddress,fragmentCached);
-        constants(vs,vertexParams,40,vertexMemory); constants(fs,fragmentParams,4,fragmentMemory);
+        constants(vs,vertexParams,40,vertexMemory,&bindings); constants(fs,fragmentParams,4,fragmentMemory,&bindings);
         if(gmem && (fs.flags&QGPU_FRAMEBUFFER_TILE_ORIGIN)) {
             const uint64_t origin=completionScratch+GMEMOrigin;
             const uint32_t load[]={QGPU_FRAMEBUFFER_TILE_ORIGIN_BASE/4|(2u<<16)|(12u<<18)|

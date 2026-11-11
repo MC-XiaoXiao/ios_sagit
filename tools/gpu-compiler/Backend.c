@@ -15,6 +15,7 @@
 #include "compiler/nir/nir_builder.h"
 #include "QcomInterface.h"
 #include "QcomAuxConstants.h"
+#include "QcomUniformBuffers.h"
 extern struct gl_shader_program *qgpu_standalone_source(const char *, unsigned,
     struct gl_context *, char *, unsigned);
 static bool remap_buffers(nir_shader *nir, const struct gl_program *program,QGPUProgramDescription *description,bool constantWindows) {
@@ -703,6 +704,7 @@ struct qgpu_prepared_shader {
     struct gl_shader_program *prog;
     nir_shader *nir;
     QGPUProgramDescription description;
+    bool uniformBuffers;
 };
 static bool prepare_shader(const char *source, unsigned kind, struct qgpu_prepared_shader *prepared, bool constantWindows, char *error, unsigned errorBytes) {
     if (!source || !prepared || !error || !errorBytes || kind>2) return false;
@@ -1015,6 +1017,7 @@ static bool compile_variant(struct qgpu_prepared_shader *prepared, unsigned kind
     if(!qgpu_no_application_ubos(nir)) {
         snprintf(error,errorBytes,"Application UBO bindings are not supported by this compiler profile");goto done;
     }
+    if(prepared->uniformBuffers)qgpu_lower_uniform_buffers(nir,description);
     shader=ir3_shader_from_nir(compiler,nir,&(struct ir3_shader_options){
         .num_reserved_user_consts=qgpu_memory_constants(description)/4,
         .api_wavesize=IR3_SINGLE_ONLY,
@@ -1031,20 +1034,23 @@ variant:
     // would leak its binary/constant state when the shader is destroyed.
     struct ir3_shader_variant *v=ir3_shader_get_variant(shader,&(struct ir3_shader_key){.msaa=msaa},false,false,&created);
     if (!v || !v->bin) goto done;
+    qgpu_describe_uniforms(shader->nir,description);
     qgpu_pad_memory_constants(v,description);
     const struct ir3_const_state *c=ir3_const_state(v);
-    if ((v->pvtmem_size && (v->pvtmem_per_wave || v->pvtmem_size>QGPU_MAX_PRIVATE_BYTES || (v->pvtmem_size&511))) || v->shared_size>QGPU_MAX_THREADGROUP_BYTES || !qgpu_export_aux_constants(v,description,auxData) ||
+    const unsigned branchStack=ir3_shader_branchstack_hw(v);
+    if (branchStack>QGPU_MAX_BRANCH_STACK || (v->has_barrier && branchStack>QGPU_MAX_BARRIER_BRANCH_STACK) ||
+        (v->pvtmem_size && (v->pvtmem_per_wave || v->pvtmem_size>QGPU_MAX_PRIVATE_BYTES || (v->pvtmem_size&511))) || v->shared_size>QGPU_MAX_THREADGROUP_BYTES || !qgpu_export_aux_constants(v,description,auxData) ||
         !v->info.size || v->instrlen>QGPU_MAX_INSTRUCTION_UNITS || v->constlen>128 ||
         c->immediates_count>512 || v->num_samp>(kind==0?QGPU_STAGE_TEXTURE_COUNT:QGPU_GRAPHICS_TEXTURE_COUNT) || !qgpu_export_interface(v,description)) {
-        snprintf(error,errorBytes,"Shader exceeds A540 profile (code=%u bytes, instrlen=%u, constants=%u, private=%u, shared=%u)",
-            v->info.size,v->instrlen,v->constlen,v->pvtmem_size,v->shared_size);goto done;
+        snprintf(error,errorBytes,"Shader exceeds A540 profile (code=%u bytes, instrlen=%u, constants=%u, private=%u, shared=%u, branch=%u, barrier=%u)",
+            v->info.size,v->instrlen,v->constlen,v->pvtmem_size,v->shared_size,branchStack,v->has_barrier);goto done;
     }
     description->sampleFlags|=msaa?QGPU_SAMPLE_MSAA:0;
     QGPUProgramDescription *p=description;
     p->privateBytes=v->pvtmem_size;
     p->stage=kind;p->instrlen=v->instrlen;p->constlen=v->constlen;
     p->fullRegs=v->info.max_reg<0?1:v->info.max_reg+1;p->halfRegs=v->info.max_half_reg+1;
-    p->branchStack=ir3_shader_branchstack_hw(v);p->threadSize=v->info.double_threadsize;
+    p->branchStack=branchStack;p->threadSize=v->info.double_threadsize;
     // ir3_info hardcodes the a6xx 64/128 widths. A540 uses 32/64.
     // Fragment widths have no compute dispatch/Metal execution-width effect.
     p->subgroupSize=kind==2?compiler->threadsize_base*(p->threadSize?2:1):v->info.subgroup_size;
@@ -1164,7 +1170,7 @@ static int qgpu_check_msaa_reuse(void) {
 
 int qgpu_compile_glsl(const char *source, unsigned kind, QGPUProgramImage *out, char *error, unsigned errorBytes) {
     if (!out) return 0;
-    for(unsigned attempt=0;attempt<2;++attempt) {
+    for(unsigned attempt=0;attempt<4;++attempt) {
         // A larger cold fallback may exceed the ISA/register profile. Retry
         // both variants without promotion instead of losing shader support.
         // Clear unused code tails too so the resulting image is canonical.
@@ -1172,7 +1178,8 @@ int qgpu_compile_glsl(const char *source, unsigned kind, QGPUProgramImage *out, 
         memset(out->immediates,0,sizeof(out->immediates));memset(out->auxData,0,sizeof(out->auxData));memset(&out->msaa,0,sizeof(out->msaa));
         memset(&out->constantWindow,0,sizeof(out->constantWindow));memset(&out->msaaConstantWindow,0,sizeof(out->msaaConstantWindow));
         struct qgpu_prepared_shader prepared={};
-        bool ok=prepare_shader(source,kind,&prepared,attempt==0,error,errorBytes);
+        bool ok=prepare_shader(source,kind,&prepared,(attempt&2)==0,error,errorBytes);
+        prepared.uniformBuffers=(attempt&1)==0;
         // Preserve promotion metadata on preparation failure so the existing
         // no-promotion fallback can still retry the same source.
         out->info=prepared.description;
@@ -1189,7 +1196,7 @@ int qgpu_compile_glsl(const char *source, unsigned kind, QGPUProgramImage *out, 
         }
         destroy_prepared_shader(&prepared,kind);
         if(ok)return 1;
-        if(!out->info.constantWindowCount && !out->msaa.info.constantWindowCount)return 0;
+
     }
     return 0;
 }
@@ -1198,10 +1205,10 @@ int qgpu_compile_glsl(const char *source, unsigned kind, QGPUProgramImage *out, 
 int qgpu_compile_nir(nir_shader *input,const QGPUProgramDescription *reflection,QGPUProgramImage *out,char *error,unsigned errorBytes) {
     if(!input || !reflection || !out || !error || !errorBytes || reflection->stage>2)return 0;
     const unsigned kind=reflection->stage;
-    for(unsigned attempt=0;attempt<2;++attempt) {
+    for(unsigned attempt=0;attempt<4;++attempt) {
         memset(out,0,sizeof(*out));error[0]=0;
         struct fd_dev_id id={.gpu_id=540};
-        struct qgpu_prepared_shader p={0};p.description=*reflection;
+        struct qgpu_prepared_shader p={0};p.description=*reflection;p.uniformBuffers=(attempt&1)==0;
         p.compiler=ir3_compiler_create(NULL,&id,fd_dev_info_raw(&id),
             &(struct ir3_compiler_options){.disable_cache=true,.qcom_runtime=true});
         p.nir=nir_shader_clone(NULL,input);bool ok=p.compiler && p.nir;
@@ -1215,7 +1222,7 @@ int qgpu_compile_nir(nir_shader *input,const QGPUProgramDescription *reflection,
             NIR_PASS_V(nir,nir_lower_vars_to_ssa);
             NIR_PASS_V(nir,nir_opt_copy_prop_vars);NIR_PASS_V(nir,nir_copy_prop);
             NIR_PASS_V(nir,nir_opt_constant_folding);NIR_PASS_V(nir,nir_opt_dce);
-            ok=ok && qgpu_guard_memory_profile(nir,&p.description,attempt==0) && qgpu_lower_buffer_sizes(nir,&p.description);
+            ok=ok && qgpu_guard_memory_profile(nir,&p.description,(attempt&2)==0) && qgpu_lower_buffer_sizes(nir,&p.description);
             if(kind==1)nir_assign_var_locations(nir,nir_var_shader_in,&nir->num_inputs,ir3_glsl_type_size);
             qgpu_assign_graphics_io(nir);
             nir_assign_var_locations(nir,nir_var_uniform,&nir->num_uniforms,ir3_glsl_type_size);
@@ -1235,7 +1242,7 @@ int qgpu_compile_nir(nir_shader *input,const QGPUProgramDescription *reflection,
         }
         destroy_prepared_shader(&p,kind);
         if(ok)return 1;
-        if(!out->info.constantWindowCount && !out->msaa.info.constantWindowCount)return 0;
+
     }
     return 0;
 }

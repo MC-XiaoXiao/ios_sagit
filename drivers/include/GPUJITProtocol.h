@@ -25,7 +25,8 @@
     uint32_t constantWindowCount; \
     QGPUConstantWindow constantWindows[QGPU_MAX_CONSTANT_WINDOWS]; \
     uint32_t privateBytes; \
-    QGPUAuxConstants aux
+    QGPUAuxConstants aux; \
+    QGPUUniformConstants ubo
 typedef struct QGPUProgramDescription { QGPU_PROGRAM_FIELDS; } QGPUProgramDescription;
 typedef struct QGPUProgramVariant {
     QGPUProgramDescription info;
@@ -49,7 +50,7 @@ typedef struct QGPUProgramImage {
 #include <GPUShaderProtocol.h>
 #include <stddef.h>
 namespace GPU { namespace JIT {
-constexpr uint32_t Version = 44, MaxPrograms = 256, FirstID = 0x80000000;
+constexpr uint32_t Version = 45, MaxPrograms = 256, FirstID = 0x80000000;
 constexpr uint32_t UploadChunkBytes=64*1024, UploadChunks=2;
 constexpr uint32_t uploadChunkBytes(unsigned index) {
     return index>=UploadChunks || index*UploadChunkBytes>=sizeof(QGPUProgramImage)?0:
@@ -58,7 +59,7 @@ constexpr uint32_t uploadChunkBytes(unsigned index) {
 }
 enum Selector : uint32_t { RegisterProgram = 0x1000, DeleteProgram = 0x1001 };
 struct ProgramData { uint32_t version, id; };
-static_assert(sizeof(QGPUVarying)==40 && sizeof(QGPUProgramDescription) == 2604 && sizeof(QGPUProgramImage) == 117032, "JIT image ABI");
+static_assert(sizeof(QGPUVarying)==40 && sizeof(QGPUProgramDescription) == 2744 && sizeof(QGPUProgramImage) == 117592, "JIT image ABI");
 static_assert(sizeof(QGPUProgramImage)<=UploadChunks*UploadChunkBytes && uploadChunkBytes(1)>0,"bounded two-part shader upload");
 static_assert(offsetof(Shader::Program, strides) == offsetof(QGPUProgramDescription, strides) &&
               offsetof(Shader::Program, code) >= sizeof(QGPUProgramDescription), "program prefix ABI");

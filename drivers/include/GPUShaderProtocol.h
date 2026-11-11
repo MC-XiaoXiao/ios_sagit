@@ -11,7 +11,7 @@ constexpr uint32_t MaxComputeThreads = 1024, MaxComputeGroups = 65535;
 // Mesa's A5xx compiler provisions 64 reconvergence entries; the SP register
 // encodes pairs. Barrier shaders retain the prior three-pair admission bound
 // so all waves of an admitted 1024-thread group can remain resident.
-constexpr uint32_t MaxBranchStack=32, MaxBarrierBranchStack=3;
+constexpr uint32_t MaxBranchStack=QGPU_MAX_BRANCH_STACK, MaxBarrierBranchStack=QGPU_MAX_BARRIER_BRANCH_STACK;
 constexpr uint64_t MaxComputeInvocations = 16777216;
 constexpr uint32_t MaxDrawVertices = 1048576, MaxDrawInstances = 65535;
 constexpr uint64_t MaxDrawInvocations = 16777216;
@@ -302,6 +302,7 @@ struct Program {
     QGPUConstantWindow constantWindows[QGPU_MAX_CONSTANT_WINDOWS];
     uint32_t privateBytes; // per physical fiber and shader stage; not threadgroup memory
     QGPUAuxConstants aux;
+    QGPUUniformConstants ubo;
     const uint32_t *code, *immediates;
     const char *name;
     const Program *msaa;
@@ -411,11 +412,13 @@ inline bool sameSemantic(const QGPUVarying &a, const QGPUVarying &b) {
     for (unsigned i=0;i<4;++i) if (a.semantic[i]!=b.semantic[i]) return false;
     return true;
 }
+template<class P> inline uint32_t baseMemoryConstantWords(const P &p);
 template<class P> inline uint32_t memoryConstantWords(const P &p);
 template<class P> inline bool validInterface(const P &p) {
     GPU::PrivateMemory::Plan privateMemory;
     if(!GPU::PrivateMemory::plan(p.stage,p.privateBytes,privateMemory))return false;
-    if(!GPU::AuxConstants::valid(p,memoryConstantWords(p)))return false;
+    if(!GPU::AuxConstants::valid(p,memoryConstantWords(p)) ||
+        !GPU::UniformBuffers::valid(p,baseMemoryConstantWords(p),memoryConstantWords(p)))return false;
     if((p.flags&QGPU_SIMD_MATRIX) && (p.stage!=Compute || p.subgroupSize!=64))return false;
     if(p.branchStack>MaxBranchStack ||
         ((p.flags&QGPU_THREADGROUP_BARRIER) && p.branchStack>MaxBarrierBranchStack))return false;
@@ -878,12 +881,15 @@ inline bool planeSize(const Texture &t,uint32_t format,uint64_t &bytes) {
 inline bool textureBytes(const Texture &t,uint64_t &bytes) {
     return colorFormat(t.format)?textureSize(t,bytes):planeSize(t,t.format,bytes);
 }
-template<class P> inline uint32_t memoryConstantWords(const P &p) {
+template<class P> inline uint32_t baseMemoryConstantWords(const P &p) {
     if(p.constantWindowCount)return qgpu_constant_memory_words(p.constantWindowCount);
     if(p.flags&QGPU_BUFFER_SIZE_CONSTANTS)return QGPU_MEMORY_CONSTANT_WORDS;
     if(p.flags&QGPU_FRAMEBUFFER_TILE_ORIGIN)return QGPU_FRAMEBUFFER_TILE_MEMORY_CONSTANT_WORDS;
     if(p.stage!=Compute)return p.framebufferMask?QGPU_FRAMEBUFFER_MEMORY_CONSTANT_WORDS:p.queryMask?QGPU_GRAPHICS_MEMORY_CONSTANT_WORDS:p.samplerMask?QGPU_SAMPLER_CONSTANT_WORDS:0;
     return p.volumeMask || (p.flags&(QGPU_ARRAY_TEXTURE_MASK|QGPU_CUBE_TEXTURE_MASK))?QGPU_ARRAY_MEMORY_CONSTANT_WORDS:p.flags&QGPU_DISPATCH_GEOMETRY?QGPU_DISPATCH_MEMORY_CONSTANT_WORDS:p.samplerMask?QGPU_SAMPLER_MEMORY_CONSTANT_WORDS:p.imageMask?QGPU_IMAGE_MEMORY_CONSTANT_WORDS:p.threadgroupMask?QGPU_THREADGROUP_CONSTANT_WORDS:0;
+}
+template<class P> inline uint32_t memoryConstantWords(const P &p) {
+    return qgpu_uniform_memory_words(baseMemoryConstantWords(p),p.ubo.mask);
 }
 inline bool imageFootprint(const Dispatch &d,const Program &p,uint32_t (&constants)[QGPU_IMAGE_CONSTANT_WORDS]) {
     if (p.stage!=Compute || p.imageMask>255 || p.sampleMask>255 || p.samplerMask>255 ||

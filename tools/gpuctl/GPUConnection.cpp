@@ -179,6 +179,16 @@ kern_return_t NativeConnection::metalDiagnosticConfiguration(bool registryEnable
     uint64_t input=registryEnabled?1:0;version=0;
     return call(Diagnostics::MetalConfigurationSelector,&input,1,nullptr,0,&version,sizeof(version));
 }
+kern_return_t NativeConnection::uniformBufferPolicy(bool enabled) {
+    const uint64_t input[]={UniformBuffers::PolicyVersion,uint64_t(enabled)};
+    return call(UniformBuffers::PolicySelector,input,2,nullptr,0,nullptr,0);
+}
+kern_return_t NativeConnection::uniformBufferStatistics(UniformBuffers::Statistics &out) {
+    UniformBuffers::Statistics value;
+    auto status=query(UniformBuffers::StatisticsSelector,&value,sizeof(value));
+    if(!status && (value.version!=1 || value.bytes!=sizeof(value)))return Error;
+    if(!status)out=value;return status;
+}
 kern_return_t NativeConnection::liveStatistics(uint32_t scope,Diagnostics::LiveSnapshot &snapshot) {
     uint64_t input=scope;return call(Diagnostics::LiveSelector,&input,1,nullptr,0,&snapshot,sizeof(snapshot));
 }

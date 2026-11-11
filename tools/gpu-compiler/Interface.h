@@ -369,12 +369,15 @@ static void qgpu_record_image_access(nir_shader *nir,unsigned logical,nir_intrin
     if (in->intrinsic==nir_intrinsic_load_ssbo) p->imageReadMask|=bit;
     if (in->intrinsic==nir_intrinsic_store_ssbo || in->intrinsic==nir_intrinsic_ssbo_atomic || in->intrinsic==nir_intrinsic_ssbo_atomic_swap) p->imageWriteMask|=bit;
 }
-static unsigned qgpu_memory_constants(const QGPUProgramDescription *p) {
+static unsigned qgpu_base_memory_constants(const QGPUProgramDescription *p) {
     if(p->constantWindowCount)return qgpu_constant_memory_words(p->constantWindowCount);
     if(p->flags&QGPU_BUFFER_SIZE_CONSTANTS)return QGPU_MEMORY_CONSTANT_WORDS;
     if(p->flags&QGPU_FRAMEBUFFER_TILE_ORIGIN)return QGPU_FRAMEBUFFER_TILE_MEMORY_CONSTANT_WORDS;
     if(p->stage!=0)return p->framebufferMask?QGPU_FRAMEBUFFER_MEMORY_CONSTANT_WORDS:p->queryMask?QGPU_GRAPHICS_MEMORY_CONSTANT_WORDS:p->samplerMask?QGPU_SAMPLER_CONSTANT_WORDS:0;
     return p->volumeMask || (p->flags&(QGPU_ARRAY_TEXTURE_MASK|QGPU_CUBE_TEXTURE_MASK))?QGPU_ARRAY_MEMORY_CONSTANT_WORDS:p->flags&QGPU_DISPATCH_GEOMETRY?QGPU_DISPATCH_MEMORY_CONSTANT_WORDS:p->samplerMask?QGPU_SAMPLER_MEMORY_CONSTANT_WORDS:p->imageMask?QGPU_IMAGE_MEMORY_CONSTANT_WORDS:p->threadgroupMask?QGPU_THREADGROUP_CONSTANT_WORDS:0;
+}
+static unsigned qgpu_memory_constants(const QGPUProgramDescription *p) {
+    return qgpu_uniform_memory_words(qgpu_base_memory_constants(p),p->ubo.mask);
 }
 static void qgpu_pad_memory_constants(struct ir3_shader_variant *v,const QGPUProgramDescription *p) {
     unsigned reserved=((qgpu_memory_constants(p)+15)/16)*4;

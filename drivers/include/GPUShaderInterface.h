@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: BSD-2-Clause
 #pragma once
+#include "GPUUniformBuffers.h"
 #include "GPUAuxConstants.h"
 #include <stdint.h>
 // Bounded A540 per-fiber private storage; compute only.
 #define QGPU_MAX_PRIVATE_BYTES 1024
+#define QGPU_MAX_BRANCH_STACK 32u
+#define QGPU_MAX_BARRIER_BRANCH_STACK 3u
 #define QGPU_MAX_VARYINGS 32
 #define QGPU_MAX_CODE_WORDS 4096u
 #define QGPU_MAX_INSTRUCTION_UNITS (QGPU_MAX_CODE_WORDS/32u)
@@ -121,6 +124,7 @@ static inline uint32_t qgpu_framebuffer_slot(uint32_t sampled,uint32_t fetched,u
 #define QGPU_CONSTANT_WINDOW_WORDS 16u
 #define QGPU_CONSTANT_WINDOW_BASE QGPU_MEMORY_CONSTANT_WORDS
 #define QGPU_MAX_MEMORY_CONSTANT_WORDS (QGPU_MEMORY_CONSTANT_WORDS + QGPU_MAX_CONSTANT_WINDOWS*QGPU_CONSTANT_WINDOW_WORDS + 4u)
+#define QGPU_MAX_STORAGE_CONSTANT_WORDS ((QGPU_MAX_MEMORY_CONSTANT_WORDS + 4u + 15u) & ~15u)
 typedef struct QGPUConstantWindow { uint32_t buffer,byteOffset; } QGPUConstantWindow;
 static inline uint32_t qgpu_constant_window_flag(uint32_t count,uint32_t index) {
     return QGPU_CONSTANT_WINDOW_BASE+count*QGPU_CONSTANT_WINDOW_WORDS+index;

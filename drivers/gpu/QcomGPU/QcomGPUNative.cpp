@@ -36,6 +36,16 @@ static bool nativePrivateMemory(const GPU::Shader::Program *program,GPU::Private
     for(const auto *p:variants)if(p && (p->stage!=program->stage || !request.include(p->stage,p->privateBytes)))return false;
     return true;
 }
+static bool nativeUniformStages(const GPU::Shader::Program *program,uint32_t &stages) {
+    if(!program)return false;
+    const GPU::Shader::Program *variants[]={program,program->msaa,program->constantWindow,
+        program->msaa?program->msaa->constantWindow:nullptr};
+    for(const auto *p:variants)if(p) {
+        if(p->stage!=program->stage)return false;
+        if(p->ubo.rangeCount)stages|=1u<<p->stage;
+    }
+    return true;
+}
 
 static bool nativeCPUParameterBinding(const GPU::Shader::Program *program,unsigned &slot,unsigned &bytes) {
     if(!program || program!=GPUPrograms::lookup(program->id))return false;
@@ -614,6 +624,8 @@ class QcomGPUDeviceUserClient : public IOGPUDeviceUserClient {
     QcomGPU *fGPU = nullptr;
     bool fActive = false, fClosing = false, fCloseIssued = false, fStandaloneClose = false;
     bool fDiagnosticCompositor = false; // immutable owning-task diagnostic classification
+    bool fUniformBuffers = true;
+    GPU::UniformBuffers::Statistics fUniformStatistics;
     IOExternalMethodArguments *fActiveArguments = nullptr;
     QcomGPUNativeSubmission *fScheduledSubmission = nullptr;
     GPU::Native::Memory::ResourceTable<> fResources;
@@ -663,7 +675,8 @@ public:
         if ((selector==GPU::JIT::RegisterProgram || selector==GPU::JIT::DeleteProgram ||
              selector==GPU::Diagnostics::MetalFailureSelector || selector==GPU::Diagnostics::LiveSelector ||
              selector==GPU::Diagnostics::MetalConfigurationSelector || selector==GPU::MetalTiming::ReportSelector || selector==GPU::MetalTiming::CopySelector ||
-             selector==GPU::MetalCapabilities::Selector || selector==GPU::Native::Dependencies::StatisticsSelector) &&
+             selector==GPU::MetalCapabilities::Selector || selector==GPU::Native::Dependencies::StatisticsSelector ||
+             selector==GPU::UniformBuffers::PolicySelector || selector==GPU::UniformBuffers::StatisticsSelector) &&
             (!device() || !QcomGPU::nativeShaderTask(device()->owningTask())))
             return kIOReturnNotPrivileged;
         if (selector < 6) ob = sizes[selector];
@@ -685,6 +698,8 @@ public:
             case GPU::Diagnostics::MetalFailureSelector: ib=sizeof(GPU::Diagnostics::MetalFailure);break;
             case GPU::Diagnostics::MetalConfigurationSelector: ni=1;ob=sizeof(uint64_t);break;
             case GPU::Diagnostics::LiveSelector: ni=1;ob=sizeof(GPU::Diagnostics::LiveSnapshot);break;
+            case GPU::UniformBuffers::PolicySelector: ni=2;break;
+            case GPU::UniformBuffers::StatisticsSelector: ob=sizeof(GPU::UniformBuffers::Statistics);break;
             default: return kIOReturnUnsupported;
         }
         if (!a || a->scalarInputCount != ni || a->scalarOutputCount != no ||
@@ -708,6 +723,11 @@ public:
     }
     bool belongsTo(QcomGPU *gpu) const { return fGPU == gpu; }
     bool diagnosticCompositor() const { return fDiagnosticCompositor; }
+    bool uniformBuffers() const {return fUniformBuffers;}
+    void recordUniformStatistics(uint32_t bindings,uint32_t fallbacks,uint32_t ranges,uint32_t bytes) {
+        fUniformStatistics.bindings+=bindings;fUniformStatistics.fallbacks+=fallbacks;
+        fUniformStatistics.ranges+=ranges;fUniformStatistics.stagedBytes+=bytes;
+    }
     bool copyIdleQueues(QcomGPUCommandQueue **queues,UInt32 &count) {
         for (auto id:fQueues) if (id) {
             if (count==GPU::MaxClients*GPU::MaxQueues || !device()) return false;
@@ -761,6 +781,17 @@ public:
             // only on success. Its queue frees that right on teardown.
             return IOGPUDeviceUserClient::registerNotificationPort(
                 reinterpret_cast<mach_port_t>(uintptr_t(input[0])), 0, input[2]);
+        }
+        if(selector==GPU::UniformBuffers::StatisticsSelector) {
+            auto *version=OSDynamicCast(OSNumber,fGPU->getProperty("GPUMetalDiagnosticVersion"));
+            if(!version || version->unsigned32BitValue()!=GPU::Diagnostics::MetalFailureVersion)return kIOReturnUnsupported;
+            memcpy(a->structureOutput,&fUniformStatistics,sizeof(fUniformStatistics));return kIOReturnSuccess;
+        }
+        if(selector==GPU::UniformBuffers::PolicySelector) {
+            auto *version=OSDynamicCast(OSNumber,fGPU->getProperty("GPUMetalDiagnosticVersion"));
+            if(!version || version->unsigned32BitValue()!=GPU::Diagnostics::MetalFailureVersion)return kIOReturnUnsupported;
+            if(a->scalarInput[0]!=GPU::UniformBuffers::PolicyVersion || a->scalarInput[1]>1)return kIOReturnBadArgument;
+            fUniformBuffers=a->scalarInput[1]!=0;return kIOReturnSuccess;
         }
         if(selector==GPU::Native::Dependencies::StatisticsSelector) {
             if(!fGPU->nativeFenceDependencies())return kIOReturnUnsupported;
@@ -1016,7 +1047,7 @@ public:
                             GPU::Native::commandOffset(h->responsibleTaskCount),sizeof(GPU::RenderPass::Description))):nullptr;
                     framebuffer|=pass!=nullptr;
                     if(pass && (!GPU::RenderPass::valid(*pass) || pass->registry!=GPUPrograms::Registry))planValid=false;
-                    GPU::PrivateMemory::Request privateRequest;
+                    GPU::PrivateMemory::Request privateRequest;uint32_t uniformStages=0;UInt64 fullSnapshotBytes=0;
                     if(batch) {for(UInt32 i=0;i<h->count;++i)if(commands[i].opcode==GPU::ShaderDraw) {
                         const auto *draw=static_cast<const GPU::Shader::Draw *>(copy->getBytesNoCopy(commands[i].offset,sizeof(GPU::Shader::Draw)));
                         indexed|=draw->indexSize!=0;
@@ -1024,7 +1055,8 @@ public:
                         auto *program=draw->fragment<GPU::JIT::FirstID?GPUPrograms::lookup(draw->fragment):lookupProgram(draw->fragment);
                         if(program)framebuffer|=GPU::Shader::rasterProgram(*program,draw->rasterSamples).framebufferMask!=0;
                         const auto *vertex=draw->vertex<GPU::JIT::FirstID?GPUPrograms::lookup(draw->vertex):lookupProgram(draw->vertex);
-                        if(!nativePrivateMemory(vertex,privateRequest) || !nativePrivateMemory(program,privateRequest))planValid=false;
+                        if(!nativePrivateMemory(vertex,privateRequest) || !nativePrivateMemory(program,privateRequest) ||
+                            !nativeUniformStages(vertex,uniformStages) || !nativeUniformStages(program,uniformStages))planValid=false;
                         if(pipelined) {
                             Adreno::FramebufferStorage storage;
                             if(pass) {
@@ -1033,7 +1065,8 @@ public:
                                 else request.snapshotBytes=GPU::RenderPass::scratchBytes(*pass,tile);
                             }
                             else if(!program || !Adreno::framebufferStoragePlan(*draw,GPU::Shader::rasterProgram(*program,draw->rasterSamples),inplace,false,storage,fGPU->nativeFramebufferCompact()))planValid=false;
-                            else if(storage.bytes>request.snapshotBytes)request.snapshotBytes=storage.bytes;
+                            else {if(storage.bytes>request.snapshotBytes)request.snapshotBytes=storage.bytes;
+                                if(storage.snapshots.bytes>fullSnapshotBytes)fullSnapshotBytes=storage.snapshots.bytes;}
                             if(draw->indexSize) {
                                 UInt32 offset=0;
                                 if(!GPU::Native::appendIndexSnapshot(draw->indices.bytes,request.indexBytes,offset) ||
@@ -1045,7 +1078,7 @@ public:
                         const auto *dispatch=static_cast<const GPU::Shader::Dispatch *>(copy->getBytesNoCopy(commands[i].offset,sizeof(GPU::Shader::Dispatch)));
                         const auto *program=GPUPrograms::lookup(dispatch->program);unsigned slot=0,bytes=0;
                         const auto *privateProgram=dispatch->program<GPU::JIT::FirstID?program:lookupProgram(dispatch->program);
-                        if(!nativePrivateMemory(privateProgram,privateRequest))planValid=false;
+                        if(!nativePrivateMemory(privateProgram,privateRequest) || !nativeUniformStages(privateProgram,uniformStages))planValid=false;
                         if(pipelined && nativeCPUParameterBinding(program,slot,bytes)) {
                             const auto &parameters=dispatch->buffers[slot];
                             if(parameters.bytes<bytes || !cpuRead(parameters.resource,parameters.offset,bytes))planValid=false;
@@ -1053,6 +1086,12 @@ public:
                     }}
                     if(batch)request.privateBytes=privateRequest.bytes();
                     if(batch && pipelined) {
+                        if(uniformStages) {
+                            GPU::UniformBuffers::JobLayout storage;
+                            if(fullSnapshotBytes>request.snapshotBytes)request.snapshotBytes=fullSnapshotBytes;
+                            if(request.snapshotBytes<=GPU::MaxBufferBytes && GPU::UniformBuffers::layout(uint32_t(request.snapshotBytes),uniformStages,storage))
+                                request.snapshotBytes=storage.total; // No optional bank: affected bindings keep their guarded SSBO alternative.
+                        }
                         if(request.privateBytes) {
                             GPU::PrivateMemory::JobLayout privateStorage;
                             if(request.snapshotBytes>GPU::MaxBufferBytes || !GPU::PrivateMemory::layout(uint32_t(request.snapshotBytes),privateRequest,privateStorage))planValid=false;
@@ -1147,6 +1186,13 @@ public:
     }
 };
 OSDefineMetaClassAndStructors(QcomGPUDeviceUserClient, IOGPUDeviceUserClient);
+void QcomGPU::recordNativeUniformStatistics(const Job &job)
+{
+    for(auto *object:fNativeClientRegistry)if(auto *client=OSDynamicCast(QcomGPUDeviceUserClient,object))
+        if(client->device()==job.native->device) {
+            client->recordUniformStatistics(job.uniformBindings,job.uniformFallbacks,job.uniformRanges,job.uniformStagedBytes);return;
+        }
+}
 
 static_assert(GPU::Native::AdmissionDeferredStatus==uint32_t(iokit_vendor_specific_err(0x100)),"native IOKit deferred status");
 bool QcomGPU::nativeFramebufferInplace(task_t task) const {
@@ -1917,15 +1963,28 @@ IOReturn QcomGPU::submitNative(QcomGPUCommandQueue *queue, IOGPUDevice *device,
         }
     }
     GPU::PrivateMemory::Request privateRequest;GPU::PrivateMemory::JobLayout privateStorage;
+    uint32_t uniformStages=0;GPU::UniformBuffers::JobLayout uniformStorage;
     for(UInt32 i=0;result==kIOReturnSuccess && i<header.count;++i) {
         if(commands[i].opcode==GPU::ShaderDispatch) {
             const auto &d=*reinterpret_cast<const GPU::Shader::Dispatch *>(bytes+commands[i].offset);
-            if(!nativePrivateMemory(lookupProgram(d.program),privateRequest))result=kIOReturnBadArgument;
+            if(!nativePrivateMemory(lookupProgram(d.program),privateRequest) ||
+                !nativeUniformStages(lookupProgram(d.program),uniformStages))result=kIOReturnBadArgument;
         } else if(commands[i].opcode==GPU::ShaderDraw) {
             const auto &d=*reinterpret_cast<const GPU::Shader::Draw *>(bytes+commands[i].offset);
             if(!nativePrivateMemory(lookupProgram(d.vertex),privateRequest) ||
-                !nativePrivateMemory(lookupProgram(d.fragment),privateRequest))result=kIOReturnBadArgument;
+                !nativePrivateMemory(lookupProgram(d.fragment),privateRequest) ||
+                !nativeUniformStages(lookupProgram(d.vertex),uniformStages) ||
+                !nativeUniformStages(lookupProgram(d.fragment),uniformStages))result=kIOReturnBadArgument;
         }
+    }
+    if(result==kIOReturnSuccess && uniformStages) {
+        // A compact framebuffer fallback may use its entire snapshot span.
+        // Put UBO banks beyond either layout, never inside that fallback.
+        if(fullScratchBytes>scratchBytes)scratchBytes=fullScratchBytes;
+        if(GPU::UniformBuffers::layout(scratchBytes,uniformStages,uniformStorage))
+            scratchBytes=fullScratchBytes=uniformStorage.total;
+        // Bank capacity is optional. A fully aligned direct range still works;
+        // a range needing staging automatically keeps its guarded SSBO path.
     }
     if(result==kIOReturnSuccess && privateRequest.bytes()) {
         if(!GPU::PrivateMemory::layout(scratchBytes,privateRequest,privateStorage))result=kIOReturnBadArgument;
@@ -1993,6 +2052,20 @@ IOReturn QcomGPU::submitNative(QcomGPUCommandQueue *queue, IOGPUDevice *device,
         const auto &bank=privateStorage.stages[stage];
         if(bank.bytes)pipeline.setPrivateMemory(stage,job.scratch->address+bank.offset,bank.bytes);
     }
+    if(result==kIOReturnSuccess && uniformStorage.bytes)for(unsigned stage=0;stage<3;++stage) {
+        const auto &bank=uniformStorage.stages[stage];
+        if(bank.bytes)pipeline.setUniformMemory(stage,job.scratch->address+bank.offset,bank.bytes);
+    }
+    bool uniformBuffers=false;
+    for(auto *object:fNativeClientRegistry)if(auto *client=OSDynamicCast(QcomGPUDeviceUserClient,object))
+        if(client->device()==device){uniformBuffers=client->uniformBuffers();break;}
+    auto recordUniforms=[&](const GPU::Shader::Program &program) {
+        const auto selected=program.ubo.mask&pipeline.uniformMask(program.stage);
+        job.uniformBindings+=__builtin_popcount(selected);
+        job.uniformFallbacks+=__builtin_popcount(program.ubo.mask&~selected);
+        job.uniformRanges+=pipeline.uniformRanges(program.stage);
+        job.uniformStagedBytes+=pipeline.uniformBytes(program.stage);
+    };
     pipeline.selectColorCounters(fShaderCounters.version==GPU::ShaderCounters::ColorLayout);
     if(renderPass)pipeline.renderInGMEM(encodingBindings.gmem);
     pipeline.enableFramebuffer2D(fFramebuffer2DMode==2 || (fFramebuffer2DMode==1 && !ticket->compositor &&
@@ -2165,6 +2238,21 @@ IOReturn QcomGPU::submitNative(QcomGPUCommandQueue *queue, IOGPUDevice *device,
             }
             // Sampling and SSBO stores have distinct cache paths. Reject
             // physical aliases within a dispatch, including separate imports.
+            bindings.uniformAllowed[0]=uniformBuffers?program->ubo.mask:0;
+            for(unsigned slot=0;slot<8;++slot)if(bindings.uniformAllowed[0]&(1u<<slot)) {
+                const auto &input=d.buffers[slot];auto *source=retainBuffer(input.resource);
+                bool safe=source!=nullptr;
+                for(unsigned other=0;safe && other<8;++other)if(program->writeMask&(1u<<other)) {
+                    const auto &output=d.buffers[other];auto *destination=retainBuffer(output.resource);
+                    safe=destination && !source->overlaps(destination,input.offset,input.bytes,output.offset,output.bytes);
+                }
+                for(unsigned other=0;safe && other<QGPU_COMPUTE_IMAGE_COUNT;++other)if(program->imageWriteMask&(1u<<other)) {
+                    const auto &output=d.images[other];auto *destination=retainBuffer(output.resource);GPU::StridedRange range;
+                    safe=destination && textureRanges(output,range) &&
+                        !source->overlapsRanges(destination,{input.offset,input.bytes,0,1},range);
+                }
+                if(!safe)bindings.uniformAllowed[0]&=~(1u<<slot);
+            }
             for(UInt32 slot=0;slot<QGPU_COMPUTE_IMAGE_COUNT && result==kIOReturnSuccess;++slot) if(program->sampleMask&(1u<<slot)) {
                 const auto &sample=d.images[slot];auto *a=retainBuffer(sample.resource);GPU::StridedRange sampledRange;
                 if(!a || !textureRanges(sample,sampledRange)){result=kIOReturnBadArgument;break;}
@@ -2218,6 +2306,7 @@ IOReturn QcomGPU::submitNative(QcomGPUCommandQueue *queue, IOGPUDevice *device,
             // mapped in full independently; never treat that IB as a client VA.
             if(encoded==GPU::Result::Success && !recordBindings(*program,bindings,0,0,freezeParameters?(1u<<frozenSlot):0))
                 encoded=GPU::Result::Invalid;
+            if(encoded==GPU::Result::Success && !hardwareClear)recordUniforms(*program);
             if(trace) {
                 const auto *words=static_cast<const UInt32 *>(job.ib->bytes());
                 const auto limit=encoder.size()<2048?encoder.size():2048;
@@ -2363,6 +2452,19 @@ IOReturn QcomGPU::submitNative(QcomGPUCommandQueue *queue, IOGPUDevice *device,
                 }
             }
             if (result != kIOReturnSuccess) break;
+            for(unsigned stage=0;stage<2;++stage) {
+                const unsigned shaderStage=stage+1;
+                bindings.uniformAllowed[shaderStage]=uniformBuffers?programs[stage]->ubo.mask:0;
+                for(unsigned slot=0;slot<8;++slot)if(bindings.uniformAllowed[shaderStage]&(1u<<slot)) {
+                    const auto &input=stages[stage][slot];auto *source=retainBuffer(input.resource);bool safe=source!=nullptr;
+                    for(unsigned writer=0;safe && writer<2;++writer)for(unsigned other=0;safe && other<8;++other)
+                        if(writeMasks[writer]&(1u<<other)) {
+                            const auto &output=stages[writer][other];auto *destination=retainBuffer(output.resource);
+                            safe=destination && !source->overlaps(destination,input.offset,input.bytes,output.offset,output.bytes);
+                        }
+                    if(!safe)bindings.uniformAllowed[shaderStage]&=~(1u<<slot);
+                }
+            }
             drawPhase(job.drawAliasesTicks);
             const GPU::Shader::Program *snapshotProgram=nullptr;
             if(fragment->framebufferMask && !renderPass) {
@@ -2393,6 +2495,7 @@ IOReturn QcomGPU::submitNative(QcomGPUCommandQueue *queue, IOGPUDevice *device,
             }
             if(encoded==GPU::Result::Success && (!recordBindings(*vertex,bindings,vertexBindings) ||
                 !recordBindings(*fragment,bindings,0,QGPU_FRAGMENT_BUFFER_BASE)))encoded=GPU::Result::Invalid;
+            if(encoded==GPU::Result::Success){recordUniforms(*vertex);recordUniforms(*fragment);}
             drawPhase(job.drawEmitTicks);
             ibAddress=pipeline.address();
             if(drawTrace) {

@@ -19,26 +19,31 @@ static bool qgpu_export_aux_constants(const struct ir3_shader_variant *v,QGPUPro
     // Data starts at Mesa's 64-byte boundary. Pad only the ISA copy to
     // the wire ABI's 128-byte unit; never copy table words as instructions.
     p->codeWords=((codeBytes+127)&~127u)/4;
-    if(!v->constant_data_size)return !c->num_ubos && !c->ubo_state.num_enabled;
+    const unsigned app=p->ubo.mask;
+    if(!v->constant_data_size && !app)return !c->num_ubos && !c->ubo_state.num_enabled;
     if(!v->bin || v->constant_data_size>QGPU_MAX_AUX_BYTES || (v->constant_data_size&3) ||
-        v->constant_data_size>v->info.size-codeBytes || c->num_ubos>2 ||
-        c->consts_ubo.idx<0 || c->consts_ubo.idx>=2 ||
+        v->constant_data_size>v->info.size-codeBytes || c->num_ubos>(app?9u:2u) ||
+        (v->constant_data_size && (c->consts_ubo.idx<0 || c->consts_ubo.idx>=(int)c->num_ubos)) ||
         c->ubo_state.num_enabled>QGPU_MAX_AUX_RANGES)return false;
     a->bytes=v->constant_data_size;
     if(v->constlen>c->offsets.ubo) {
-        if(!c->num_ubos || c->consts_ubo.idx>=(int)c->num_ubos)return false;
-        a->pointerBase=c->offsets.ubo*4;a->pointerCount=c->num_ubos;a->constantIndex=c->consts_ubo.idx;
+        if(!c->num_ubos)return false;
+        a->pointerBase=c->offsets.ubo*4;a->pointerCount=c->num_ubos;
+        a->constantIndex=a->bytes?c->consts_ubo.idx:0;
     }
     for(unsigned i=0;i<c->ubo_state.num_enabled;++i) {
         const struct ir3_ubo_range *r=&c->ubo_state.range[i];
-        if(r->ubo.bindless || r->ubo.global || r->ubo.block!=(unsigned)c->consts_ubo.idx ||
-            r->end<r->start || (r->offset|r->start|r->end)&3)return false;
+        if(r->ubo.bindless || r->ubo.global || r->end<r->start || (r->offset|r->start|r->end)&3)return false;
         if(r->offset>=v->constlen*16)continue;
         uint32_t bytes=MIN2(r->end-r->start,v->constlen*16-r->offset);
         if(!bytes)continue;
-        a->ranges[a->rangeCount++]=(QGPUAuxRange){r->start/4,r->offset/4,bytes/4};
+        if(a->bytes && r->ubo.block==(unsigned)c->consts_ubo.idx)
+            a->ranges[a->rangeCount++]=(QGPUAuxRange){r->start/4,r->offset/4,bytes/4};
+        else if(r->ubo.block<8 && (app&(1u<<r->ubo.block)))
+            p->ubo.ranges[p->ubo.rangeCount++]=(QGPUUniformRange){r->ubo.block,r->start/4,r->offset/4,bytes/4};
+        else return false;
     }
-    if(!a->pointerCount && !a->rangeCount)return false;
-    memcpy(data,(const uint8_t *)v->bin+codeBytes,a->bytes);
+    if(a->bytes && !a->pointerCount && !a->rangeCount)return false;
+    if(a->bytes)memcpy(data,(const uint8_t *)v->bin+codeBytes,a->bytes);
     return true;
 }

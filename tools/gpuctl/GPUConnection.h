@@ -60,6 +60,8 @@ public:
     kern_return_t metalTimingSnapshot(uint64_t &);
     kern_return_t reportMetalFailure(const Diagnostics::MetalFailure &);
     kern_return_t metalDiagnosticConfiguration(bool registryEnabled,uint64_t &version);
+    kern_return_t uniformBufferPolicy(bool enabled);
+    kern_return_t uniformBufferStatistics(UniformBuffers::Statistics &);
     kern_return_t liveStatistics(uint32_t scope,Diagnostics::LiveSnapshot &);
 };
 struct Info { uint64_t version, chip, gmemBytes, features, state, blockers; };
