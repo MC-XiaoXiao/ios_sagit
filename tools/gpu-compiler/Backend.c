@@ -14,6 +14,7 @@
 #include "compiler/glsl/standalone.h"
 #include "compiler/nir/nir_builder.h"
 #include "QcomInterface.h"
+#include "QcomAuxConstants.h"
 extern struct gl_shader_program *qgpu_standalone_source(const char *, unsigned,
     struct gl_context *, char *, unsigned);
 static bool remap_buffers(nir_shader *nir, const struct gl_program *program,QGPUProgramDescription *description,bool constantWindows) {
@@ -966,10 +967,12 @@ static bool qgpu_check_zero_texture_contributions(void) {
 #endif
 
 static bool compile_variant(struct qgpu_prepared_shader *prepared, unsigned kind,
-    QGPUProgramDescription *description, uint32_t *code, uint32_t *immediates, bool msaa, bool fullWindow, char *error, unsigned errorBytes,
+    QGPUProgramDescription *description, uint32_t *code, uint32_t *immediates, uint32_t *auxData, bool msaa, bool fullWindow, char *error, unsigned errorBytes,
     bool *msaaInvariant, struct ir3_shader **reusable) {
     if (msaaInvariant) *msaaInvariant=false;
     struct ir3_compiler *compiler=prepared->compiler;
+    // Bound promotion before IR3 allocates constants; keep the validated profile.
+    compiler->max_const_compute=compiler->max_const_frag=compiler->max_const_geom=compiler->max_const_safe=128;
     struct ir3_shader *shader=reusable?*reusable:NULL;
     if(reusable)*reusable=NULL;
     nir_shader *nir=NULL;
@@ -1009,6 +1012,9 @@ static bool compile_variant(struct qgpu_prepared_shader *prepared, unsigned kind
     // A zero-initialized real_wavesize means SINGLE_ONLY, not automatic.
     // Let IR3 choose the A540 fragment wave from register/branch pressure.
     // Keep the existing API subgroup lowering and other stages unchanged.
+    if(!qgpu_no_application_ubos(nir)) {
+        snprintf(error,errorBytes,"Application UBO bindings are not supported by this compiler profile");goto done;
+    }
     shader=ir3_shader_from_nir(compiler,nir,&(struct ir3_shader_options){
         .num_reserved_user_consts=qgpu_memory_constants(description)/4,
         .api_wavesize=IR3_SINGLE_ONLY,
@@ -1027,8 +1033,8 @@ variant:
     if (!v || !v->bin) goto done;
     qgpu_pad_memory_constants(v,description);
     const struct ir3_const_state *c=ir3_const_state(v);
-    if ((v->pvtmem_size && (v->pvtmem_per_wave || v->pvtmem_size>QGPU_MAX_PRIVATE_BYTES || (v->pvtmem_size&511))) || v->shared_size>QGPU_MAX_THREADGROUP_BYTES || v->constant_data_size || c->num_ubos ||
-        !v->info.size || v->info.size>QGPU_MAX_CODE_WORDS*4 || v->instrlen>QGPU_MAX_INSTRUCTION_UNITS || v->constlen>128 ||
+    if ((v->pvtmem_size && (v->pvtmem_per_wave || v->pvtmem_size>QGPU_MAX_PRIVATE_BYTES || (v->pvtmem_size&511))) || v->shared_size>QGPU_MAX_THREADGROUP_BYTES || !qgpu_export_aux_constants(v,description,auxData) ||
+        !v->info.size || v->instrlen>QGPU_MAX_INSTRUCTION_UNITS || v->constlen>128 ||
         c->immediates_count>512 || v->num_samp>(kind==0?QGPU_STAGE_TEXTURE_COUNT:QGPU_GRAPHICS_TEXTURE_COUNT) || !qgpu_export_interface(v,description)) {
         snprintf(error,errorBytes,"Shader exceeds A540 profile (code=%u bytes, instrlen=%u, constants=%u, private=%u, shared=%u)",
             v->info.size,v->instrlen,v->constlen,v->pvtmem_size,v->shared_size);goto done;
@@ -1036,7 +1042,7 @@ variant:
     description->sampleFlags|=msaa?QGPU_SAMPLE_MSAA:0;
     QGPUProgramDescription *p=description;
     p->privateBytes=v->pvtmem_size;
-    p->stage=kind;p->codeWords=v->info.size/4;p->instrlen=v->instrlen;p->constlen=v->constlen;
+    p->stage=kind;p->instrlen=v->instrlen;p->constlen=v->constlen;
     p->fullRegs=v->info.max_reg<0?1:v->info.max_reg+1;p->halfRegs=v->info.max_half_reg+1;
     p->branchStack=ir3_shader_branchstack_hw(v);p->threadSize=v->info.double_threadsize;
     // ir3_info hardcodes the a6xx 64/128 widths. A540 uses 32/64.
@@ -1055,7 +1061,8 @@ variant:
         (fullWindow?QGPU_CONSTANT_WINDOWS_REQUIRED:0)|
         (v->has_barrier?QGPU_THREADGROUP_BARRIER:0)|(p->threadgroupMask?QGPU_DYNAMIC_THREADGROUP:0);p->textureCount=v->num_samp;
     if (!p->threadgroupMask) p->sharedBytes=v->shared_size;
-    memcpy(code,v->bin,v->info.size);memcpy(immediates,c->immediates,c->immediates_count*4);ok=true;
+    memset(code,0,p->codeWords*4);
+    memcpy(code,v->bin,v->constant_data_size?v->info.constant_data_offset:v->info.size);memcpy(immediates,c->immediates,c->immediates_count*4);ok=true;
     // The pinned A5xx backend consumes key.msaa for sample/centroid
     // barycentrics. The standalone path does not always refresh shader_info
     // before creating the key mask, so also inspect actual finalized NIR and
@@ -1082,14 +1089,14 @@ done:
     return ok;
 }
 static bool compile_variants(struct qgpu_prepared_shader *prepared, unsigned kind,
-    QGPUProgramDescription *description, uint32_t *code, uint32_t *immediates, QGPUProgramVariant *msaa,
+    QGPUProgramDescription *description, uint32_t *code, uint32_t *immediates, uint32_t *auxData, QGPUProgramVariant *msaa,
     bool fullWindow, char *error, unsigned errorBytes) {
     bool invariant=false;
     struct ir3_shader *shared=NULL;
-    bool ok=compile_variant(prepared,kind,description,code,immediates,false,fullWindow,error,errorBytes,&invariant,kind==2?&shared:NULL);
+    bool ok=compile_variant(prepared,kind,description,code,immediates,auxData,false,fullWindow,error,errorBytes,&invariant,kind==2?&shared:NULL);
     if (!ok || kind!=2)return ok;
     if (!invariant) {
-        ok=compile_variant(prepared,kind,&msaa->info,msaa->code,msaa->immediates,true,fullWindow,error,errorBytes,NULL,&shared);
+        ok=compile_variant(prepared,kind,&msaa->info,msaa->code,msaa->immediates,msaa->auxData,true,fullWindow,error,errorBytes,NULL,&shared);
         if(shared)ir3_shader_destroy(shared);
         return ok;
     }
@@ -1098,6 +1105,7 @@ static bool compile_variants(struct qgpu_prepared_shader *prepared, unsigned kin
     // GPU admission still sees its normal sample-mode marker and validations.
     msaa->info=*description;msaa->info.sampleFlags|=QGPU_SAMPLE_MSAA;
     memcpy(msaa->code,code,sizeof(msaa->code));memcpy(msaa->immediates,immediates,sizeof(msaa->immediates));
+    memcpy(msaa->auxData,auxData,sizeof(msaa->auxData));
     return true;
 }
 static void destroy_prepared_shader(struct qgpu_prepared_shader *prepared, unsigned kind) {
@@ -1132,7 +1140,7 @@ static int qgpu_check_msaa_reuse(void) {
         if(ok && cases[i].window)ok=p.description.constantWindowCount!=0;
         for(unsigned full=0;ok && full<(cases[i].window?2u:1u);++full) {
             QGPUProgramVariant base={0},independent={0},pairedBase={0},pairedMSAA={0};bool invariant=false;
-            ok=compile_variant(&p,2,&base.info,base.code,base.immediates,false,full,error,sizeof(error),&invariant,NULL);
+            ok=compile_variant(&p,2,&base.info,base.code,base.immediates,base.auxData,false,full,error,sizeof(error),&invariant,NULL);
             // These low-pressure fragments must reach FOUR_QUADS through
             // IR3's normal selection, including independent MSAA/window forms.
             if(ok && (!base.info.threadSize || base.info.subgroupSize!=64)) {
@@ -1142,8 +1150,8 @@ static int qgpu_check_msaa_reuse(void) {
             if(ok && invariant!=cases[i].reusable)
                 snprintf(error,sizeof(error),"reuse decision=%u expected=%u",invariant,cases[i].reusable);
             ok=ok && invariant==cases[i].reusable &&
-                compile_variant(&p,2,&independent.info,independent.code,independent.immediates,true,full,error,sizeof(error),NULL,NULL) &&
-                compile_variants(&p,2,&pairedBase.info,pairedBase.code,pairedBase.immediates,&pairedMSAA,full,error,sizeof(error)) &&
+                compile_variant(&p,2,&independent.info,independent.code,independent.immediates,independent.auxData,true,full,error,sizeof(error),NULL,NULL) &&
+                compile_variants(&p,2,&pairedBase.info,pairedBase.code,pairedBase.immediates,pairedBase.auxData,&pairedMSAA,full,error,sizeof(error)) &&
                 !memcmp(&base,&pairedBase,sizeof(base)) && !memcmp(&independent,&pairedMSAA,sizeof(independent));
         }
         destroy_prepared_shader(&p,2);
@@ -1161,17 +1169,17 @@ int qgpu_compile_glsl(const char *source, unsigned kind, QGPUProgramImage *out, 
         // both variants without promotion instead of losing shader support.
         // Clear unused code tails too so the resulting image is canonical.
         memset(&out->info,0,sizeof(out->info));memset(out->code,0,sizeof(out->code));
-        memset(out->immediates,0,sizeof(out->immediates));memset(&out->msaa,0,sizeof(out->msaa));
+        memset(out->immediates,0,sizeof(out->immediates));memset(out->auxData,0,sizeof(out->auxData));memset(&out->msaa,0,sizeof(out->msaa));
         memset(&out->constantWindow,0,sizeof(out->constantWindow));memset(&out->msaaConstantWindow,0,sizeof(out->msaaConstantWindow));
         struct qgpu_prepared_shader prepared={};
         bool ok=prepare_shader(source,kind,&prepared,attempt==0,error,errorBytes);
         // Preserve promotion metadata on preparation failure so the existing
         // no-promotion fallback can still retry the same source.
         out->info=prepared.description;
-        if(ok)ok=compile_variants(&prepared,kind,&out->info,out->code,out->immediates,&out->msaa,false,error,errorBytes);
+        if(ok)ok=compile_variants(&prepared,kind,&out->info,out->code,out->immediates,out->auxData,&out->msaa,false,error,errorBytes);
         if(ok && kind==2 && out->info.constantWindowCount) {
             const bool specialized=compile_variants(&prepared,kind,&out->constantWindow.info,out->constantWindow.code,
-                out->constantWindow.immediates,&out->msaaConstantWindow,true,error,errorBytes);
+                out->constantWindow.immediates,out->constantWindow.auxData,&out->msaaConstantWindow,true,error,errorBytes);
             if(!specialized) {
                 // An optional optimization cannot remove ordinary support.
                 memset(&out->constantWindow,0,sizeof(out->constantWindow));
@@ -1219,10 +1227,10 @@ int qgpu_compile_nir(nir_shader *input,const QGPUProgramDescription *reflection,
             ir3_nir_lower_io_to_temporaries(nir);
         }
         out->info=p.description;
-        if(ok)ok=compile_variants(&p,kind,&out->info,out->code,out->immediates,&out->msaa,false,error,errorBytes);
+        if(ok)ok=compile_variants(&p,kind,&out->info,out->code,out->immediates,out->auxData,&out->msaa,false,error,errorBytes);
         if(ok && kind==2 && out->info.constantWindowCount) {
             bool specialized=compile_variants(&p,kind,&out->constantWindow.info,out->constantWindow.code,
-                out->constantWindow.immediates,&out->msaaConstantWindow,true,error,errorBytes);
+                out->constantWindow.immediates,out->constantWindow.auxData,&out->msaaConstantWindow,true,error,errorBytes);
             if(!specialized){memset(&out->constantWindow,0,sizeof(out->constantWindow));memset(&out->msaaConstantWindow,0,sizeof(out->msaaConstantWindow));error[0]=0;}
         }
         destroy_prepared_shader(&p,kind);

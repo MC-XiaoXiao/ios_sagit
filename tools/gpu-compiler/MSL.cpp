@@ -32,20 +32,22 @@ class Statements {
         if (!at(s)) fail(std::string("expected ")+s+" in statement");
         ++pos;
     }
-    std::vector<std::string> until(const char *delimiter) {
+    std::vector<std::string> until(const char *delimiter,bool aggregate=false) {
         std::vector<std::string> out;
-        unsigned parens=0,brackets=0,ternaries=0;
+        unsigned parens=0,brackets=0,ternaries=0,braces=0;
         while (pos<tokens.size()) {
             auto s=tokens[pos];
-            if (!parens && !brackets && !ternaries && s==delimiter) { ++pos;return out; }
-            if (s=="{" || s=="}" || s==";") fail("unterminated or unsupported expression");
+            if (!parens && !brackets && !ternaries && !braces && s==delimiter) { ++pos;return out; }
+            if(s=="{" && aggregate)++braces;
+            else if(s=="}" && aggregate && braces)--braces;
+            else if(s=="{" || s=="}" || s==";")fail("unterminated or unsupported expression");
             if (s=="(") ++parens;
             else if (s==")") { if (!parens) fail("unbalanced expression");--parens; }
             else if (s=="[") ++brackets;
             else if (s=="]") { if (!brackets) fail("unbalanced subscript");--brackets; }
             else if (!parens && !brackets && s=="?") ++ternaries;
             else if (!parens && !brackets && s==":" && ternaries) --ternaries;
-            if (parens>64 || brackets>64 || ternaries>64) fail("expression nesting limit exceeded");
+            if (parens>64 || brackets>64 || ternaries>64 || braces>1) fail("expression nesting limit exceeded");
             out.push_back(s);++pos;
         }
         fail("unterminated expression");return {};
@@ -60,8 +62,8 @@ class Statements {
     }
     std::string local(const std::vector<std::string> &part) {
         if (!part.empty() && part[0]=="threadgroup") return shared(part);
-        if (!part.empty() && (part[0]=="constexpr" || part[0]=="constant")) return sampler(part);
-        size_t i=0;bool constant=i<part.size() && part[i]=="const";
+        if (part.size()>1 && (part[0]=="constexpr" || part[0]=="constant") && part[1]=="sampler") return sampler(part);
+        size_t i=0;bool constant=i<part.size() && (part[i]=="const" || part[i]=="constexpr" || part[i]=="constant");
         if (constant) ++i;
         if (i==part.size() || !isType(part[i])) { fail("unsupported local type");return {}; }
         auto type=part[i++];std::string code=constant?"const ":"";code+=typeName(type)+" ";
@@ -69,7 +71,7 @@ class Statements {
         while (i<part.size()) {
             if (!first) { if (part[i++]!=",") fail("invalid local declaration");code+=","; }
             if (i==part.size()) fail("missing local name");
-            const auto name=part[i++];std::string arraySuffix;
+            const auto name=part[i++];std::string arraySuffix;unsigned arrayCount=0;
             if(i<part.size() && part[i]=="[") {
                 if(i+2>=part.size() || part[i+2]!="]" || part[i+1].empty() || part[i+1].size()>4 ||
                     part[i+1].find_first_not_of("0123456789")!=std::string::npos)fail("private arrays require a constant positive length");
@@ -81,12 +83,32 @@ class Statements {
                     components=unsigned(element.back()-'0');
                 }
                 const auto count=std::stoul(part[i+1]);
-                if(!count || count>QGPU_MAX_PRIVATE_BYTES/((components==3?4:components)*4))fail("private array exceeds the bounded A540 storage profile");
-                arraySuffix="["+part[i+1]+"]";i+=3;
-                if(constant || (i<part.size() && part[i]=="="))fail("private array initializers are unsupported");
+                if(!count || count>(constant?QGPU_MAX_AUX_BYTES/16:QGPU_MAX_PRIVATE_BYTES/((components==3?4:components)*4)))fail("private array exceeds the bounded A540 storage profile");
+                arraySuffix="["+part[i+1]+"]";arrayCount=unsigned(count);i+=3;
+                if(!constant && i<part.size() && part[i]=="=")fail("private array initializers are unsupported");
             }
             code+=declare(type,name,!arraySuffix.empty())+arraySuffix;first=false;
             if (i<part.size() && part[i]=="=") {
+                if(arrayCount) {
+                    ++i;
+                    if(i==part.size() || part[i++]!="{")fail("constant arrays require a brace initializer");
+                    code+=" = "+typeName(type)+arraySuffix+"(";
+                    unsigned elements=0;
+                    while(i<part.size() && part[i]!="}") {
+                        const size_t first=i;unsigned parens=0;
+                        while(i<part.size() && (parens || (part[i]!="," && part[i]!="}"))) {
+                            if(part[i]=="(")++parens;
+                            else if(part[i]==")") {if(!parens)fail("unbalanced array initializer");--parens;}
+                            ++i;
+                        }
+                        if(first==i || parens || elements==arrayCount)fail("invalid constant array initializer");
+                        if(elements++)code+=",";
+                        code+=expression({part.begin()+first,part.begin()+i});
+                        if(i<part.size() && part[i]==",")++i;
+                    }
+                    if(i==part.size() || part[i++]!="}" || elements!=arrayCount)fail("constant array initializer count mismatch");
+                    code+=")";continue;
+                }
                 ++i;size_t start=i;unsigned parens=0;
                 while (i<part.size() && (parens || part[i]!=",")) {
                     if (part[i]=="(") ++parens;
@@ -128,7 +150,7 @@ class Statements {
             bool forLoop=at("for");++pos;scope(true);take("(");std::string init,step,cond;
             bool infinite=false;
             if (forLoop) {
-                bool decl=declaration();auto first=until(";");init=first.empty()?"":decl?local(first):expression(first);
+                bool decl=declaration();auto first=until(";",decl);init=first.empty()?"":decl?local(first):expression(first);
                 auto test=until(";");infinite=test.empty() || test==std::vector<std::string>{"true"};cond=test.empty()?"true":condition(test);
                 auto last=until(")");if (!last.empty()) step=expression(last);
             } else { auto test=until(")");infinite=test==std::vector<std::string>{"true"};cond=condition(test); }
@@ -171,7 +193,7 @@ class Statements {
             ++pos;take("(");take(")");take(";");return finish(demote(),Fall);
         }
         if (at(";")) { ++pos;return finish(";\n",Fall); }
-        bool decl=declaration();auto part=until(";");if (part.empty()) fail("empty statement");
+        bool decl=declaration();auto part=until(";",decl);if (part.empty()) fail("empty statement");
         return finish((decl?local(part):expression(part))+";\n",Fall);
     }
 public:

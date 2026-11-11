@@ -301,10 +301,12 @@ struct Program {
     uint32_t constantWindowCount;
     QGPUConstantWindow constantWindows[QGPU_MAX_CONSTANT_WINDOWS];
     uint32_t privateBytes; // per physical fiber and shader stage; not threadgroup memory
+    QGPUAuxConstants aux;
     const uint32_t *code, *immediates;
     const char *name;
     const Program *msaa;
     const Program *constantWindow=nullptr;
+    const uint32_t *auxData=nullptr;
 };
 inline const Program &rasterProgram(const Program &p,uint32_t samples) {
     return samples>1 && p.msaa?*p.msaa:p;
@@ -409,9 +411,11 @@ inline bool sameSemantic(const QGPUVarying &a, const QGPUVarying &b) {
     for (unsigned i=0;i<4;++i) if (a.semantic[i]!=b.semantic[i]) return false;
     return true;
 }
+template<class P> inline uint32_t memoryConstantWords(const P &p);
 template<class P> inline bool validInterface(const P &p) {
     GPU::PrivateMemory::Plan privateMemory;
     if(!GPU::PrivateMemory::plan(p.stage,p.privateBytes,privateMemory))return false;
+    if(!GPU::AuxConstants::valid(p,memoryConstantWords(p)))return false;
     if((p.flags&QGPU_SIMD_MATRIX) && (p.stage!=Compute || p.subgroupSize!=64))return false;
     if(p.branchStack>MaxBranchStack ||
         ((p.flags&QGPU_THREADGROUP_BARRIER) && p.branchStack>MaxBarrierBranchStack))return false;

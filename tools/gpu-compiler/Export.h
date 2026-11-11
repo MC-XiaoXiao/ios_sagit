@@ -3,6 +3,7 @@
 // Export the compiler's real register/constant allocation alongside its code.
 #include "compiler/nir/nir_builder.h"
 #include "QcomInterface.h"
+#include "QcomAuxConstants.h"
 static QGPUProgramDescription qcom_interface;
 // GL links storage blocks in active-resource order. Metal bindings are explicit;
 // remap the constant block indices before IR3 lowers SSBO instructions.
@@ -43,8 +44,9 @@ static void qcom_export_program(struct ir3_shader_variant *v, const uint32_t *co
     const char *path = getenv("QCOM_IR3_OUTPUT");
     if (!path) return;
     const struct ir3_const_state *c = ir3_const_state(v);
-    if ((v->pvtmem_size && (v->pvtmem_per_wave || v->pvtmem_size>QGPU_MAX_PRIVATE_BYTES || (v->pvtmem_size&511))) || v->shared_size>QGPU_MAX_THREADGROUP_BYTES || v->constant_data_size || c->num_ubos ||
-        v->info.size > QGPU_MAX_CODE_WORDS*4 || v->instrlen > QGPU_MAX_INSTRUCTION_UNITS || v->constlen > 128 ||
+    uint32_t auxData[QGPU_MAX_AUX_BYTES/4]={0};
+    if ((v->pvtmem_size && (v->pvtmem_per_wave || v->pvtmem_size>QGPU_MAX_PRIVATE_BYTES || (v->pvtmem_size&511))) || v->shared_size>QGPU_MAX_THREADGROUP_BYTES || !qgpu_export_aux_constants(v,&qcom_interface,auxData) ||
+        !v->info.size || v->instrlen > QGPU_MAX_INSTRUCTION_UNITS || v->constlen > 128 ||
         v->num_samp > (v->type==MESA_SHADER_COMPUTE?QGPU_STAGE_TEXTURE_COUNT:QGPU_GRAPHICS_TEXTURE_COUNT) || !qgpu_export_interface(v,&qcom_interface))
         errx(1, "shader exceeds A540 profile (code=%u bytes, instrlen=%u, constants=%u, private=%u, shared=%u, data=%u, UBOs=%u)",
              v->info.size,v->instrlen,v->constlen,v->pvtmem_size,v->shared_size,v->constant_data_size,c->num_ubos);
@@ -53,7 +55,7 @@ static void qcom_export_program(struct ir3_shader_variant *v, const uint32_t *co
     fprintf(out, "{\"metadata\":{");
 #define FIELD(name, value) fprintf(out, "\"" name "\":%u,", (unsigned)(value))
     FIELD("stage", v->type == MESA_SHADER_COMPUTE ? 0 : v->type == MESA_SHADER_VERTEX ? 1 : 2);
-    FIELD("codeWords", v->info.size / 4);
+    FIELD("codeWords", qcom_interface.codeWords);
     FIELD("instrlen", v->instrlen);
     FIELD("constlen", v->constlen);
     FIELD("privateBytes",v->pvtmem_size);
@@ -131,12 +133,20 @@ static void qcom_export_program(struct ir3_shader_variant *v, const uint32_t *co
         fprintf(out,"%s{\"components\":%u,\"mode\":%u,\"regid\":%u,\"mask\":%u,\"inloc\":%u}",
             i?",":"",io->components,io->mode,io->regid,io->mask,io->inloc);
     }
-    fprintf(out, "]},\"code\":[");
+    const QGPUAuxConstants *aux=&qcom_interface.aux;
+    fprintf(out, "],\"aux\":{\"bytes\":%u,\"pointerBase\":%u,\"pointerCount\":%u,\"constantIndex\":%u,\"rangeCount\":%u,\"ranges\":[",
+        aux->bytes,aux->pointerBase,aux->pointerCount,aux->constantIndex,aux->rangeCount);
+    for(unsigned i=0;i<QGPU_MAX_AUX_RANGES;++i)fprintf(out,"%s{\"source\":%u,\"destination\":%u,\"words\":%u}",
+        i?",":"",aux->ranges[i].source,aux->ranges[i].destination,aux->ranges[i].words);
+    fprintf(out, "]}},\"code\":[");
 #undef FIELD
-    for (unsigned i = 0; i < v->info.size / 4; ++i) fprintf(out, "%s%u", i ? "," : "", code[i]);
+    const uint32_t isaBytes=v->constant_data_size?v->info.constant_data_offset:v->info.size;
+    for (unsigned i = 0; i < qcom_interface.codeWords; ++i) fprintf(out, "%s%u", i ? "," : "", i<isaBytes/4?code[i]:0);
     fprintf(out, "],\"immediates\":[");
     for (unsigned i = 0; i < c->immediates_count; ++i)
         fprintf(out, "%s%u", i ? "," : "", c->immediates[i]);
+    fprintf(out, "],\"auxData\":[");
+    for(unsigned i=0;i<aux->bytes/4;++i)fprintf(out,"%s%u",i?",":"",auxData[i]);
     fprintf(out, "]}\n");
     if (fclose(out)) err(1, "write compiler metadata");
 }

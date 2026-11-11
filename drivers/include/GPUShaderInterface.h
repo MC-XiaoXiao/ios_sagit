@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause
 #pragma once
+#include "GPUAuxConstants.h"
 #include <stdint.h>
 // Bounded A540 per-fiber private storage; compute only.
 #define QGPU_MAX_PRIVATE_BYTES 1024

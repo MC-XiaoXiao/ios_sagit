@@ -246,7 +246,8 @@ class PipelineEncoder {
     // Immutable ISA is copied once per backing IB, independently of GPU state
     // reloads. The native gate keeps each source image alive and immutable
     // throughout encoding; only these owned copies are ever GPU-readable.
-    struct ShaderObject {const uint32_t *code=nullptr;uint64_t address=0;uint32_t words=0;};
+    struct ShaderObject {const uint32_t *code=nullptr;uint64_t address=0;uint32_t words=0;
+        const uint32_t *auxData=nullptr;uint64_t auxAddress=0;uint32_t auxBytes=0;};
     ShaderObject shaderObjects[16]{};
     unsigned nextShaderObject=0;
     uint64_t shaderObjectHits=0,shaderObjectSavedBytes=0;
@@ -444,6 +445,16 @@ class PipelineEncoder {
     uint32_t block(const GPU::Shader::Program &program) const {
         return program.stage == GPU::Shader::Compute ? 13 : program.stage == GPU::Shader::Vertex ? 8 : 12;
     }
+    uint64_t auxiliaryAddress(const GPU::Shader::Program &program) {
+        ShaderObject *cached=nullptr;
+        for(auto &object:shaderObjects)
+            if(object.code==program.code && object.words==program.codeWords &&
+                object.auxData==program.auxData && object.auxBytes==program.aux.bytes) {cached=&object;break;}
+        if(cached && cached->auxAddress)return cached->auxAddress;
+        const auto address=upload(program.auxData,program.aux.bytes/4);
+        if(cached && status==GPU::Result::Success)cached->auxAddress=address;
+        return address;
+    }
     void constants(const GPU::Shader::Program &program, const uint32_t *driver, uint32_t driverWords,const uint32_t *threadgroup=nullptr) {
         uint32_t values[515] = {}; uint32_t n = program.constlen*4;
         if (n > 512 || (program.immediateCount && program.immediateBase+program.immediateCount > n) ||
@@ -452,11 +463,26 @@ class PipelineEncoder {
         }
         uint32_t prefix=GPU::Shader::memoryConstantWords(program);
         if (prefix && (!threadgroup || n<prefix)) {status=GPU::Result::Invalid;return;}
+        if(!GPU::AuxConstants::valid(program,prefix) || (program.aux.bytes && !program.auxData)) {
+            status=GPU::Result::Invalid;return;
+        }
         if (!n) return;
         values[0] = (block(program)<<18) | (program.constlen<<22); values[1] = 1; // direct constants
         for (uint32_t i=0;i<prefix;++i) values[3+i]=threadgroup[i];
         for (uint32_t i=0;i<program.immediateCount;++i) values[3+program.immediateBase+i] = program.immediates[i];
         for (uint32_t i=0;i<program.driverCount;++i) values[3+program.driverBase+i] = driver[i];
+        for(unsigned j=0;j<program.aux.rangeCount;++j) {
+            const auto &range=program.aux.ranges[j];
+            for(unsigned i=0;i<range.words;++i)values[3+range.destination+i]=program.auxData[range.source+i];
+        }
+        if(program.aux.pointerCount) {
+            const auto address=auxiliaryAddress(program);
+            if(status!=GPU::Result::Success)return;
+            const auto at=3+program.aux.pointerBase+2*program.aux.constantIndex;
+            values[at]=uint32_t(address);values[at+1]=uint32_t(address>>32);
+            // Other entries are unused GL default-uniform holes, proven by
+            // the compiler before its own constant UBO is introduced.
+        }
         p(0x30,values,n+3);
     }
     void vertexDriverConstants(const GPU::Shader::Program &program,const uint32_t *driver,const uint32_t *memory) {
@@ -510,7 +536,7 @@ class PipelineEncoder {
         else {
             address=upload(program.code,program.codeWords);
             if(status==GPU::Result::Success) {
-                shaderObjects[nextShaderObject]={program.code,address,program.codeWords};
+                shaderObjects[nextShaderObject]={program.code,address,program.codeWords,program.auxData,0,program.aux.bytes};
                 nextShaderObject=(nextShaderObject+1)%16;
             }
         }

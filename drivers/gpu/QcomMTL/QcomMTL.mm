@@ -2984,10 +2984,10 @@ static void reportUnsupportedMetalCall(id object,SEL selector) {
     }
     const auto *stored = static_cast<const QGPUProgramImage *>(_image.bytes);
     memcpy(&program,&stored->info,sizeof(stored->info)); program.id = handle.id;
-    program.code = stored->code; program.immediates = stored->immediates; program.name = stored->name;
+    program.auxData=stored->auxData; program.code = stored->code; program.immediates = stored->immediates; program.name = stored->name;
     if (program.stage==GPU::Shader::Fragment) {
         memcpy(&_msaaProgram,&stored->msaa.info,sizeof(stored->msaa.info));_msaaProgram.id=handle.id;
-        _msaaProgram.code=stored->msaa.code;_msaaProgram.immediates=stored->msaa.immediates;_msaaProgram.name=stored->name;
+        _msaaProgram.auxData=stored->msaa.auxData;_msaaProgram.code=stored->msaa.code;_msaaProgram.immediates=stored->msaa.immediates;_msaaProgram.name=stored->name;
         program.msaa=&_msaaProgram;
     }
     return self;
@@ -3564,6 +3564,11 @@ static bool visibleTableMatches(QcomMTLBuffer *buffer,QcomMTLFunction *function)
 - (NSUInteger)maxTotalThreadsPerThreadgroup { return _maxThreads; }
 - (NSUInteger)threadExecutionWidth { return _function->_program->subgroupSize; }
 - (NSUInteger)staticThreadgroupMemoryLength { return _function->_program->sharedBytes; }
+- (NSDictionary *)qcomComputeAuxiliaryConstantStatistics {
+    QcomMTLDevice *owner=(QcomMTLDevice *)self.device;if(!owner->_metalDiagnosticsEnabled)return nil;
+    const auto &a=_function->_program->aux;
+    return @{@"bytes":@(a.bytes),@"pointers":@(a.pointerCount),@"ranges":@(a.rangeCount)};
+}
 - (NSDictionary *)qcomComputePrivateMemoryStatistics {
     QcomMTLDevice *owner=(QcomMTLDevice *)self.device;if(!owner->_metalDiagnosticsEnabled)return nil;
     GPU::PrivateMemory::Plan plan;
@@ -3694,6 +3699,13 @@ static bool visibleTableMatches(QcomMTLBuffer *buffer,QcomMTLFunction *function)
     _tile=function;_samples=uint32_t(d.rasterSampleCount);_tileMatches=d.threadgroupSizeMatchesTileSize;
     _tileMaxThreads=MIN(d.maxTotalThreadsPerThreadgroup?:function->_maxThreads,function->_maxThreads);
     self.label=d.label;_tileDescriptor=[d copy];return self;
+}
+- (NSDictionary *)qcomGraphicsAuxiliaryConstantStatistics {
+    QcomMTLDevice *owner=(QcomMTLDevice *)self.device;
+    if(!owner->_metalDiagnosticsEnabled || _tile || !_vertex || !_fragment)return nil;
+    const auto &v=_vertex->_program->aux,&f=GPU::Shader::rasterProgram(*_fragment->_program,_samples).aux;
+    return @{@"vertex_bytes":@(v.bytes),@"vertex_ranges":@(v.rangeCount),
+        @"fragment_bytes":@(f.bytes),@"fragment_pointers":@(f.pointerCount)};
 }
 - (NSDictionary *)qcomGraphicsPrivateMemoryStatistics {
     QcomMTLDevice *owner=(QcomMTLDevice *)self.device;

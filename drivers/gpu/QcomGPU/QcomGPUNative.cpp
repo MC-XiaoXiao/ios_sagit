@@ -78,16 +78,16 @@ public:
         if (!GPU::JIT::valid(*data, GPUPrograms::Registry)) return false;
         fImage = image; image->retain();
         memcpy(&program, &data->info, sizeof(data->info)); program.id = id;
-        program.code = data->code; program.immediates = data->immediates; program.name = data->name;
+        program.auxData=data->auxData; program.code = data->code; program.immediates = data->immediates; program.name = data->name;
         if (program.stage==GPU::Shader::Fragment) {
             memcpy(&msaaProgram,&data->msaa.info,sizeof(data->msaa.info));msaaProgram.id=id;
-            msaaProgram.code=data->msaa.code;msaaProgram.immediates=data->msaa.immediates;msaaProgram.name=data->name;
+            msaaProgram.auxData=data->msaa.auxData;msaaProgram.code=data->msaa.code;msaaProgram.immediates=data->msaa.immediates;msaaProgram.name=data->name;
             program.msaa=&msaaProgram;
             if(data->constantWindow.info.codeWords) {
                 memcpy(&windowProgram,&data->constantWindow.info,sizeof(data->constantWindow.info));windowProgram.id=id;
-                windowProgram.code=data->constantWindow.code;windowProgram.immediates=data->constantWindow.immediates;windowProgram.name=data->name;
+                windowProgram.auxData=data->constantWindow.auxData;windowProgram.code=data->constantWindow.code;windowProgram.immediates=data->constantWindow.immediates;windowProgram.name=data->name;
                 memcpy(&msaaWindowProgram,&data->msaaConstantWindow.info,sizeof(data->msaaConstantWindow.info));msaaWindowProgram.id=id;
-                msaaWindowProgram.code=data->msaaConstantWindow.code;msaaWindowProgram.immediates=data->msaaConstantWindow.immediates;msaaWindowProgram.name=data->name;
+                msaaWindowProgram.auxData=data->msaaConstantWindow.auxData;msaaWindowProgram.code=data->msaaConstantWindow.code;msaaWindowProgram.immediates=data->msaaConstantWindow.immediates;msaaWindowProgram.name=data->name;
                 program.constantWindow=&windowProgram;msaaProgram.constantWindow=&msaaWindowProgram;
             }
         }
