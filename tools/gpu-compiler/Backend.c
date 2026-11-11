@@ -1027,7 +1027,7 @@ variant:
     if (!v || !v->bin) goto done;
     qgpu_pad_memory_constants(v,description);
     const struct ir3_const_state *c=ir3_const_state(v);
-    if (v->pvtmem_size || v->shared_size>QGPU_MAX_THREADGROUP_BYTES || v->constant_data_size || c->num_ubos ||
+    if ((v->pvtmem_size && (kind || v->pvtmem_per_wave || v->pvtmem_size>QGPU_MAX_PRIVATE_BYTES || (v->pvtmem_size&511))) || v->shared_size>QGPU_MAX_THREADGROUP_BYTES || v->constant_data_size || c->num_ubos ||
         !v->info.size || v->info.size>QGPU_MAX_CODE_WORDS*4 || v->instrlen>QGPU_MAX_INSTRUCTION_UNITS || v->constlen>128 ||
         c->immediates_count>512 || v->num_samp>(kind==0?QGPU_STAGE_TEXTURE_COUNT:QGPU_GRAPHICS_TEXTURE_COUNT) || !qgpu_export_interface(v,description)) {
         snprintf(error,errorBytes,"Shader exceeds A540 profile (code=%u bytes, instrlen=%u, constants=%u, private=%u, shared=%u)",
@@ -1035,6 +1035,7 @@ variant:
     }
     description->sampleFlags|=msaa?QGPU_SAMPLE_MSAA:0;
     QGPUProgramDescription *p=description;
+    p->privateBytes=v->pvtmem_size;
     p->stage=kind;p->codeWords=v->info.size/4;p->instrlen=v->instrlen;p->constlen=v->constlen;
     p->fullRegs=v->info.max_reg<0?1:v->info.max_reg+1;p->halfRegs=v->info.max_half_reg+1;
     p->branchStack=ir3_shader_branchstack_hw(v);p->threadSize=v->info.double_threadsize;

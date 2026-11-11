@@ -1092,6 +1092,61 @@ static int fenceDependencies(id<MTLDevice> device,bool events=false) {
     return 0;
 }
 
+@protocol QcomComputePrivateMemoryDiagnostics
+- (NSDictionary *)qcomComputePrivateMemoryStatistics;
+@end
+
+static int privateMemory(id<MTLDevice> device) {
+    NSError *error=nil;NSMutableString *source=[NSMutableString stringWithString:@"#include <metal_stdlib>\nusing namespace metal;\n"];
+    const unsigned counts[]={128,256};
+    for(unsigned count:counts)[source appendFormat:@"kernel void private_%u(device uint *o [[buffer(0)]],constant uint &seed [[buffer(1)]],uint i [[thread_position_in_grid]]) {uint a[%u];for(uint j=0;j<%u;j++){a[j]=(j*1664525u)^seed^(i*1013904223u);}uint k=(i*17u+seed)&%uu;o[i]=a[k]+a[(k+93u)&%uu];}\n",count,count,count,count-1,count-1];
+    auto library=[device newLibraryWithSource:source options:nil error:&error];
+    id<MTLComputePipelineState> pipelines[2];id<MTLBuffer> outputs[2];
+    constexpr unsigned words=4096,rounds=8;const unsigned guard=getpagesize(),bytes=words*4+guard*2;
+    for(unsigned n=0;n<2;++n) {
+        auto function=library?[library newFunctionWithName:[NSString stringWithFormat:@"private_%u",counts[n]]]:nil;
+        pipelines[n]=function?[device newComputePipelineStateWithFunction:function error:&error]:nil;
+        outputs[n]=[device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+        auto pipeline=pipelines[n];
+        if(!pipeline || !outputs[n].contents || ![pipeline respondsToSelector:@selector(qcomComputePrivateMemoryStatistics)]) {
+            fprintf(stderr,"Private memory setup: %s\n",error.localizedDescription.UTF8String);return 1;
+        }
+        auto stats=[(id<QcomComputePrivateMemoryDiagnostics>)pipeline qcomComputePrivateMemoryStatistics];
+        const unsigned perFiber=n?1024:512;
+        if(!stats || [stats[@"per_fiber"] unsignedIntValue]!=perFiber || [stats[@"per_sp"] unsignedIntValue]!=perFiber*1024 ||
+            [stats[@"backing_bytes"] unsignedIntValue]!=perFiber*4096 || [stats[@"sp_cores"] unsignedIntValue]!=4 ||
+            [stats[@"fibers_per_sp"] unsignedIntValue]!=1024)return 1;
+    }
+    auto queue=[device newCommandQueue];if(!queue)return 1;
+    for(unsigned round=0;round<rounds;++round) {@autoreleasepool {
+        auto commands=[queue commandBuffer];if(!commands)return 1;
+        for(unsigned n=0;n<2;++n) {
+            memset(outputs[n].contents,0xa5,bytes);
+            const uint32_t seed=0x71890000u+round*0x137u+n;
+            auto encoder=[commands computeCommandEncoder];if(!encoder)return 1;
+            [encoder setComputePipelineState:pipelines[n]];[encoder setBuffer:outputs[n] offset:guard atIndex:0];
+            [encoder setBytes:&seed length:sizeof(seed) atIndex:1];
+            [encoder dispatchThreads:MTLSizeMake(words,1,1) threadsPerThreadgroup:MTLSizeMake(64,1,1)];[encoder endEncoding];
+        }
+        if(!completed(commands))return 1;
+        for(unsigned n=0;n<2;++n) {
+            const auto *data=static_cast<const uint32_t *>(outputs[n].contents);const uint32_t seed=0x71890000u+round*0x137u+n;
+            for(unsigned at=0;at<bytes/4;++at) {
+                uint32_t expected=0xa5a5a5a5u;
+                if(at>=guard/4 && at<guard/4+words) {
+                    const uint32_t i=at-guard/4,k=(i*17u+seed)&(counts[n]-1);
+                    expected=((k*1664525u)^seed^(i*1013904223u))+((((k+93u)&(counts[n]-1))*1664525u)^seed^(i*1013904223u));
+                }
+                if(data[at]!=expected){fprintf(stderr,"Private memory mismatch round=%u array=%u word=%u actual=%x expected=%x\n",round,counts[n],at,data[at],expected);return 1;}
+            }
+        }
+    }}
+    auto rejected=[device newLibraryWithSource:@"#include <metal_stdlib>\nusing namespace metal;kernel void too_large(device uint *o [[buffer(0)]],uint i [[thread_position_in_grid]]){uint a[257];a[i&255u]=i;o[i]=a[i&255u];}" options:nil error:&error];
+    if(rejected || !error)return 1;
+    printf("METAL_PRIVATE_MEMORY rounds=%u threads_per_dispatch=%u per_fiber=512,1024 checked_payload_words=%u full_guards=pass mixed_program_bank_reuse=pass oversized_array_rejected=1\n",rounds,words,rounds*2*words);
+    return 0;
+}
+
 static int fences(id<MTLDevice> device) {
     id<MTLCommandQueue> producer=[device newCommandQueue],consumer=[device newCommandQueue];
     id<MTLFence> first=[device newFence],second=[device newFence];id<MTLEvent> event=[device newEvent];
@@ -2621,8 +2676,8 @@ int main(int argc, char **argv) {
         }
         if(argc==5 && strcmp(argv[4],"iosurface"))return 64;
     }
-    if ((argc != 2 && !sized && !cornerLayout) || (strcmp(argv[1], "render-feedback-test") && strcmp(argv[1], "gmem-test") && strcmp(argv[1], "gmem-policy-test") && strcmp(argv[1], "clear-target-test") && strcmp(argv[1], "clear-tail-target-test") && strcmp(argv[1], "clear-test") && strcmp(argv[1], "word-window-test") && strcmp(argv[1], "readonly-feedback-test") && strcmp(argv[1], "astc-test") && strcmp(argv[1], "fluidity-assets") && strcmp(argv[1], "fluidity-test") && strcmp(argv[1], "rg32-test") && strcmp(argv[1], "uint-texture-test") && strcmp(argv[1], "air-nir-output-test") && strcmp(argv[1], "render-clear-test") && strcmp(argv[1], "info") && strcmp(argv[1], "cleanup-test") && strcmp(argv[1], "mixed-test") && strcmp(argv[1], "constant-window-test") && strcmp(argv[1], "shader-probe") && strcmp(argv[1], "shader-empty-probe") && strcmp(argv[1], "shader-store-probe") && strcmp(argv[1], "render-probe") && strcmp(argv[1], "ca-render-probe") && strcmp(argv[1], "ca-corner-probe") && strcmp(argv[1], "blit-test") && strcmp(argv[1], "fence-test") && strcmp(argv[1], "fence-dependency-test") && strcmp(argv[1], "local-event-dependency-test") && strcmp(argv[1], "pipeline-test") && strcmp(argv[1], "air-test") && strcmp(argv[1], "jit-test") && strcmp(argv[1], "render-state-test") && strcmp(argv[1], "indexed-test") && strcmp(argv[1], "varying-test") && strcmp(argv[1], "depth-stencil-test") && strcmp(argv[1], "vertex-test") && strcmp(argv[1], "vertex-air-test") && strcmp(argv[1], "surface-test") && strcmp(argv[1], "direct-drawable-test") && strcmp(argv[1], "presentation-test") && strcmp(argv[1], "inline-test"))) {
-        fprintf(stderr, "usage: metalctl [--system] info|render-feedback-test|gmem-test|gmem-policy-test|clear-test|clear-target-test|clear-tail-target-test|word-window-test|readonly-feedback-test|astc-test|fluidity-assets|fluidity-test|rg32-test|uint-texture-test|air-nir-output-test|render-clear-test|cleanup-test|mixed-test|constant-window-test|shader-probe|shader-empty-probe|shader-store-probe|render-probe|ca-render-probe|ca-corner-probe|blit-test|fence-test|fence-dependency-test|local-event-dependency-test|pipeline-test|air-test|jit-test|render-state-test|indexed-test|varying-test|depth-stencil-test|vertex-test|vertex-air-test|surface-test|direct-drawable-test|presentation-test|inline-test\n       metalctl [--system] ca-corner-probe [x,y,width,height,radius[,scale[,clipRadius[,borderWidth]]]]\n       metalctl [--system] ca-render-probe [width height [iosurface]]\n       metalctl [--system] render-state-test [width height]\n"); return 64;
+    if ((argc != 2 && !sized && !cornerLayout) || (strcmp(argv[1], "render-feedback-test") && strcmp(argv[1], "gmem-test") && strcmp(argv[1], "gmem-policy-test") && strcmp(argv[1], "clear-target-test") && strcmp(argv[1], "clear-tail-target-test") && strcmp(argv[1], "clear-test") && strcmp(argv[1], "word-window-test") && strcmp(argv[1], "readonly-feedback-test") && strcmp(argv[1], "astc-test") && strcmp(argv[1], "fluidity-assets") && strcmp(argv[1], "fluidity-test") && strcmp(argv[1], "rg32-test") && strcmp(argv[1], "uint-texture-test") && strcmp(argv[1], "air-nir-output-test") && strcmp(argv[1], "render-clear-test") && strcmp(argv[1], "info") && strcmp(argv[1], "cleanup-test") && strcmp(argv[1], "mixed-test") && strcmp(argv[1], "constant-window-test") && strcmp(argv[1], "shader-probe") && strcmp(argv[1], "shader-empty-probe") && strcmp(argv[1], "shader-store-probe") && strcmp(argv[1], "render-probe") && strcmp(argv[1], "ca-render-probe") && strcmp(argv[1], "ca-corner-probe") && strcmp(argv[1], "blit-test") && strcmp(argv[1], "fence-test") && strcmp(argv[1], "fence-dependency-test") && strcmp(argv[1], "local-event-dependency-test") && strcmp(argv[1], "private-memory-test") && strcmp(argv[1], "pipeline-test") && strcmp(argv[1], "air-test") && strcmp(argv[1], "jit-test") && strcmp(argv[1], "render-state-test") && strcmp(argv[1], "indexed-test") && strcmp(argv[1], "varying-test") && strcmp(argv[1], "depth-stencil-test") && strcmp(argv[1], "vertex-test") && strcmp(argv[1], "vertex-air-test") && strcmp(argv[1], "surface-test") && strcmp(argv[1], "direct-drawable-test") && strcmp(argv[1], "presentation-test") && strcmp(argv[1], "inline-test"))) {
+        fprintf(stderr, "usage: metalctl [--system] info|render-feedback-test|gmem-test|gmem-policy-test|clear-test|clear-target-test|clear-tail-target-test|word-window-test|readonly-feedback-test|astc-test|fluidity-assets|fluidity-test|rg32-test|uint-texture-test|air-nir-output-test|render-clear-test|cleanup-test|mixed-test|constant-window-test|shader-probe|shader-empty-probe|shader-store-probe|render-probe|ca-render-probe|ca-corner-probe|blit-test|fence-test|fence-dependency-test|local-event-dependency-test|private-memory-test|pipeline-test|air-test|jit-test|render-state-test|indexed-test|varying-test|depth-stencil-test|vertex-test|vertex-air-test|surface-test|direct-drawable-test|presentation-test|inline-test\n       metalctl [--system] ca-corner-probe [x,y,width,height,radius[,scale[,clipRadius[,borderWidth]]]]\n       metalctl [--system] ca-render-probe [width height [iosurface]]\n       metalctl [--system] render-state-test [width height]\n"); return 64;
     }
     @autoreleasepool {
         NSError *error = nil;
@@ -2671,6 +2726,7 @@ int main(int argc, char **argv) {
         if (!strcmp(argv[1], "fence-test")) return fences(device);
         if (!strcmp(argv[1], "fence-dependency-test")) return fenceDependencies(device);
         if (!strcmp(argv[1], "local-event-dependency-test")) return fenceDependencies(device,true);
+        if (!strcmp(argv[1], "private-memory-test")) return privateMemory(device);
         if (!strcmp(argv[1], "astc-test")) return astcTextures(device);
         if (!strcmp(argv[1], "gmem-test")) return gmemTest(device);
         if (!strcmp(argv[1], "gmem-policy-test")) return gmemTest(device,true);

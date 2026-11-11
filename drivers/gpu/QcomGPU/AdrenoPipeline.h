@@ -205,6 +205,7 @@ class PipelineEncoder {
     Encoder &e;
     uint64_t ib,completionScratch,borderAddress=0,snapshotBytes=0,snapshotPrimitives=0,snapshot2DBytes=0,snapshotUncroppedBytes=0,inplacePrimitives=0;
     uint32_t scratchBytes,flushSequence=0;
+    uint64_t computePrivateAddress=0;uint32_t computePrivateBytes=0;
     // The encoded stream has a CACHE_FLUSH_TS plus timestamp wait since its
     // last shader memory write. This plans GPU ordering, not CPU-observed
     // completion. Read-only draws preserve it; color/depth and CP stores keep
@@ -513,8 +514,17 @@ class PipelineEncoder {
                 nextShaderObject=(nextShaderObject+1)%16;
             }
         }
-        // No private stack/scratch shader memory is admitted by the compiler.
-        const uint32_t object[]={uint32_t(address),uint32_t(address>>32),0,0,0,0};
+        GPU::PrivateMemory::Plan privateMemory;
+        if(!GPU::PrivateMemory::plan(program.stage,program.privateBytes,privateMemory) ||
+            (privateMemory.bytes && (privateMemory.bytes>computePrivateBytes ||
+             computePrivateAddress<completionScratch+GPU::PageBytes ||
+             !GPU::range(scratchBytes,computePrivateAddress-completionScratch,privateMemory.bytes) ||
+             (computePrivateAddress&(GPU::PageBytes-1)) || !deviceRange(computePrivateAddress,privateMemory.bytes)))) {
+            status=GPU::Result::Invalid;return 0;
+        }
+        const auto privateAddress=privateMemory.bytes?computePrivateAddress:0;
+        const uint32_t object[]={uint32_t(address),uint32_t(address>>32),privateMemory.parameter,
+            uint32_t(privateAddress),uint32_t(privateAddress>>32),privateMemory.size};
         rr(objectReg,object);
         return address;
     }
@@ -896,6 +906,7 @@ public:
         }
         return encode(allocator);
     }
+    void setComputePrivateMemory(uint64_t address,uint32_t bytes) {computePrivateAddress=address;computePrivateBytes=bytes;}
     PipelineEncoder(Encoder &encoder,uint64_t address,uint64_t scratch=0,uint32_t bytes=GPU::PageBytes,bool direct=false) :
         e(encoder),ib(address),completionScratch(scratch),scratchBytes(bytes),directShaders(direct) {}
     void renderInGMEM(const GMEMLayout &layout){drainPendingColor();deferredColorWrites=false;gmem=&layout;rasterBaselineValid=false;rasterState.invalidate();colorMemoryPublished=false;rasterCache.valid=false;}

@@ -3564,6 +3564,13 @@ static bool visibleTableMatches(QcomMTLBuffer *buffer,QcomMTLFunction *function)
 - (NSUInteger)maxTotalThreadsPerThreadgroup { return _maxThreads; }
 - (NSUInteger)threadExecutionWidth { return _function->_program->subgroupSize; }
 - (NSUInteger)staticThreadgroupMemoryLength { return _function->_program->sharedBytes; }
+- (NSDictionary *)qcomComputePrivateMemoryStatistics {
+    QcomMTLDevice *owner=(QcomMTLDevice *)self.device;if(!owner->_metalDiagnosticsEnabled)return nil;
+    GPU::PrivateMemory::Plan plan;
+    if(!GPU::PrivateMemory::plan(_function->_program->stage,_function->_program->privateBytes,plan))return nil;
+    return @{@"per_fiber":@(plan.perFiber),@"per_sp":@(plan.perSP),@"backing_bytes":@(plan.bytes),
+        @"sp_cores":@(GPU::PrivateMemory::SPCores),@"fibers_per_sp":@(GPU::PrivateMemory::FibersPerSP)};
+}
 - (BOOL)supportIndirectCommandBuffers { return NO; }
 - (MTLShaderValidation)shaderValidation { return MTLShaderValidationDisabled; }
 - (MTLResourceID)gpuResourceID { return {_function->_program->id}; }

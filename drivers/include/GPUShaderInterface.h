@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: BSD-2-Clause
 #pragma once
 #include <stdint.h>
+// Bounded A540 per-fiber private storage; compute only.
+#define QGPU_MAX_PRIVATE_BYTES 1024
 #define QGPU_MAX_VARYINGS 32
 #define QGPU_MAX_CODE_WORDS 4096u
 #define QGPU_MAX_INSTRUCTION_UNITS (QGPU_MAX_CODE_WORDS/32u)

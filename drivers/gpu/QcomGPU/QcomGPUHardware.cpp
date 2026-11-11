@@ -153,6 +153,7 @@ bool QcomGPU::publishHardwareState()
     setProperty("GPUDeviceDependencyVersion",fDeviceDependencies?1:0,32);
     setProperty("IOGPUNativeFenceDependencyVersion",fFenceDependencies?1:0,32);
     setProperty("IOGPUNativeLocalEventDependencyVersion",fLocalEventDependencies?1:0,32);
+    setProperty("IOGPUNativeComputePrivateMemoryVersion",1,32);
     setProperty("IOGPUNativeCompletionNotificationVersion",fCompletionNotifications?1:0,32);
     setProperty("IOGPUNativeSurfaceFenceVersion",fNativeSurfaceFences?1:0,32);
     publishStatistics();
@@ -346,6 +347,9 @@ void QcomGPU::publishStatistics()
     setProperty("GPUDeviceDependencySources",fDeviceDependencySources,64);
     setProperty("GPUFenceDependencyBarriers",fFenceDependencyBarriers,64);
     setProperty("GPUFenceDependencyGPUWaits",fFenceDependencyGPUWaits,64);
+    setProperty("GPUPrivateMemoryLiveBytes",fPrivateMemoryBytes,64);
+    setProperty("GPUPrivateMemoryJobs",fPrivateMemoryJobs,64);
+    setProperty("GPUPrivateMemorySubmittedBytes",fPrivateMemorySubmittedBytes,64);
     GPU::Native::Memory::Snapshot memory;
     memory.limits=nativeMemoryLimits();memory.native=fNativeMemoryUsage;
     memory.flags=fNativeAccountingFault?1:0;
@@ -878,6 +882,8 @@ bool QcomGPU::finishJob(Job &job, bool success)
             ++gmemSamples;
         }
     }
+    if(job.privateBytes>fPrivateMemoryBytes){coherent=false;success=false;fRecoveryFailed=true;}
+    else fPrivateMemoryBytes-=job.privateBytes;
     recycleScratch(job.scratch,success && coherent);
     recycleIndirectBuffer(job.ib);
     detail(GPU::Diagnostics::RetirePools);
@@ -1461,6 +1467,7 @@ bool QcomGPU::dispatchNextJob(QcomGPUNativeSubmission *selected)
             faultHardware(status==GPU::Result::Fault);return false;
         }
         job.hardwarePhases=phaseVA!=0;
+        if(job.privateBytes){++fPrivateMemoryJobs;GPU::Diagnostics::add(fPrivateMemorySubmittedBytes,job.privateBytes);}
         if(dependencyCount){++fDeviceDependencyJobs;fDeviceDependencySources+=dependencyCount;}
         if(job.native && job.native->dependencyBarrier){
             ++fFenceDependencyBarriers;if(dependencyCount)++fFenceDependencyGPUWaits;

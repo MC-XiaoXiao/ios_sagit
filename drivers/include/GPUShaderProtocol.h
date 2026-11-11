@@ -4,6 +4,7 @@
 #pragma once
 #include <GPUUserProtocol.h>
 #include <GPUShaderInterface.h>
+#include <GPUPrivateMemory.h>
 namespace GPU { namespace Shader {
 constexpr uint32_t Version = 46, MaxBindings = QGPU_STAGE_BUFFER_COUNT;
 constexpr uint32_t MaxComputeThreads = 1024, MaxComputeGroups = 65535;
@@ -299,6 +300,7 @@ struct Program {
     uint32_t textureBindings; // Zero is identity; otherwise eight logical-index nibbles.
     uint32_t constantWindowCount;
     QGPUConstantWindow constantWindows[QGPU_MAX_CONSTANT_WINDOWS];
+    uint32_t privateBytes; // per physical fiber; compute only, not threadgroup memory
     const uint32_t *code, *immediates;
     const char *name;
     const Program *msaa;
@@ -408,6 +410,8 @@ inline bool sameSemantic(const QGPUVarying &a, const QGPUVarying &b) {
     return true;
 }
 template<class P> inline bool validInterface(const P &p) {
+    GPU::PrivateMemory::Plan privateMemory;
+    if(!GPU::PrivateMemory::plan(p.stage,p.privateBytes,privateMemory))return false;
     if((p.flags&QGPU_SIMD_MATRIX) && (p.stage!=Compute || p.subgroupSize!=64))return false;
     if(p.branchStack>MaxBranchStack ||
         ((p.flags&QGPU_THREADGROUP_BARRIER) && p.branchStack>MaxBarrierBranchStack))return false;

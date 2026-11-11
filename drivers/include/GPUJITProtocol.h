@@ -23,7 +23,8 @@
         perspectiveCentroid,linearCentroid,perspectiveSample,linearSample; \
     uint32_t textureBindings; \
     uint32_t constantWindowCount; \
-    QGPUConstantWindow constantWindows[QGPU_MAX_CONSTANT_WINDOWS]
+    QGPUConstantWindow constantWindows[QGPU_MAX_CONSTANT_WINDOWS]; \
+    uint32_t privateBytes
 typedef struct QGPUProgramDescription { QGPU_PROGRAM_FIELDS; } QGPUProgramDescription;
 typedef struct QGPUProgramVariant {
     QGPUProgramDescription info;
@@ -47,7 +48,7 @@ typedef struct QGPUProgramImage {
 #include <GPUShaderProtocol.h>
 #include <stddef.h>
 namespace GPU { namespace JIT {
-constexpr uint32_t Version = 41, MaxPrograms = 256, FirstID = 0x80000000;
+constexpr uint32_t Version = 42, MaxPrograms = 256, FirstID = 0x80000000;
 constexpr uint32_t UploadChunkBytes=64*1024, UploadChunks=2;
 constexpr uint32_t uploadChunkBytes(unsigned index) {
     return index>=UploadChunks || index*UploadChunkBytes>=sizeof(QGPUProgramImage)?0:
@@ -56,11 +57,13 @@ constexpr uint32_t uploadChunkBytes(unsigned index) {
 }
 enum Selector : uint32_t { RegisterProgram = 0x1000, DeleteProgram = 0x1001 };
 struct ProgramData { uint32_t version, id; };
-static_assert(sizeof(QGPUVarying)==40 && sizeof(QGPUProgramDescription) == 2484 && sizeof(QGPUProgramImage) == 83784, "JIT image ABI");
+static_assert(sizeof(QGPUVarying)==40 && sizeof(QGPUProgramDescription) == 2488 && sizeof(QGPUProgramImage) == 83800, "JIT image ABI");
 static_assert(sizeof(QGPUProgramImage)<=UploadChunks*UploadChunkBytes && uploadChunkBytes(1)>0,"bounded two-part shader upload");
 static_assert(offsetof(Shader::Program, strides) == offsetof(QGPUProgramDescription, strides) &&
               offsetof(Shader::Program, code) >= sizeof(QGPUProgramDescription), "program prefix ABI");
 inline bool validDescription(const QGPUProgramDescription &p) {
+    GPU::PrivateMemory::Plan privateMemory;
+    if(!GPU::PrivateMemory::plan(p.stage,p.privateBytes,privateMemory))return false;
     if(p.constantWindowCount>QGPU_MAX_CONSTANT_WINDOWS)return false;
     if (p.id || p.stage > Shader::Fragment || !p.codeWords || p.codeWords > QGPU_MAX_CODE_WORDS || (p.codeWords & 31) ||
         !p.instrlen || p.instrlen > QGPU_MAX_INSTRUCTION_UNITS || p.codeWords < p.instrlen * 32 || p.codeWords > (p.instrlen + 1) * 32 ||

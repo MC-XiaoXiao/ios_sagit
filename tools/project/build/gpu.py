@@ -18,7 +18,7 @@ def build_gpu_client():
                                       'IODataQueueDataAvailable', 'IODataQueueDequeue',
                                       'IOConnectSetNotificationPort', 'IODataQueueAllocateNotificationPort'],
                        headers=['gpuctl/GPUConnection.h', 'gpuctl/CPUStatus.h', 'include/IOKitUser.h'],
-                       protocol=['PowerUserProtocol.h', 'ClockControllerProtocol.h', 'GPUUserProtocol.h', 'GPUNativeProtocol.h', 'GPUNativeDependencies.h', 'GPURenderPass.h', 'GPUMetalCapabilities.h', 'GPUNativeCompletion.h', 'GPUNativeMemory.h', 'GPUDiagnostics.h', 'GPUHardwarePhases.h', 'GPUMappingBounds.h', 'GPUJobActivity.h', 'GPUOperationActivity.h', 'GPUShaderCounters.h', 'GPUSurfaceProtocol.h', 'GPUShaderInterface.h', 'GPUShaderProtocol.h', 'GPUJITProtocol.h'],
+                       protocol=['PowerUserProtocol.h', 'ClockControllerProtocol.h', 'GPUUserProtocol.h', 'GPUNativeProtocol.h', 'GPUNativeDependencies.h', 'GPURenderPass.h', 'GPUMetalCapabilities.h', 'GPUNativeCompletion.h', 'GPUNativeMemory.h', 'GPUDiagnostics.h', 'GPUHardwarePhases.h', 'GPUMappingBounds.h', 'GPUJobActivity.h', 'GPUOperationActivity.h', 'GPUShaderCounters.h', 'GPUSurfaceProtocol.h', 'GPUShaderInterface.h', 'GPUShaderProtocol.h', 'GPUPrivateMemory.h', 'GPUJITProtocol.h'],
                        adhoc_sign=True,
                        entitlements={'org.darwin.development.gpu-control':True,
                                      'com.apple.security.iokit-user-client-class':
@@ -33,7 +33,7 @@ def build_metal_client():
     _component_clients.build_iokit_client('metalctl', ['gpuctl/metalctl.mm'],
                        headers=['gpuctl/AIRNIROutputDiagnostics.h','gpuctl/RenderClearDiagnostics.h','gpuctl/RenderFeedbackDiagnostics.h','gpuctl/GMEMDiagnostics.h', '../drivers/gpu/QcomMTL/CoreFSCache.h',
                                 '../drivers/gpu/QcomMTL/QcomMTL.h', '../drivers/gpu/QcomMTL/NativeMetal.h', 'include/IOKitUser.h'],
-                       protocol=['GPUDiagnostics.h', 'GPUUserProtocol.h','GPUNativeProtocol.h', 'GPUNativeDependencies.h','GPURenderPass.h','GPUShaderProtocol.h','GPUShaderInterface.h','GPUJITProtocol.h'],
+                       protocol=['GPUDiagnostics.h', 'GPUUserProtocol.h','GPUNativeProtocol.h', 'GPUNativeDependencies.h','GPURenderPass.h','GPUShaderProtocol.h', 'GPUPrivateMemory.h','GPUShaderInterface.h','GPUJITProtocol.h'],
                        extra_exports=['IORegistryEntryGetRegistryEntryID', 'IORegistryEntryCreateCFProperty', 'IOConnectCallMethod'],
                        frameworks=['Foundation', 'Metal', 'IOSurface', 'QuartzCore', 'CoreGraphics'], include_dirs=[source],
                        adhoc_sign=True,
@@ -48,7 +48,7 @@ def translate_gpu_msl(source):
     root = build_state.BUILD / 'obj/gpu-compiler'; root.mkdir(parents=True, exist_ok=True)
     exe = root / 'msl-frontend'; stamp = root / 'msl-frontend.json'
     sources = [build_state.TOOLS / 'gpu-compiler' / name for name in ['MSLMain.cpp','MSL.cpp','Semantic.h','Compiler.h']]
-    sources += [build_state.DRIVERS_ROOT / 'include' / name for name in ['GPUShaderInterface.h','GPUShaderProtocol.h','GPUJITProtocol.h','GPUUserProtocol.h']]
+    sources += [build_state.DRIVERS_ROOT / 'include' / name for name in ['GPUShaderInterface.h','GPUShaderProtocol.h', 'GPUPrivateMemory.h','GPUJITProtocol.h','GPUUserProtocol.h']]
     hashes = {str(path.relative_to(build_state.ROOT)):_component_native.digest(path) for path in sources}
     if not exe.exists() or not stamp.exists() or json.loads(stamp.read_text()).get('inputs') != hashes or json.loads(stamp.read_text()).get('sha256') != _component_native.digest(exe):
         config = _component_native.host('llvm-config')
@@ -603,7 +603,7 @@ def build_gpu_shaders():
     inputs = [config, *sources, build_state.TOOLS / 'gpu-compiler/Export.h', build_state.TOOLS / 'gpu-compiler/Interface.h',
               build_state.TOOLS / 'gpu-compiler/MSL.cpp', build_state.TOOLS / 'gpu-compiler/MSLMain.cpp', build_state.TOOLS / 'gpu-compiler/Compiler.h',
               build_state.TOOLS / 'gpu-compiler/Semantic.h', build_state.TOOLS / 'gpu-compiler/AIRControlFlow.h', build_state.TOOLS / 'gpu-compiler/LibraryArchive.h', build_state.TOOLS / 'gpu-compiler/FunctionConstants.h', build_state.TOOLS / 'gpu-compiler/AIRSpecialization.h', build_state.TOOLS / 'gpu-compiler/AIRIndirectCalls.h', build_state.TOOLS / 'gpu-compiler/AIRSIMD.h', build_state.TOOLS / 'gpu-compiler/AIRMatrixNIR.h', build_state.TOOLS / 'gpu-compiler/AIRVisibleFunctions.h', build_state.TOOLS / 'gpu-compiler/Source.json', build_state.TOOLS / 'gpu-compiler/AIR.cpp', build_state.SELF,
-              build_state.DRIVERS_ROOT / 'include/GPUShaderProtocol.h', build_state.DRIVERS_ROOT / 'include/GPUShaderInterface.h', build_state.DRIVERS_ROOT / 'include/GPUJITProtocol.h']
+              build_state.DRIVERS_ROOT / 'include/GPUShaderProtocol.h', build_state.DRIVERS_ROOT / 'include/GPUPrivateMemory.h', build_state.DRIVERS_ROOT / 'include/GPUShaderInterface.h', build_state.DRIVERS_ROOT / 'include/GPUJITProtocol.h']
     generated = build_state.BUILD / 'obj/drivers/generated/GPU'
     manifest = generated / 'shaders.json'; header = generated / 'GPUPrograms.h'
     hashes = {str(p.relative_to(build_state.ROOT)):_component_native.digest(p) for p in inputs}
@@ -696,7 +696,7 @@ def build_gpu_shaders():
         interface = []
         for v in m['varyings']:
             interface.append('{{'+','.join(map(str,v['semantic']))+'},'+','.join(str(v[f]) for f in ['components','mode','regid','mask','inloc','reserved'])+'}')
-        return '{'+','.join(str(m[f]) for f in fields)+',{'+','.join(map(str,m['strides']))+'},{'+','.join(interface)+'},'+str(m['attributeMask'])+',{'+','.join('{'+','.join(str(a[f]) for f in ['components','type','regid','mask'])+'}' for a in m['attributes'])+'},'+','.join(str(m[f]) for f in sampler_fields)+',{'+','.join(map(str,m['constantSamplerSlots']))+'},{'+','.join(map(str,m['constantSamplerLevelSlots']))+'},{'+','.join('{'+','.join(str(a[f]) for f in sampler_state_fields)+'}' for a in m['constantSamplers'])+'},'+str(m['colorMask'])+',{'+','.join(map(str,m['colorRegisters']))+'},'+str(m['depthReg'])+','+str(m['multisampleMask'])+','+str(m['depthTextureMask'])+','+str(m['volumeMask'])+','+str(m['imageblockMask'])+','+str(m['imageblockBindings'])+','+str(m['imageblockSampleBytes'])+','+','.join(str(m[f]) for f in sample_fields)+','+str(m['constantWindowCount'])+',{'+','.join('{'+str(v['buffer'])+','+str(v['byteOffset'])+'}' for v in m['constantWindows'])+'},Code'+symbol+',Immediates'+symbol+','+json.dumps(m['name'])+','+variant+'}'
+        return '{'+','.join(str(m[f]) for f in fields)+',{'+','.join(map(str,m['strides']))+'},{'+','.join(interface)+'},'+str(m['attributeMask'])+',{'+','.join('{'+','.join(str(a[f]) for f in ['components','type','regid','mask'])+'}' for a in m['attributes'])+'},'+','.join(str(m[f]) for f in sampler_fields)+',{'+','.join(map(str,m['constantSamplerSlots']))+'},{'+','.join(map(str,m['constantSamplerLevelSlots']))+'},{'+','.join('{'+','.join(str(a[f]) for f in sampler_state_fields)+'}' for a in m['constantSamplers'])+'},'+str(m['colorMask'])+',{'+','.join(map(str,m['colorRegisters']))+'},'+str(m['depthReg'])+','+str(m['multisampleMask'])+','+str(m['depthTextureMask'])+','+str(m['volumeMask'])+','+str(m['imageblockMask'])+','+str(m['imageblockBindings'])+','+str(m['imageblockSampleBytes'])+','+','.join(str(m[f]) for f in sample_fields)+','+str(m['constantWindowCount'])+',{'+','.join('{'+str(v['buffer'])+','+str(v['byteOffset'])+'}' for v in m['constantWindows'])+'},'+str(m['privateBytes'])+',Code'+symbol+',Immediates'+symbol+','+json.dumps(m['name'])+','+variant+'}'
     for owner in programs:
         for suffix,program in [('',owner)]+([('MSAA',owner['msaa'])] if 'msaa' in owner else []):
             symbol=str(program['metadata']['id'])+suffix
@@ -793,7 +793,7 @@ def build_gpu_metal():
                                   ['MTLBinaryArchive.h','MTLCommandQueue.h','MTLCommandBuffer.h','MTLDevice.h','MTLBuffer.h','MTLTexture.h','MTLHeap.h','MTLResource.h','MTLAllocation.h','MTLFunctionDescriptor.h','MTLRenderPipeline.h','MTLComputePipeline.h','MTLLinkedFunctions.h','MTLLibrary.h','MTLArgument.h','MTLFence.h','MTLBlitCommandEncoder.h','MTLComputeCommandEncoder.h','MTLRenderCommandEncoder.h']),
                                 '../drivers/gpu/QcomMTL/Info.plist', build_state.ABI_ROOT / 'metal-plugin-abi.json', build_state.ABI_ROOT / 'ui-presentation-abi.json', build_state.ABI_ROOT / 'coreanimation-library-abi.json', build_state.ABI_ROOT / 'function-constants-abi.json', build_state.FIRMWARE_DIR / 'models/gpu-fragment.json', build_state.ABI_ROOT / 'framebuffer-fetch-abi.json', build_state.ABI_ROOT / 'mask-formats-abi.json', build_state.ABI_ROOT / 'draw-batches-abi.json', build_state.ABI_ROOT / 'native-pipelines-abi.json', build_state.FIRMWARE_DIR / 'models/gpu-service-access.json',
                                 build_state.BUILD / 'obj/drivers/generated/GPU/GPUPrograms.h'],
-                       protocol=['GPUUserProtocol.h', 'GPUNativeProtocol.h', 'GPUNativeDependencies.h', 'GPURenderPass.h', 'GPUMetalCapabilities.h', 'GPUNativeCompletion.h', 'GPUNativeMemory.h', 'GPUSurfaceProtocol.h', 'GPUBlit.h', 'GPUMemoryRanges.h', 'GPUShaderInterface.h', 'GPUShaderProtocol.h', 'GPUJITProtocol.h', 'GPUDiagnostics.h'],
+                       protocol=['GPUUserProtocol.h', 'GPUNativeProtocol.h', 'GPUNativeDependencies.h', 'GPURenderPass.h', 'GPUMetalCapabilities.h', 'GPUNativeCompletion.h', 'GPUNativeMemory.h', 'GPUSurfaceProtocol.h', 'GPUBlit.h', 'GPUMemoryRanges.h', 'GPUShaderInterface.h', 'GPUShaderProtocol.h', 'GPUPrivateMemory.h', 'GPUJITProtocol.h', 'GPUDiagnostics.h'],
                        bundle=bundle, frameworks=['Foundation', 'Metal', 'IOSurface'],
                        include_dirs=[build_state.TOOLS / 'gpuctl', build_state.TOOLS/'gpu-compiler', headers, generated],
                        libraries=[runtime, build_state.ROOT / 'tools/sdk/iPhoneOS18.6.sdk/usr/lib/libLLVM.tbd'],

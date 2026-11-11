@@ -8,7 +8,7 @@ namespace GPU { namespace Native {
 constexpr uint32_t AdmissionBackpressureVersion=1,AdmissionDeferredStatus=0xe3ff8100u;
 constexpr uint64_t FramebufferSnapshotLimit=64ULL*1024*1024,FramebufferIndirectLimit=64ULL*1024*1024,
     IndexSnapshotLimit=16ULL*1024*1024;
-struct AdmissionMemory {uint64_t snapshotBytes=0,indirectBytes=0,indexBytes=0;};
+struct AdmissionMemory {uint64_t snapshotBytes=0,indirectBytes=0,indexBytes=0,privateBytes=0;};
 // Indices share one private allocation per job. Each draw needs only a
 // naturally aligned address; page padding belongs to the complete allocation.
 inline bool appendIndexSnapshot(uint64_t bytes,uint64_t &cursor,uint32_t &offset) {
@@ -27,7 +27,8 @@ inline bool pipelinedAdmissionBlocked(uint32_t pending,bool cpuReadHazard,const 
     return pending>=MaxJobs || cpuReadHazard ||
         !admissionFits(live.snapshotBytes,request.snapshotBytes,FramebufferSnapshotLimit) ||
         !admissionFits(live.indirectBytes,request.indirectBytes,FramebufferIndirectLimit) ||
-        !admissionFits(live.indexBytes,request.indexBytes,IndexSnapshotLimit);
+        !admissionFits(live.indexBytes,request.indexBytes,IndexSnapshotLimit) ||
+        !admissionFits(live.privateBytes,request.privateBytes,PrivateMemory::LiveLimit);
 }
 // The caller checks actual retained physical aliases, across every live job.
 // A CPU read/flush cannot precede a GPU writer, even through a separate root

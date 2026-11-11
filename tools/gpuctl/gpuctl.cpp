@@ -601,6 +601,7 @@ static int registryInfo(bool statisticsOnly=false,bool failuresOnly=false)
         "SecureOSMInitialized","CPUAutomaticPerformanceAvailable","CPUAutomaticPerformanceStartStatus",
         "CPUPerformancePolicy","CPUPerformanceSamplingPeriodUS","CPUPerformanceLoweringDelayUS","CPUPerformanceQoSHoldUS",
         "FrequencyObservation","CPUVoltageOwner",
+        "IOGPUNativeComputePrivateMemoryVersion","GPUPrivateMemoryLiveBytes","GPUPrivateMemoryJobs","GPUPrivateMemorySubmittedBytes",
         "GPURecoveryAttempts","GPURecoveryCount","GPURecoveryStage","GPURecoveryResult",
         "GPUFaultStatus","GPUFaultIRQs","GPUFaultCPError","GPUFaultRptr","GPUFaultWptr",
         "GPUFaultSnapshotControl","GPUFaultSnapshotVersion","GPUFaultHLSQSnapshot",

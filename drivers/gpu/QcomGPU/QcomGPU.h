@@ -87,6 +87,7 @@ class QcomGPU : public IOGPU {
         uint64_t framebufferBytes = 0;
         uint64_t framebufferFullBytes = 0;
         uint64_t framebufferIBBytes=0;
+        uint32_t privateBytes=0; // compute per-fiber backing within this job scratch
         uint32_t progressLimit=0;
         Adreno::ProgressWatchdog progress;
     } fJobs[GPU::MaxJobs] = {};
@@ -125,6 +126,7 @@ class QcomGPU : public IOGPU {
     UInt64 fIndexHits=0,fIndexAllocations=0,fIndexEvictions=0;
     bool fIndexCache=true;
     bool fStagedAdmissionChecks=true;
+    uint64_t fPrivateMemoryBytes=0,fPrivateMemoryJobs=0,fPrivateMemorySubmittedBytes=0;
     uint64_t fFramebufferSnapshotBytes = 0; // at most 64 MiB across live native jobs
     uint64_t fFramebufferIBBytes=0; // at most64 MiB across live framebuffer batches
     bool fPrivateAddressSpacesVerified = false;

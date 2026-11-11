@@ -21,7 +21,7 @@ class Statements {
     std::function<std::string(const std::vector<std::string> &)> expression;
     std::function<bool(const std::string &)> isType;
     std::function<std::string(const std::string &)> typeName;
-    std::function<std::string(const std::string &,const std::string &)> declare;
+    std::function<std::string(const std::string &,const std::string &,bool)> declare;
     std::function<std::string(const std::vector<std::string> &)> shared;
     std::function<std::string(const std::vector<std::string> &)> sampler;
     std::function<void(bool)> scope;
@@ -69,7 +69,23 @@ class Statements {
         while (i<part.size()) {
             if (!first) { if (part[i++]!=",") fail("invalid local declaration");code+=","; }
             if (i==part.size()) fail("missing local name");
-            code+=declare(type,part[i++]);first=false;
+            const auto name=part[i++];std::string arraySuffix;
+            if(i<part.size() && part[i]=="[") {
+                if(i+2>=part.size() || part[i+2]!="]" || part[i+1].empty() || part[i+1].size()>4 ||
+                    part[i+1].find_first_not_of("0123456789")!=std::string::npos)fail("private arrays require a constant positive length");
+                const auto element=typeName(type);unsigned components=1;
+                if(element!="uint" && element!="int" && element!="float" && element!="bool") {
+                    if(element.size()<4 || element.back()<'2' || element.back()>'4' ||
+                        (element.substr(0,element.size()-1)!="vec" && element.substr(0,element.size()-1)!="ivec" &&
+                         element.substr(0,element.size()-1)!="uvec" && element.substr(0,element.size()-1)!="bvec"))fail("private arrays require scalar/vector elements");
+                    components=unsigned(element.back()-'0');
+                }
+                const auto count=std::stoul(part[i+1]);
+                if(!count || count>QGPU_MAX_PRIVATE_BYTES/((components==3?4:components)*4))fail("private array exceeds the bounded A540 storage profile");
+                arraySuffix="["+part[i+1]+"]";i+=3;
+                if(constant || (i<part.size() && part[i]=="="))fail("private array initializers are unsupported");
+            }
+            code+=declare(type,name,!arraySuffix.empty())+arraySuffix;first=false;
             if (i<part.size() && part[i]=="=") {
                 ++i;size_t start=i;unsigned parens=0;
                 while (i<part.size() && (parens || part[i]!=",")) {
@@ -164,7 +180,7 @@ public:
         std::function<std::string(const std::vector<std::string> &)> expr,
         std::function<bool(const std::string &)> knownType,
         std::function<std::string(const std::string &)> translatedType,
-        std::function<std::string(const std::string &,const std::string &)> localName,
+        std::function<std::string(const std::string &,const std::string &,bool)> localName,
         std::function<std::string(const std::vector<std::string> &)> sharedName,
         std::function<std::string(const std::vector<std::string> &)> samplerName,
         std::function<void(bool)> lexicalScope,
@@ -539,6 +555,7 @@ struct Parser {
         struct Shared { unsigned stride;bool array,atomic=false,sign=false; };
         std::map<std::string,Shared> shared;
         std::map<std::string,std::string> localTypes;
+        std::set<std::string> privateArrays;
         std::set<std::string> atomicHelpers;
         std::set<std::string> bitcasts;
         std::set<unsigned> barriers;unsigned sharedBytes=0;
@@ -549,10 +566,11 @@ struct Parser {
             std::map<std::string,Shared> shared;
             std::map<std::string,std::string> localTypes;
             std::map<std::string,unsigned> samplers;
+            std::set<std::string> privateArrays;
         };
         std::vector<Scope> scopes;unsigned localSerial=0;
         auto scope=[&](bool enter) {
-            if (enter) { scopes.push_back({aliases,structVariables,locals,currentNames,shared,localTypes,samplerBindings});currentNames.clear(); }
+            if (enter) { scopes.push_back({aliases,structVariables,locals,currentNames,shared,localTypes,samplerBindings,privateArrays});currentNames.clear(); }
             else {
                 auto old=std::move(scopes.back());scopes.pop_back();
                 aliases=std::move(old.aliases);structVariables=std::move(old.structures);
@@ -560,13 +578,14 @@ struct Parser {
                 shared=std::move(old.shared);
                 localTypes=std::move(old.localTypes);
                 samplerBindings=std::move(old.samplers);
+                privateArrays=std::move(old.privateArrays);
             }
         };
         auto declare=[&](const std::string &type,const std::string &name) {
             if (!identifier(name) || types.count(name) || structures.count(name) || forbidden.count(name) ||
                 name=="true" || name=="false" || !currentNames.insert(name).second) fail("invalid or duplicate local declaration");
             locals.insert(name);aliases[name]="_qlocal"+std::to_string(localSerial++);
-            shared.erase(name);
+            shared.erase(name);privateArrays.erase(name);
             samplerBindings.erase(name);
             localTypes[name]=type;
             if (structures.count(type)) structVariables[name]=type;else structVariables.erase(name);
@@ -810,6 +829,13 @@ struct Parser {
                 lowered+=" "+aliases.at(v)+"[_q_shared_index("+expression({part.begin()+i+2,part.begin()+end})+","+std::to_string(memory.stride)+"u)]";
                 i=end;continue;
             }
+            if(privateArrays.count(v)) {
+                if(!next(1,"["))fail("private arrays cannot escape their declared storage");
+                size_t end=i+2;unsigned depth=1;
+                for(;end<part.size();++end){if(part[end]=="[")++depth;else if(part[end]=="]" && !--depth)break;}
+                if(end==part.size() || end==i+2)fail("invalid private array subscript");
+                lowered+=" "+aliases.at(v)+"["+expression({part.begin()+i+2,part.begin()+end})+"]";i=end;continue;
+            }
             if (locals.count(v)) { lowered+=" "+aliases.at(v);continue; }
             if (constantStructures.count(v)) fail("constant structs require a named field access");
             if (references.count(v)) e.reflection.bufferMask|=1u<<references.at(v);
@@ -935,7 +961,8 @@ struct Parser {
         };
         Statements statements(body,[&](const std::string &error){fail(error);},expression,
             [&](const std::string &name){return types.count(name) || structures.count(name);},
-            [&](const std::string &name){return types.count(name)?types.at(name):"_qtype_"+name;},declare,declareShared,declareSampler,scope,output,
+            [&](const std::string &name){return types.count(name)?types.at(name):"_qtype_"+name;},
+            [&](const std::string &type,const std::string &name,bool array){auto alias=declare(type,name);if(array)privateArrays.insert(name);return alias;},declareShared,declareSampler,scope,output,
             [&](){if(s!=2)fail("discard_fragment is fragment-only");usesDiscard=true;return std::string("demote;\n");});
         std::string lowered=statements.run(result!="void");
         e.reflection.writeMask&=e.reflection.bufferMask;
