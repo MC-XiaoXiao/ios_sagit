@@ -822,11 +822,14 @@ class PipelineEncoder {
         r(REG_A5XX_GRAS_SU_DEPTH_BUFFER_INFO,depth?A5XX_GRAS_SU_DEPTH_BUFFER_INFO_DEPTH_FORMAT(4):0);
         r(REG_A5XX_RB_DEPTH_BUFFER_BASE_LO,uint32_t(depth));r(REG_A5XX_RB_DEPTH_BUFFER_BASE_HI,uint32_t(depth>>32));
         r(REG_A5XX_RB_DEPTH_BUFFER_PITCH,depth?A5XX_RB_DEPTH_BUFFER_PITCH(d.depth.pitch):0);
-        r(REG_A5XX_RB_DEPTH_BUFFER_ARRAY_PITCH,depth?A5XX_RB_DEPTH_BUFFER_ARRAY_PITCH(d.depth.pitch*d.depth.height):0);
+        // Wire48 admits single-level views with independently owned32-row
+        // plane granules. Match that physical slice size, including padding;
+        // native addresses already select the attachment's mip/slice.
+        r(REG_A5XX_RB_DEPTH_BUFFER_ARRAY_PITCH,depth?A5XX_RB_DEPTH_BUFFER_ARRAY_PITCH(d.depth.pitch*((d.depth.height+31u)&~31u)):0);
         r(REG_A5XX_RB_STENCIL_INFO,stencil?A5XX_RB_STENCIL_INFO_SEPARATE_STENCIL:0);
         r(REG_A5XX_RB_STENCIL_BASE_LO,uint32_t(stencil));r(REG_A5XX_RB_STENCIL_BASE_HI,uint32_t(stencil>>32));
         r(REG_A5XX_RB_STENCIL_PITCH,stencil?A5XX_RB_STENCIL_PITCH(d.stencil.pitch):0);
-        r(REG_A5XX_RB_STENCIL_ARRAY_PITCH,stencil?A5XX_RB_STENCIL_ARRAY_PITCH(d.stencil.pitch*d.stencil.height):0);
+        r(REG_A5XX_RB_STENCIL_ARRAY_PITCH,stencil?A5XX_RB_STENCIL_ARRAY_PITCH(d.stencil.pitch*((d.stencil.height+31u)&~31u)):0);
         const auto &f=state.front,&b=state.back;
         control=0;
         if (stencil && (f.enabled || b.enabled)) {
