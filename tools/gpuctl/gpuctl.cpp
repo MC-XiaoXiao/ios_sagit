@@ -22,6 +22,7 @@
 #include <errno.h>
 #include <stdlib.h>
 #include "CPUStatus.h"
+#include "NativeIsolationDiagnostics.h"
 
 static int shellInfo()
 {
@@ -1163,6 +1164,8 @@ static kern_return_t resources(GPU::Connection &gpu)
 }
 int main(int argc, char **argv)
 {
+    if(argc==2 && !strcmp(argv[1],"native-process-isolation-test"))return NativeIsolation::run(argv[0]);
+    if(argc==2 && !strcmp(argv[1],"native-process-isolation-child"))return NativeIsolation::child();
     if(argc==2 && !strcmp(argv[1],"cpu-status"))return CPUStatus::run(0);
     if((argc==3 || argc==4) && !strcmp(argv[1],"cpu-sample")) {
         char *end=nullptr;errno=0;const auto seconds=strtoul(argv[2],&end,10);
