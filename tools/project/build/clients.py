@@ -103,7 +103,7 @@ def build_iokit_client(name, source_paths, extra_exports=(), headers=(), protoco
         native_memory=(build_state.DRIVERS_ROOT/'include/GPUNativeMemory.h').read_text()
         memory_limits={name:int(re.search(r'\b'+name+r'\s*=\s*(\d+)\b',native_memory).group(1))
             for name in ('Version','ResourcesPerClient','ResourcesPerJob','MappingSlots')}
-        report.update({'stage':'native-system-plugin-shader-render-compute-linear-textures',
+        report.update({'stage':'native-system-plugin-shader-render-compute',
                        'universal_air64_metallib_import':True,'metallib_parser_shared_with_aot':True,
                        'metallib_function_compilation':'on-demand, exact selected AIR entry',
                        'bundled_system_shaders':{key:value for key,value in json.loads((build_state.BUILD/'obj/gpu-system-shaders/report.json').read_text()).items()
@@ -215,7 +215,7 @@ def build_iokit_client(name, source_paths, extra_exports=(), headers=(), protoco
                        'gpu_depth_stencil_resolve':True, 'depth_resolve_filters':['sample0','min','max'], 'stencil_resolve_filters':['sample0','depth-resolved-sample'],
                        'msl_as_type_32bit_same_lanes':True,
                        'sample_frequency_shading':True, 'centroid_sample_interpolation':True, 'fragment_sample_mask':True,
-                       'fragment_single_msaa_variants':True, 'program_description_bytes':2484, 'jit_program_image_bytes':83784, 'fragment_constant_window_variants':True,
+                       'fragment_single_msaa_variants':True, 'program_description_bytes':2744, 'jit_program_image_bytes':117592, 'fragment_constant_window_variants':True,
                        'fragment_depth_output':True, 'fragment_colorless_output':True, 'depth_only_nil_fragment':True,
                        'fragment_discard':True, 'fragment_software_demote':True, 'fragment_derivatives':True, 'air_float_comparisons':True,
                        'air_compilation':True, 'metallib_import':True, 'runtime_air_compilation':True,
@@ -293,7 +293,9 @@ def build_iokit_client(name, source_paths, extra_exports=(), headers=(), protoco
                        'graphics_buffer_banks':{'vertex':[0,7],'fragment':[8,15]},
                        'vertex_fetch':'A540 VFD', 'indexed_draw':True, 'instanced_draw':True, 'private_index_snapshot':True,
                        'depth_stencil':True, 'depth_stencil_formats':['depth32float','stencil8','depth32float_stencil8'],
-                       'depth_stencil_aspect_blits':True, 'varying_linkage':True, 'interpolation':['perspective','linear','flat'], 'shared_msl_frontend':True,
+                       'depth_stencil_aspect_blits':True, 'depth_stencil_plane_storage':'A540 tiled bytes; fdl5 CPP1 rows32, otherCPP rows16, per-mip ownership and page-aligned layers',
+                       'depth_stencil_plane_transfers':'GPU layout conversion; complete destination words preserve partial lanes; bounded GPU-owned snapshot for known aliases',
+                       'depth_stencil_constrained_clear':'explicit rejection before recording operations', 'varying_linkage':True, 'interpolation':['perspective','linear','flat'], 'shared_msl_frontend':True,
                        'runtime_llvm_exports_verified':sorted(llvm_symbols),
                        'full_metal_family_supported':False,
                        'native_command_version':int(re.search(r'\bCommandVersion\s*=\s*(\d+)',

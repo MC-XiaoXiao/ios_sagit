@@ -31,7 +31,8 @@ def build_metal_client():
     from project.build import clients as _component_clients
     source = build_state.ROOT / 'drivers/gpu/QcomMTL'
     _component_clients.build_iokit_client('metalctl', ['gpuctl/metalctl.mm'],
-                       headers=['gpuctl/UniformBufferDiagnostics.h','gpuctl/AuxConstantsDiagnostics.h','gpuctl/AIRNIROutputDiagnostics.h','gpuctl/RenderClearDiagnostics.h','gpuctl/RenderFeedbackDiagnostics.h','gpuctl/GMEMDiagnostics.h', '../drivers/gpu/QcomMTL/CoreFSCache.h',
+                       headers=['gpuctl/UniformBufferDiagnostics.h','gpuctl/AuxConstantsDiagnostics.h','gpuctl/AIRNIROutputDiagnostics.h','gpuctl/RenderClearDiagnostics.h','gpuctl/RenderFeedbackDiagnostics.h','gpuctl/GMEMDiagnostics.h',
+                                'gpuctl/DepthStorageDiagnostics.h','gpuctl/VisibilityDiagnostics.h','gpuctl/PlaneStorageDiagnostics.h', '../drivers/gpu/QcomMTL/CoreFSCache.h',
                                 '../drivers/gpu/QcomMTL/QcomMTL.h', '../drivers/gpu/QcomMTL/NativeMetal.h', 'include/IOKitUser.h'],
                        protocol=['GPUDiagnostics.h', 'GPUUserProtocol.h','GPUNativeProtocol.h', 'GPUNativeDependencies.h','GPURenderPass.h','GPUShaderProtocol.h', 'GPUPrivateMemory.h', 'GPUAuxConstants.h', 'GPUUniformBuffers.h','GPUShaderInterface.h','GPUJITProtocol.h'],
                        extra_exports=['IORegistryEntryGetRegistryEntryID', 'IORegistryEntryCreateCFProperty', 'IOConnectCallMethod'],
@@ -829,7 +830,9 @@ def build_gpu_metal():
                                   ['MTLBinaryArchive.h','MTLCommandQueue.h','MTLCommandBuffer.h','MTLDevice.h','MTLBuffer.h','MTLTexture.h','MTLHeap.h','MTLResource.h','MTLAllocation.h','MTLFunctionDescriptor.h','MTLRenderPipeline.h','MTLComputePipeline.h','MTLLinkedFunctions.h','MTLLibrary.h','MTLArgument.h','MTLFence.h','MTLBlitCommandEncoder.h','MTLComputeCommandEncoder.h','MTLRenderCommandEncoder.h']),
                                 '../drivers/gpu/QcomMTL/Info.plist', build_state.ABI_ROOT / 'metal-plugin-abi.json', build_state.ABI_ROOT / 'ui-presentation-abi.json', build_state.ABI_ROOT / 'coreanimation-library-abi.json', build_state.ABI_ROOT / 'function-constants-abi.json', build_state.FIRMWARE_DIR / 'models/gpu-fragment.json', build_state.ABI_ROOT / 'framebuffer-fetch-abi.json', build_state.ABI_ROOT / 'mask-formats-abi.json', build_state.ABI_ROOT / 'draw-batches-abi.json', build_state.ABI_ROOT / 'native-pipelines-abi.json', build_state.FIRMWARE_DIR / 'models/gpu-service-access.json',
                                 build_state.BUILD / 'obj/drivers/generated/GPU/GPUPrograms.h'],
-                       protocol=['GPUUserProtocol.h', 'GPUNativeProtocol.h', 'GPUNativeDependencies.h', 'GPURenderPass.h', 'GPUMetalCapabilities.h', 'GPUNativeCompletion.h', 'GPUNativeMemory.h', 'GPUSurfaceProtocol.h', 'GPUBlit.h', 'GPUMemoryRanges.h', 'GPUShaderInterface.h', 'GPUShaderProtocol.h', 'GPUPrivateMemory.h', 'GPUAuxConstants.h', 'GPUUniformBuffers.h', 'GPUJITProtocol.h', 'GPUDiagnostics.h'],
+                       protocol=['GPUUserProtocol.h', 'GPUNativeProtocol.h', 'GPUNativeDependencies.h', 'GPURenderPass.h', 'GPUMetalCapabilities.h', 'GPUNativeCompletion.h', 'GPUNativeMemory.h', 'GPUSurfaceProtocol.h', 'GPUBlit.h',
+                                 'GPUPlaneTiling.h','GPUPlaneTransfer.h','GPUPlaneOffset.inc','GPUPlaneCopyParameters.inc',
+                                 'GPUMemoryRanges.h', 'GPUShaderInterface.h', 'GPUShaderProtocol.h', 'GPUPrivateMemory.h', 'GPUAuxConstants.h', 'GPUUniformBuffers.h', 'GPUJITProtocol.h', 'GPUDiagnostics.h'],
                        bundle=bundle, frameworks=['Foundation', 'Metal', 'IOSurface'],
                        include_dirs=[build_state.TOOLS / 'gpuctl', build_state.TOOLS/'gpu-compiler', headers, generated],
                        libraries=[runtime, build_state.ROOT / 'tools/sdk/iPhoneOS18.6.sdk/usr/lib/libLLVM.tbd'],
