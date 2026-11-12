@@ -5723,6 +5723,13 @@ void resourceBarrier(QcomMTLCommandBuffer *buffer,const id<MTLResource> resource
     if(d.renderTargetWidth>_width || d.renderTargetHeight>_height)return reject(@"render-extent");
     if(d.renderTargetWidth)_width=d.renderTargetWidth;
     if(d.renderTargetHeight)_height=d.renderTargetHeight;
+    // D32 MSAA fetches can use the padded part of a physical row. The
+    // validated full-extent clear may write that owned padding. A constrained
+    // clear needs a separate hardware layout path; reject it before recording
+    // any operation rather than clearing pixels outside the requested extent.
+    if(_samples>1 && _depth.get() && d.depthAttachment.loadAction==MTLLoadActionClear &&
+        (_width!=_attachments[QGPU_COLOR_TARGET_COUNT].width || _height!=_attachments[QGPU_COLOR_TARGET_COUNT].height))
+        return reject(@"multisample-depth-clear-extent");
     if(d.depthAttachment.depthResolveFilter>MTLMultisampleDepthResolveFilterMax ||
         d.stencilAttachment.stencilResolveFilter>MTLMultisampleStencilResolveFilterDepthResolvedSample)return reject(@"resolve-filter");
     for(unsigned i=0;i<2;++i)if(_resolveTargets[QGPU_COLOR_TARGET_COUNT+i].get()) {
@@ -5830,6 +5837,11 @@ void resourceBarrier(QcomMTLCommandBuffer *buffer,const id<MTLResource> resource
         clear.destination=texture->_backing;clear.destinationOffset=plane.offset;
         clear.bytes=_width*GPU::Shader::formatBytes(plane.format)*GPU::Shader::textureSamples(plane);
         clear.rows=_height;clear.destinationStride=plane.pitch;
+        // Real2x/4x sample queries expose missing depth data when only the
+        // tightly packed logical width is cleared. This is private, owned
+        // full-extent storage; include its complete physical row, not guards
+        // or another subresource. Partial extents were rejected above.
+        if(i==QGPU_COLOR_TARGET_COUNT && _samples>1)clear.bytes=plane.pitch;
         // Uniform pixels have the same physical bit pattern in TILE5_3.
         // Fill its padded allocation linearly; logical rows are swizzled.
         // This backing belongs exclusively to the memoryless attachment.
