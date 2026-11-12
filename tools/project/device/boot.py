@@ -14,6 +14,24 @@ from project.device.fastboot import Fastboot
 from project.device import bridge, usb_console
 
 
+def wait_product(client: Fastboot, serial: str) -> str:
+    """Warm the read-only identity query; never repeat a launch or download."""
+    for attempt in range(3):
+        try:
+            product = client.getvar(serial, 'product')
+        except InterruptedError:
+            raise
+        except (OSError, TimeoutError):
+            if attempt == 2:
+                raise
+            time.sleep(0.25)
+            continue
+        if product != 'sagit':
+            raise ValueError(f'expected Mi 6 / sagit, found {product!r}; no EFI uploaded')
+        return product
+    raise AssertionError('unreachable product probe')
+
+
 def wait_bridge(client: Fastboot, serial: str, timeout: float) -> None:
     """Catch the hosted boot menu using only a read-only service query."""
     deadline = time.monotonic() + timeout
@@ -110,6 +128,9 @@ def main(argv=None) -> int:
     try:
         serial = client.select(args.serial, wait=True)
         report['serial'] = serial
+        report['phase'] = 'identity-preflight'
+        save()
+        report['product'] = wait_product(client, serial)
         report['phase'] = 'launch-pending'
         save()
         report['crc32'] = client.launch_efi(serial, snapshot)
