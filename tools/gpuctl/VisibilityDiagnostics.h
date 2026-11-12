@@ -23,7 +23,6 @@ kernel void visibility_consume(device const uint *source [[buffer(0)]],device ui
     auto front=[device newBufferWithBytes:&visible length:4 options:MTLResourceStorageModeShared];
     auto back=[device newBufferWithBytes:&hidden length:4 options:MTLResourceStorageModeShared];
     if(!library || !queue || !consume || !front || !back){fprintf(stderr,"Visibility setup: %s\n",error.localizedDescription.UTF8String);return 1;}
-    constexpr unsigned width=32,height=32,pitch=width*4,queries=8;
     unsigned selectedSamples=0,selectedAspects=0,selectedBorrowed=0;
     if(const char *selection=getenv("QCOM_VISIBILITY_CASE")) {
         int consumed=0;
@@ -31,10 +30,22 @@ kernel void visibility_consume(device const uint *source [[buffer(0)]],device ui
             !consumed || selection[consumed] || (selectedSamples!=1 && selectedSamples!=2 && selectedSamples!=4) ||
             selectedAspects>2 || selectedBorrowed>1)return 2;
     }
+    constexpr unsigned queries=8;unsigned width=32,height=32;
+    if(const char *extent=getenv("QCOM_VISIBILITY_EXTENT")) {
+        int consumed=0;
+        if(sscanf(extent,"%u:%u%n",&width,&height,&consumed)!=2 || !consumed || extent[consumed] ||
+            !width || !height || width>256 || height>256)return 2;
+    }
+    const unsigned pitch=(width*4+63)&~63u;
+    unsigned constrained=0;
+    if(const char *value=getenv("QCOM_VISIBILITY_CONSTRAINED_DEPTH")) {
+        if(!strcmp(value,"width"))constrained=1;else if(!strcmp(value,"height"))constrained=2;else return 2;
+        if(selectedSamples<2 || selectedAspects>1 || width<2 || height<2)return 2;
+    }
     const unsigned guard=getpagesize();unsigned cases=0,failedCases=0;
     for(unsigned samples:{1u,2u,4u})for(unsigned borrowed:{0u,1u})for(unsigned aspects=0;aspects<3;++aspects) {@autoreleasepool {
         if(selectedSamples && (samples!=selectedSamples || aspects!=selectedAspects || borrowed!=selectedBorrowed))continue;
-        printf("METAL_VISIBILITY_BEGIN samples=%u borrowed=%u aspects=%u\n",samples,borrowed,aspects);fflush(stdout);
+        printf("METAL_VISIBILITY_BEGIN samples=%u borrowed=%u aspects=%u width=%u height=%u pitch=%u\n",samples,borrowed,aspects,width,height,pitch);fflush(stdout);
         if(![device supportsTextureSampleCount:samples])return 1;
         auto pd=[MTLRenderPipelineDescriptor new];pd.vertexFunction=[library newFunctionWithName:@"visibility_vertex"];
         pd.fragmentFunction=[library newFunctionWithName:@"visibility_fragment"];
@@ -75,7 +86,17 @@ kernel void visibility_consume(device const uint *source [[buffer(0)]],device ui
         pass.stencilAttachment.texture=aspects==0?stencil:nil;pass.stencilAttachment.loadAction=MTLLoadActionClear;
         pass.stencilAttachment.storeAction=MTLStoreActionDontCare;pass.stencilAttachment.clearStencil=0;
         auto commands=borrowed?[queue commandBufferWithUnretainedReferences]:[queue commandBuffer];
-        auto encoder=[commands renderCommandEncoderWithDescriptor:pass];if(!encoder)return 1;
+        if(constrained==1)pass.renderTargetWidth=width-1;
+        if(constrained==2)pass.renderTargetHeight=height-1;
+        auto encoder=[commands renderCommandEncoderWithDescriptor:pass];
+        if(constrained) {
+            if(encoder || !commands.error || ![commands.error.localizedDescription containsString:@"multisample-depth-clear-extent"]) {
+                if(encoder)[encoder endEncoding];fprintf(stderr,"Expected explicit constrained MSAA depth clear rejection\n");return 1;
+            }
+            printf("METAL_VISIBILITY_REJECTED constrained=%s samples=%u width=%u height=%u submitted=0 reason=multisample-depth-clear-extent\n",
+                constrained==1?"width":"height",samples,width,height);return 0;
+        }
+        if(!encoder)return 1;
         [encoder setRenderPipelineState:pipeline];[encoder setDepthStencilState:passState];
         for(unsigned query=0;query<queries;++query) {
             const auto mode=query==3 || query==4?MTLVisibilityResultModeBoolean:MTLVisibilityResultModeCounting;
@@ -128,13 +149,14 @@ kernel void visibility_consume(device const uint *source [[buffer(0)]],device ui
         const auto *r=static_cast<const uint8_t *>(results.contents),*p=static_cast<const uint8_t *>(pixels.contents);
         for(NSUInteger i=0;i<results.length;++i)if((i<guard+8 || i>=guard+8+queries*8) && r[i]!=0xa5)return 1;
         for(NSUInteger i=0;i<pixels.length;++i) {
-            const uint8_t expected=i<guard || i>=guard+pitch*height?0xa5:((i-guard)%4==0 || (i-guard)%4==3?255:0);
+            const bool active=i>=guard && i<guard+pitch*height && (i-guard)%pitch<width*4;
+            const uint8_t expected=!active?0xa5:((i-guard)%4==0 || (i-guard)%4==3?255:0);
             if(p[i]!=expected)return 1;
         }
         (void)liveResources;
         ++cases;if(!matched)++failedCases;
     }}
     if(failedCases){fprintf(stderr,"METAL_VISIBILITY_FAILED cases=%u failed_cases=%u guards=pass gpu_consumers=pass\n",cases,failedCases);return 1;}
-    printf("METAL_VISIBILITY cases=%u samples=1,2,4 queries_per_case=%u aspect_isolation=both,depth,none depth_stencil=pass multi_draw=pass no_draw=pass disabled=pass unretained_live=pass result_color_guards=pass gpu_consumers=same-and-next-command-buffer consumer_guards=pass\n",cases,queries);
+    printf("METAL_VISIBILITY cases=%u width=%u height=%u pitch=%u queries_per_case=%u multi_draw=pass no_draw=pass disabled=pass result_color_guards=pass gpu_consumers=same-and-next-command-buffer consumer_guards=pass\n",cases,width,height,pitch,queries);
     return 0;
 }
