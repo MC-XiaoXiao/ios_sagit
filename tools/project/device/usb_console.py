@@ -65,6 +65,10 @@ def run_command(fd, command, receive, timeout=30.0, byte_delay=0.001):
     token = 'MI6_USB_' + secrets.token_hex(16)
     payload = ("eval " + shlex.quote(command) + "; __mi6_usb_status=$?; printf '\\n" +
                token + ":%d\\n' \"$__mi6_usb_status\"\r").encode()
+    minimum_tx = max(0, len(payload) - 1) * byte_delay
+    if minimum_tx >= timeout:
+        raise ValueError(f'USB command needs at least {minimum_tx:.3f}s of paced input; '
+                         f'timeout is {timeout:.3f}s; no command bytes were sent')
     deadline = time.monotonic() + timeout
     received = bytearray()
     pattern = re.compile(rb'(?:^|[\r\n])' + token.encode() + rb':([0-9]+)[\r\n]')
