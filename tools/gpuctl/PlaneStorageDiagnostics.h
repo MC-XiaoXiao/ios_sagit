@@ -3,6 +3,19 @@
 // Whole-image RB/blit/TP agreement. CPU expectations come from logical pixel
 // coordinates; this diagnostic never uses the driver's address permutation.
 static int planeStorage(id<MTLDevice> device,bool constrainedOnly=false) {
+    unsigned rasterWidth=33,rasterHeight=31,selectedSamples=0;
+    if(const char *extent=getenv("QCOM_PLANE_EXTENT")) {
+        int consumed=0;
+        if(sscanf(extent,"%u:%u%n",&rasterWidth,&rasterHeight,&consumed)!=2 || !consumed || extent[consumed] ||
+            rasterWidth<8 || rasterHeight<4 || rasterWidth>16384 || rasterHeight>16384)return 2;
+    }
+    if(const char *selection=getenv("QCOM_PLANE_SAMPLES")) {
+        int consumed=0;
+        if(sscanf(selection,"%u%n",&selectedSamples,&consumed)!=1 || !consumed || selection[consumed] ||
+            (selectedSamples!=1 && selectedSamples!=2 && selectedSamples!=4))return 2;
+    }
+    if(constrainedOnly && (rasterWidth!=33 || rasterHeight!=31 || selectedSamples))return 2;
+    const unsigned hashStride=MAX(rasterWidth,256u);
     NSError *error=nil;
     NSString *source=@R"MSL(
 #include <metal_stdlib>
@@ -17,21 +30,21 @@ struct PlaneFragment {
 };
 fragment PlaneFragment plane_fragment(float4 pixel [[position]],constant uint4 &control [[buffer(0)]]) {
     PlaneFragment output;output.color=float4(1.0,0.0,0.0,1.0);
-    output.depth=float(1u+(uint(pixel.x)+3u*uint(pixel.y))%29u)/64.0+float(control.x)/1024.0;
+    output.depth=float((uint(pixel.x)+control.z*uint(pixel.y))*4u+control.x+1u)/33554432.0;
     output.coverage=control.y;return output;
 }
 kernel void plane_read(depth2d<float,access::read> plane [[texture(0)]],device uint *output [[buffer(0)]],
     constant uint4 &control [[buffer(1)]],uint i [[thread_position_in_grid]]) {
-    if(i<control.x*control.y)output[i]=as_type<uint>(plane.read(uint2(i%control.x,i/control.x),control.z));
+    if(i<control.x*control.y)output[i]=as_type<uint>(plane.read(uint2(i%control.x,i/control.x+(control.z>>16u)),control.z&65535u));
 }
 kernel void plane_read_ms(depth2d_ms<float> plane [[texture(0)]],device uint *output [[buffer(0)]],
     constant uint4 &control [[buffer(1)]],uint i [[thread_position_in_grid]]) {
     uint samples=plane.get_num_samples(),pixel=i/samples;
-    if(pixel<control.x*control.y)output[i]=as_type<uint>(plane.read(uint2(pixel%control.x,pixel/control.x),i%samples));
+    if(pixel<control.x*control.y)output[i]=as_type<uint>(plane.read(uint2(pixel%control.x,pixel/control.x+(control.z>>16u)),i%samples));
 }
 kernel void plane_read_array(depth2d_array<float,access::read> plane [[texture(0)]],device uint *output [[buffer(0)]],
     constant uint4 &control [[buffer(1)]],uint i [[thread_position_in_grid]]) {
-    if(i<control.x*control.y)output[i]=as_type<uint>(plane.read(uint2(i%control.x,i/control.x),control.w,control.z));
+    if(i<control.x*control.y)output[i]=as_type<uint>(plane.read(uint2(i%control.x,i/control.x+(control.z>>16u)),control.w,control.z&65535u));
 }
 )MSL";
     auto library=[device newLibraryWithSource:source options:nil error:&error];auto queue=[device newCommandQueue];
@@ -46,8 +59,8 @@ kernel void plane_read_array(depth2d_array<float,access::read> plane [[texture(0
         if(cb.status==MTLCommandBufferStatusCompleted)return true;
         fprintf(stderr,"Plane storage command: %s\n",cb.error.localizedDescription.UTF8String);return false;
     };
-    auto depthBits=[](unsigned x,unsigned y,unsigned sample)->uint32_t {
-        const float value=float(1+(x+3*y)%29)/64.0f+float(sample)/1024.0f;
+    auto depthBits=[hashStride](unsigned x,unsigned y,unsigned sample)->uint32_t {
+        const float value=float((x+hashStride*y)*4u+sample+1u)/33554432.0f;
         uint32_t bits=0;memcpy(&bits,&value,4);return bits;
     };
     auto region=[](unsigned value,unsigned extent)->unsigned {
@@ -63,44 +76,59 @@ kernel void plane_read_array(depth2d_array<float,access::read> plane [[texture(0
         [encoder endEncoding];return finish(cb);
     };
     auto linearCheck=[&](id<MTLTexture> texture,unsigned cpp,auto expected,const char *label)->bool {
+        if(cpp!=1 && cpp!=4)return false;
         const NSUInteger width=texture.width,height=texture.height,pitch=width*cpp+3,start=guard+1;
-        const NSUInteger length=(guard*2+1+pitch*height+7)&~NSUInteger(3);
-        auto output=[device newBufferWithLength:length options:MTLResourceStorageModeShared];
-        if(!output.contents)return false;memset(output.contents,0xa5,output.length);
-        auto cb=[queue commandBuffer];auto blit=[cb blitCommandEncoder];if(!blit)return false;
-        [blit copyFromTexture:texture sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOrigin{0,0,0}
-            sourceSize:MTLSize{width,height,1} toBuffer:output destinationOffset:start destinationBytesPerRow:pitch destinationBytesPerImage:pitch*height];
-        [blit endEncoding];if(!finish(cb))return false;
-        const auto *bytes=static_cast<const uint8_t *>(output.contents);
-        for(NSUInteger i=0;i<output.length;++i) {
-            uint8_t value=0xa5;
-            if(i>=start && i<start+pitch*height && (i-start)%pitch<width*cpp) {
-                const auto row=(i-start)/pitch,column=(i-start)%pitch;
-                value=uint8_t(expected(unsigned(column/cpp),unsigned(row))>>((column%cpp)*8));
+        if(device.maxBufferLength<=2*guard+8)return false;
+        const NSUInteger limit=(device.maxBufferLength-2*guard-8)/pitch;if(!limit)return false;
+        for(NSUInteger originY=0;originY<height;) {@autoreleasepool {
+            const NSUInteger rows=MIN(height-originY,MIN(limit,NSUInteger(256)));
+            const NSUInteger length=(guard*2+1+pitch*rows+7)&~NSUInteger(3);
+            auto output=[device newBufferWithLength:length options:MTLResourceStorageModeShared];
+            if(!output.contents)return false;memset(output.contents,0xa5,output.length);
+            auto cb=[queue commandBuffer];auto blit=[cb blitCommandEncoder];if(!blit)return false;
+            [blit copyFromTexture:texture sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOrigin{0,originY,0}
+                sourceSize:MTLSize{width,rows,1} toBuffer:output destinationOffset:start destinationBytesPerRow:pitch destinationBytesPerImage:pitch*rows];
+            [blit endEncoding];if(!finish(cb))return false;
+            const auto *bytes=static_cast<const uint8_t *>(output.contents);
+            for(NSUInteger i=0;i<output.length;++i) {
+                const bool active=i>=start && i<start+pitch*rows && (i-start)%pitch<width*cpp;
+                uint8_t want=0xa5;
+                if(active) {
+                    const auto value=expected(unsigned((i-start)%pitch/cpp),unsigned(originY+(i-start)/pitch));
+                    want=uint8_t(value>>(((i-start)%pitch%cpp)*8));
+                }
+                if(bytes[i]!=want) {fprintf(stderr,"Plane raw %s origin_y=%lu byte=%lu actual=%x expected=%x\n",label,(unsigned long)originY,(unsigned long)i,bytes[i],want);return false;}
             }
-            if(bytes[i]!=value) {fprintf(stderr,"Plane linear %s byte=%lu actual=%x expected=%x\n",label,(unsigned long)i,bytes[i],value);return false;}
-        }
+            originY+=rows;
+        }}
         return true;
     };
     auto sampleCheck=[&](id<MTLTexture> texture,unsigned width,unsigned height,unsigned level,unsigned slice,auto expected)->bool {
-        const unsigned samples=unsigned(texture.sampleCount),count=width*height*samples;
-        auto output=[device newBufferWithLength:guard*2+count*4 options:MTLResourceStorageModeShared];
-        if(!output.contents)return false;memset(output.contents,0xa5,output.length);
-        const uint32_t control[]={width,height,level,slice};
-        auto cb=[queue commandBuffer];auto encoder=[cb computeCommandEncoder];if(!encoder)return false;
+        const unsigned samples=unsigned(MAX(NSUInteger(1),texture.sampleCount));
         const unsigned kind=samples>1?1:texture.textureType==MTLTextureType2DArray?2:0;
-        [encoder setComputePipelineState:read[kind]];[encoder setTexture:texture atIndex:0];
-        [encoder setBuffer:output offset:guard atIndex:0];[encoder setBytes:control length:sizeof(control) atIndex:1];
-        [encoder dispatchThreadgroups:MTLSize{(count+63)/64,1,1} threadsPerThreadgroup:MTLSize{64,1,1}];
-        [encoder endEncoding];if(!finish(cb))return false;
-        const auto *bytes=static_cast<const uint8_t *>(output.contents);
-        for(NSUInteger i=0;i<output.length;++i)if((i<guard || i>=guard+count*4) && bytes[i]!=0xa5)return false;
-        const auto *words=reinterpret_cast<const uint32_t *>(bytes+guard);
-        for(unsigned i=0;i<count;++i) {
-            const unsigned pixel=i/samples;
-            const uint32_t value=expected(pixel%width,pixel/width,i%samples);
-            if(words[i]!=value) {fprintf(stderr,"Plane sample level=%u slice=%u pixel=%u sample=%u actual=%x expected=%x\n",level,slice,pixel,i%samples,words[i],value);return false;}
-        }
+        if(device.maxBufferLength<=2*guard)return false;
+        const NSUInteger rowBytes=NSUInteger(width)*samples*4;
+        const unsigned limit=unsigned((device.maxBufferLength-2*guard)/rowBytes);if(!limit)return false;
+        for(unsigned originY=0;originY<height;) {@autoreleasepool {
+            const unsigned rows=MIN(height-originY,MIN(limit,256u)),count=width*rows*samples;
+            auto output=[device newBufferWithLength:guard*2+NSUInteger(count)*4 options:MTLResourceStorageModeShared];
+            if(!output.contents)return false;memset(output.contents,0xa5,output.length);
+            const uint32_t control[]={width,rows,level|(originY<<16),slice};
+            auto cb=[queue commandBuffer];auto encoder=[cb computeCommandEncoder];if(!encoder)return false;
+            [encoder setComputePipelineState:read[kind]];[encoder setTexture:texture atIndex:0];
+            [encoder setBuffer:output offset:guard atIndex:0];[encoder setBytes:control length:sizeof(control) atIndex:1];
+            [encoder dispatchThreadgroups:MTLSize{(count+63)/64,1,1} threadsPerThreadgroup:MTLSize{64,1,1}];
+            [encoder endEncoding];if(!finish(cb))return false;
+            const auto *bytes=static_cast<const uint8_t *>(output.contents);
+            for(NSUInteger i=0;i<output.length;++i)if((i<guard || i>=guard+NSUInteger(count)*4) && bytes[i]!=0xa5)return false;
+            const auto *words=reinterpret_cast<const uint32_t *>(bytes+guard);
+            for(unsigned i=0;i<count;++i) {
+                const unsigned pixel=i/samples;
+                const uint32_t value=expected(pixel%width,originY+pixel/width,i%samples);
+                if(words[i]!=value) {fprintf(stderr,"Plane sample level=%u slice=%u origin_y=%u pixel=%u sample=%u actual=%x expected=%x\n",level,slice,originY,pixel,i%samples,words[i],value);return false;}
+            }
+            originY+=rows;
+        }}
         return true;
     };
     auto ds=[MTLDepthStencilDescriptor new];ds.depthCompareFunction=MTLCompareFunctionAlways;ds.depthWriteEnabled=YES;
@@ -149,7 +177,9 @@ kernel void plane_read_array(depth2d_array<float,access::read> plane [[texture(0
     unsigned cases=0;
     for(unsigned samples:{1u,2u,4u})for(unsigned filter=0;filter<(samples==1?1u:3u);++filter)
     for(unsigned stencilFilter=0;stencilFilter<(samples==1?1u:2u);++stencilFilter) {@autoreleasepool {
-        constexpr unsigned width=33,height=31;
+        if(selectedSamples && samples!=selectedSamples)continue;
+        const unsigned width=rasterWidth,height=rasterHeight;
+        printf("METAL_PLANE_STORAGE_BEGIN samples=%u depth_filter=%u stencil_filter=%u width=%u height=%u hash_stride=%u\n",samples,filter,stencilFilter,width,height,hashStride);fflush(stdout);
         auto descriptor=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float width:width height:height mipmapped:NO];
         descriptor.storageMode=MTLStorageModePrivate;descriptor.usage=MTLTextureUsageRenderTarget|MTLTextureUsageShaderRead;
         auto resolvedDepth=[device newTextureWithDescriptor:descriptor];
@@ -180,7 +210,7 @@ kernel void plane_read_array(depth2d_array<float,access::read> plane [[texture(0
         [encoder setRenderPipelineState:pipeline];[encoder setDepthStencilState:state];
         for(unsigned gy=0;gy<4;++gy)for(unsigned gx=0;gx<4;++gx)for(unsigned sample=0;sample<samples;++sample) {
             [encoder setScissorRect:MTLScissorRect{width*gx/4,height*gy/4,width*(gx+1)/4-width*gx/4,height*(gy+1)/4-height*gy/4}];
-            [encoder setStencilReferenceValue:(gy*4+gx)*4+sample+1];const uint32_t control[]={sample,1u<<sample,0,0};
+            [encoder setStencilReferenceValue:(gy*4+gx)*4+sample+1];const uint32_t control[]={sample,1u<<sample,hashStride,0};
             [encoder setFragmentBytes:control length:sizeof(control) atIndex:0];
             [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
         }
@@ -262,5 +292,7 @@ kernel void plane_read_array(depth2d_array<float,access::read> plane [[texture(0
         const unsigned width=unsigned(MAX(NSUInteger(1),view.width>>level)),height=unsigned(MAX(NSUInteger(1),view.height>>level));
         if(!sampleCheck(view,width,height,level,0,[&](unsigned x,unsigned y,unsigned){return depthBits(x+7*(level+1)+11,y,0);}))return 1;
     }
-    puts("METAL_PLANE_STORAGE_DONE raster_raw_sample_resolve=pass uploads_mips_aliases=pass");return cases==13?0:1;
+    const unsigned expectedCases=selectedSamples==1?1:selectedSamples?6:13;
+    if(cases!=expectedCases)return 1;
+    puts("METAL_PLANE_STORAGE_DONE raster_raw_sample_resolve=pass uploads_mips_aliases=pass");return 0;
 }
