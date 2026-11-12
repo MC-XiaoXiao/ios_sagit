@@ -63,23 +63,18 @@ fragment float4 uniform_fragment(float4 p [[position]],constant uint *t [[buffer
     std::vector<double> durations[2];uint64_t checked=0,totalSelected=0,totalFallback=0,totalRanges=0,totalStaged=0;
     for(unsigned pair=0;pair<12;++pair)for(unsigned sample=0;sample<2;++sample) {@autoreleasepool {
         const unsigned path=sample^(pair&1u); // Balance first-run/cache order across the two paths.
-        const unsigned kind=pair%4,offset=prefix+(kind==1?4:0),bytes=kind<2?128:kind==2?7:2;
+        const unsigned kind=pair%4,offset=prefix+(kind==1?4:0),bytes=kind<2?128:kind==2?7:4;
         const uint32_t seed=0x59a70000u+pair*0x101u;
         auto input=[device newBufferWithLength:offset+bytes options:MTLResourceStorageModeShared];
         if(!input.contents || ![control qcomSetUniformBuffersEnabled:path!=0]){uniformFailure(__LINE__);return 1;}
         memset(input.contents,0xa5,input.length);memset(output.contents,0xa5,outputBytes);
         auto before=[control qcomUniformBufferStatistics];if(!before){uniformFailure(__LINE__);return 1;}
         auto commands=[queue commandBuffer];auto encode=[commands computeCommandEncoder];if(!encode){uniformFailure(__LINE__);return 1;}
-        // A uint producer needs at least one whole output word. A2-byte
-        // source has no legal producer store; its consumer must still return
-        // zero for every full-word read and preserve both untouched bytes.
-        if(bytes>=sizeof(uint32_t)) {
-            [encode setComputePipelineState:producer];[encode setBuffer:input offset:offset atIndex:0];
-            [encode setBytes:&seed length:4 atIndex:1];
-            [encode dispatchThreads:MTLSizeMake(32,1,1) threadsPerThreadgroup:MTLSizeMake(32,1,1)];
-            // The source is still old on the CPU while encoding this consumer.
-            [encode memoryBarrierWithScope:MTLBarrierScopeBuffers];
-        }
+        [encode setComputePipelineState:producer];[encode setBuffer:input offset:offset atIndex:0];
+        [encode setBytes:&seed length:4 atIndex:1];
+        [encode dispatchThreads:MTLSizeMake(32,1,1) threadsPerThreadgroup:MTLSizeMake(32,1,1)];
+        // Source words remain old on the CPU while encoding the consumer.
+        [encode memoryBarrierWithScope:MTLBarrierScopeBuffers];
         [encode setComputePipelineState:consumer];[encode setBuffer:output offset:guard atIndex:0];
         [encode setBuffer:nil offset:0 atIndex:1];[encode setBuffer:input offset:offset atIndex:3];
         [encode dispatchThreads:MTLSizeMake(words,1,1) threadsPerThreadgroup:MTLSizeMake(64,1,1)];
@@ -108,6 +103,28 @@ fragment float4 uniform_fragment(float4 p [[position]],constant uint *t [[buffer
         if(!(duration>0) || !std::isfinite(duration)){uniformFailure(__LINE__);return 1;}
         durations[path].push_back(duration*1000000.0);checked+=words;
         totalSelected+=selected;totalFallback+=fallback;totalRanges+=ranges;totalStaged+=staged;
+    }}
+    // A uint binding shorter than one declared stride is invalid in both
+    // native variants. Verify rejection before admission, untouched storage,
+    // and unavailable GPU timing, without changing the driver's bound checks.
+    for(unsigned path=0;path<2;++path) {@autoreleasepool {
+        auto tiny=[device newBufferWithLength:prefix+2 options:MTLResourceStorageModeShared];
+        if(!tiny.contents || ![control qcomSetUniformBuffersEnabled:path!=0]){uniformFailure(__LINE__);return 1;}
+        memset(tiny.contents,0xa5,tiny.length);memset(output.contents,0xa5,outputBytes);
+        auto before=[control qcomUniformBufferStatistics];auto invalid=[queue commandBuffer];auto encode=[invalid computeCommandEncoder];
+        if(!before || !encode){uniformFailure(__LINE__);return 1;}
+        [encode setComputePipelineState:consumer];[encode setBuffer:output offset:guard atIndex:0];
+        [encode setBuffer:tiny offset:prefix atIndex:3];
+        [encode dispatchThreads:MTLSizeMake(words,1,1) threadsPerThreadgroup:MTLSizeMake(64,1,1)];[encode endEncoding];
+        [invalid commit];[invalid waitUntilCompleted];
+        auto after=[control qcomUniformBufferStatistics];
+        if(invalid.status!=MTLCommandBufferStatusError || invalid.error.code!=MTLCommandBufferErrorInvalidResource ||
+            invalid.GPUStartTime || invalid.GPUEndTime || !after){uniformFailure(__LINE__);return 1;}
+        for(NSString *key in @[@"bindings",@"fallbacks",@"ranges",@"staged_bytes"])
+            if([before[key] unsignedLongLongValue]!=[after[key] unsignedLongLongValue]){uniformFailure(__LINE__);return 1;}
+        for(NSUInteger i=0;i<tiny.length;++i)if(static_cast<const uint8_t *>(tiny.contents)[i]!=0xa5){uniformFailure(__LINE__);return 1;}
+        for(unsigned i=0;i<outputBytes;++i)if(static_cast<const uint8_t *>(output.contents)[i]!=0xa5){uniformFailure(__LINE__);return 1;}
+        printf("METAL_UNIFORM_REJECTION path=%u bytes=2 invalid_resource=pass no_native_uniform_admission=pass timestamps_zero=pass all_guards=pass\n",path);
     }}
     if(![control qcomSetUniformBuffersEnabled:YES]){uniformFailure(__LINE__);return 1;}
     for(unsigned imported=0;imported<2;++imported) {@autoreleasepool {
@@ -143,7 +160,7 @@ fragment float4 uniform_fragment(float4 p [[position]],constant uint *t [[buffer
         printf("METAL_UNIFORM_AB path=%s samples=%lu gpu_us_p50=%.3f gpu_us_p95=%.3f gpu_us_p99=%.3f workload=producer_plus_consumer\n",
             path?"ubo":"ssbo",(unsigned long)values.size(),percentile(50),percentile(95),percentile(99));
     }
-    printf("METAL_UNIFORM_BUFFERS rounds=24 checked_words=%llu selected=%llu fallback=%llu ranges=%llu staged_bytes=%llu gpu_producer=pass short_and_unaligned=pass empty_word_source=pass physical_alias_fallback=2 distinct_imports=pass guards=pass scope=owned-device-connection\n",
+    printf("METAL_UNIFORM_BUFFERS rounds=24 checked_words=%llu selected=%llu fallback=%llu ranges=%llu staged_bytes=%llu gpu_producer=pass short_and_unaligned=pass minimum_word_source=pass subword_rejections=2 physical_alias_fallback=2 distinct_imports=pass guards=pass scope=owned-device-connection\n",
         (unsigned long long)checked,(unsigned long long)totalSelected,(unsigned long long)totalFallback,
         (unsigned long long)totalRanges,(unsigned long long)totalStaged);
     return uniformGraphics(device,library,producer)?0:1;
