@@ -42,6 +42,16 @@ kernel void visibility_consume(device const uint *source [[buffer(0)]],device ui
         if(!strcmp(value,"width"))constrained=1;else if(!strcmp(value,"height"))constrained=2;else return 2;
         if(selectedSamples<2 || selectedAspects>1 || width<2 || height<2)return 2;
     }
+    bool drawDepthClear=false;
+    if(const char *value=getenv("QCOM_VISIBILITY_DEPTH_INIT")) {
+        if(strcmp(value,"draw") || !selectedSamples || selectedAspects>1 || constrained)return 2;
+        drawDepthClear=true;
+    }
+    const float clearValue=0.5f;
+    auto clearDepth=[device newBufferWithBytes:&clearValue length:4 options:MTLResourceStorageModeShared];
+    auto clearStateDescriptor=[MTLDepthStencilDescriptor new];clearStateDescriptor.depthCompareFunction=MTLCompareFunctionAlways;
+    clearStateDescriptor.depthWriteEnabled=YES;auto clearState=[device newDepthStencilStateWithDescriptor:clearStateDescriptor];
+    if(!clearDepth || !clearState)return 1;
     const unsigned guard=getpagesize();unsigned cases=0,failedCases=0;
     for(unsigned samples:{1u,2u,4u})for(unsigned borrowed:{0u,1u})for(unsigned aspects=0;aspects<3;++aspects) {@autoreleasepool {
         if(selectedSamples && (samples!=selectedSamples || aspects!=selectedAspects || borrowed!=selectedBorrowed))continue;
@@ -74,7 +84,7 @@ kernel void visibility_consume(device const uint *source [[buffer(0)]],device ui
         // Unretained command buffers require the test itself to keep every
         // borrowed resource alive through completion, including under ARC -O2.
         NSArray * __attribute__((objc_precise_lifetime)) liveResources=@[pipeline,passState,rejectStencil,
-            pixels,target,msaa,depth,stencil,results,consumers,front,back,consume,queue];
+            pixels,target,msaa,depth,stencil,results,consumers,front,back,consume,queue,clearDepth,clearState];
         memset(results.contents,0xa5,results.length);memset(pixels.contents,0xa5,pixels.length);memset(consumers.contents,0xa5,consumers.length);
         auto pass=[MTLRenderPassDescriptor renderPassDescriptor];pass.visibilityResultBuffer=results;
         pass.colorAttachments[0].texture=msaa;pass.colorAttachments[0].loadAction=MTLLoadActionClear;
@@ -86,6 +96,25 @@ kernel void visibility_consume(device const uint *source [[buffer(0)]],device ui
         pass.stencilAttachment.texture=aspects==0?stencil:nil;pass.stencilAttachment.loadAction=MTLLoadActionClear;
         pass.stencilAttachment.storeAction=MTLStoreActionDontCare;pass.stencilAttachment.clearStencil=0;
         auto commands=borrowed?[queue commandBufferWithUnretainedReferences]:[queue commandBuffer];
+        // Diagnostic A/B: initialize the same D32 attachment through RB
+        // instead of assuming its raw compute-clear address permutation.
+        // This primitive is outside the query interval. The ordinary query
+        // pass still checks every pixel, consumer, result and guard.
+        if(drawDepthClear) {
+            MTLRenderPassDescriptor *initialize=[pass copy];initialize.visibilityResultBuffer=nil;
+            initialize.depthAttachment.loadAction=MTLLoadActionDontCare;
+            initialize.depthAttachment.storeAction=MTLStoreActionStore;
+            initialize.colorAttachments[0].resolveTexture=nil;
+            initialize.colorAttachments[0].storeAction=MTLStoreActionStore;
+            initialize.stencilAttachment.loadAction=MTLLoadActionDontCare;
+            auto clear=[commands renderCommandEncoderWithDescriptor:initialize];
+            if(!clear){fprintf(stderr,"Depth raster initialization encoder: %s\n",commands.error.localizedDescription.UTF8String);return 1;}
+            [clear setRenderPipelineState:pipeline];[clear setDepthStencilState:clearState];
+            [clear setVertexBuffer:clearDepth offset:0 atIndex:0];
+            [clear drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];[clear endEncoding];
+            pass.depthAttachment.loadAction=MTLLoadActionLoad;
+            printf("METAL_VISIBILITY_DEPTH_INIT method=draw samples=%u width=%u height=%u\n",samples,width,height);
+        }
         if(constrained==1)pass.renderTargetWidth=width-1;
         if(constrained==2)pass.renderTargetHeight=height-1;
         auto encoder=[commands renderCommandEncoderWithDescriptor:pass];
