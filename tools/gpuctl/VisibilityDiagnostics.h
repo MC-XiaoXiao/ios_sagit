@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #pragma once
+#include "DepthStorageDiagnostics.h"
 @protocol QcomVisibilityDiagnostics
 - (BOOL)qcomVisibilityQueriesEnabled;
 @end
@@ -62,6 +63,10 @@ kernel void visibility_consume(device const uint *source [[buffer(0)]],device ui
         pd.colorAttachments[0].pixelFormat=MTLPixelFormatRGBA8Unorm;pd.depthAttachmentPixelFormat=aspects<2?MTLPixelFormatDepth32Float:MTLPixelFormatInvalid;
         pd.stencilAttachmentPixelFormat=aspects==0?MTLPixelFormatStencil8:MTLPixelFormatInvalid;pd.rasterSampleCount=samples;
         auto pipeline=[device newRenderPipelineStateWithDescriptor:pd error:&error];
+        if(const char *probe=getenv("QCOM_VISIBILITY_DEPTH_LAYOUT")) {
+            if(strcmp(probe,"1") || !selectedSamples || aspects!=1 || constrained || drawDepthClear || !pipeline)return 2;
+            return depthStorageProbe(device,queue,pipeline,width,height,samples);
+        }
         auto depthState=[MTLDepthStencilDescriptor new];depthState.depthCompareFunction=aspects<2?MTLCompareFunctionLess:MTLCompareFunctionAlways;depthState.depthWriteEnabled=NO;
         auto passState=[device newDepthStencilStateWithDescriptor:depthState];
         if(aspects==0) {depthState.frontFaceStencil=[MTLStencilDescriptor new];depthState.backFaceStencil=[MTLStencilDescriptor new];

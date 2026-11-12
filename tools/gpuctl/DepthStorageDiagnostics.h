@@ -1,0 +1,93 @@
+// SPDX-License-Identifier: MIT
+#pragma once
+// Observe RB's actual D32 addresses inside an owned placement heap. No tile
+// permutation is assumed, and no bytes outside the texture allocation may change.
+static int depthStorageProbe(id<MTLDevice> device,id<MTLCommandQueue> queue,
+    id<MTLRenderPipelineState> pipeline,unsigned width,unsigned height,unsigned samples) {
+    if(width<8 || height<4 || width>256 || height>256)return 2;
+    const NSUInteger guard=getpagesize();
+    auto descriptor=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float
+        width:width height:height mipmapped:NO];
+    descriptor.storageMode=MTLStorageModePrivate;descriptor.usage=MTLTextureUsageRenderTarget;
+    descriptor.sampleCount=samples;if(samples>1)descriptor.textureType=MTLTextureType2DMultisample;
+    const auto allocation=[device heapTextureSizeAndAlignWithDescriptor:descriptor];
+    if(!allocation.size || !allocation.align || guard%allocation.align)return 1;
+    const NSUInteger heapBytes=(guard*2+allocation.size+4095)&~NSUInteger(4095);
+    auto heapDescriptor=[MTLHeapDescriptor new];heapDescriptor.type=MTLHeapTypePlacement;
+    heapDescriptor.storageMode=MTLStorageModePrivate;heapDescriptor.size=heapBytes;
+    auto heap=[device newHeapWithDescriptor:heapDescriptor];
+    auto initial=[heap newBufferWithLength:heapBytes options:MTLResourceStorageModePrivate offset:0];
+    auto complete=[](id<MTLCommandBuffer> commands)->bool {
+        if(!commands)return false;[commands commit];[commands waitUntilCompleted];
+        if(commands.status==MTLCommandBufferStatusCompleted)return true;
+        fprintf(stderr,"Depth storage command: %s\n",commands.error.localizedDescription.UTF8String);return false;
+    };
+    auto commands=[queue commandBuffer];auto blit=[commands blitCommandEncoder];
+    if(!initial || !blit)return 1;
+    [blit fillBuffer:initial range:NSMakeRange(0,heapBytes) value:0xa5];[blit endEncoding];
+    if(!complete(commands))return 1;
+    [initial makeAliasable];
+    auto depth=[heap newTextureWithDescriptor:descriptor offset:guard];
+    descriptor.pixelFormat=MTLPixelFormatRGBA8Unorm;auto color=[device newTextureWithDescriptor:descriptor];
+    auto stateDescriptor=[MTLDepthStencilDescriptor new];stateDescriptor.depthCompareFunction=MTLCompareFunctionAlways;
+    stateDescriptor.depthWriteEnabled=YES;auto state=[device newDepthStencilStateWithDescriptor:stateDescriptor];
+    if(!depth || !color || !state)return 1;
+    auto pass=[MTLRenderPassDescriptor renderPassDescriptor];
+    pass.colorAttachments[0].texture=color;pass.colorAttachments[0].loadAction=MTLLoadActionDontCare;
+    pass.colorAttachments[0].storeAction=MTLStoreActionDontCare;
+    pass.depthAttachment.texture=depth;pass.depthAttachment.loadAction=MTLLoadActionDontCare;
+    pass.depthAttachment.storeAction=MTLStoreActionStore;
+    commands=[queue commandBuffer];auto encoder=[commands renderCommandEncoderWithDescriptor:pass];
+    if(!encoder)return 1;[encoder setRenderPipelineState:pipeline];[encoder setDepthStencilState:state];
+    struct Point {unsigned x,y;uint32_t bits;unsigned hits;};
+    std::vector<Point> points;
+    for(unsigned y=0;y<4;++y)for(unsigned x=0;x<8;++x)points.push_back({x,y,0,0});
+    for(unsigned i=0;i<8;++i) {
+        const unsigned x=(width-1)*i/7,y=height-1-i%3;
+        bool found=false;for(const auto &p:points)found|=p.x==x && p.y==y;
+        if(!found)points.push_back({x,y,0,0});
+    }
+    NSMutableArray *live=[NSMutableArray new];
+    for(unsigned i=0;i<points.size();++i) {
+        auto &p=points[i];const float value=float(i+1)/128.0f;memcpy(&p.bits,&value,4);
+        auto input=[device newBufferWithBytes:&value length:4 options:MTLResourceStorageModeShared];
+        if(!input){[encoder endEncoding];return 1;}[live addObject:input];
+        [encoder setVertexBuffer:input offset:0 atIndex:0];
+        [encoder setScissorRect:MTLScissorRect{p.x,p.y,1,1}];
+        [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    }
+    [encoder endEncoding];if(!complete(commands))return 1;
+    // Alias only after real retirement. The final buffer reads the whole owned
+    // heap, including both guards; it never overlaps a live GPU texture access.
+    [depth makeAliasable];
+    auto raw=[heap newBufferWithLength:heapBytes options:MTLResourceStorageModePrivate offset:0];
+    auto readback=[device newBufferWithLength:heapBytes+2*guard options:MTLResourceStorageModeShared];
+    if(!raw || !readback.contents)return 1;memset(readback.contents,0xa5,readback.length);
+    commands=[queue commandBuffer];blit=[commands blitCommandEncoder];if(!blit)return 1;
+    [blit copyFromBuffer:raw sourceOffset:0 toBuffer:readback destinationOffset:guard size:heapBytes];
+    [blit endEncoding];if(!complete(commands))return 1;
+    const auto *bytes=static_cast<const uint8_t *>(readback.contents);
+    for(NSUInteger i=0;i<readback.length;++i) {
+        const bool owned=i>=2*guard && i<2*guard+allocation.size;
+        if(!owned && bytes[i]!=0xa5) {
+            fprintf(stderr,"METAL_DEPTH_STORAGE_GUARD samples=%u width=%u height=%u byte=%lu allocation=%lu value=%x\n",
+                samples,width,height,(unsigned long)i,(unsigned long)allocation.size,bytes[i]);return 1;
+        }
+    }
+    const auto *words=reinterpret_cast<const uint32_t *>(bytes+2*guard);
+    unsigned changed=0;
+    for(NSUInteger i=0;i<allocation.size/4;++i)if(words[i]!=0xa5a5a5a5u) {
+        bool found=false;
+        for(auto &p:points)if(words[i]==p.bits) {
+            ++p.hits;found=true;printf("METAL_DEPTH_ADDRESS x=%u y=%u raw_word=%lu bits=%08x\n",p.x,p.y,(unsigned long)i,p.bits);break;
+        }
+        if(!found){fprintf(stderr,"Unexpected depth storage word=%lu bits=%08x\n",(unsigned long)i,words[i]);return 1;}
+        ++changed;
+    }
+    for(const auto &p:points)if(p.hits!=samples) {
+        fprintf(stderr,"Depth storage coverage x=%u y=%u hits=%u expected=%u\n",p.x,p.y,p.hits,samples);return 1;
+    }
+    printf("METAL_DEPTH_STORAGE samples=%u width=%u height=%u allocation=%lu points=%lu changed_words=%u guards=pass aliases=after-retirement\n",
+        samples,width,height,(unsigned long)allocation.size,(unsigned long)points.size(),changed);
+    (void)live;return 0;
+}
