@@ -2797,7 +2797,7 @@ static void reportUnsupportedMetalCall(id object,SEL selector) {
     const auto nativeFormat=nativeColorFormat(d.pixelFormat);
     const bool tiled=tiledBacking && nativeFormat==GPU::Shader::RG32Float;
     _minSliceStride=tiled?3:0;
-    NSUInteger alignment=(tiled || _depth || _samples>1 || _levels>1 || GPU::Shader::compressedFormat(nativeFormat))?64*_bytesPerPixel:64;
+    NSUInteger alignment=(tiled || !color || _depth || _samples>1 || _levels>1 || GPU::Shader::compressedFormat(nativeFormat))?64*_bytesPerPixel:64;
     _pitch = (GPU::Shader::formatBlockColumns(uint32_t(_width),nativeFormat) * _bytesPerPixel + alignment-1) & ~(alignment-1);
     _stencilPitch = combined ? (_width*_samples+64*_samples-1)&~NSUInteger(64*_samples-1) : d.pixelFormat==MTLPixelFormatStencil8 ? _pitch : 0;
     _stencilOffset = combined ? _pitch*_height : 0;
@@ -5723,13 +5723,14 @@ void resourceBarrier(QcomMTLCommandBuffer *buffer,const id<MTLResource> resource
     if(d.renderTargetWidth>_width || d.renderTargetHeight>_height)return reject(@"render-extent");
     if(d.renderTargetWidth)_width=d.renderTargetWidth;
     if(d.renderTargetHeight)_height=d.renderTargetHeight;
-    // D32 MSAA fetches can use the padded part of a physical row. The
-    // validated full-extent clear may write that owned padding. A constrained
-    // clear needs a separate hardware layout path; reject it before recording
-    // any operation rather than clearing pixels outside the requested extent.
-    if(_samples>1 && _depth.get() && d.depthAttachment.loadAction==MTLLoadActionClear &&
-        (_width!=_attachments[QGPU_COLOR_TARGET_COUNT].width || _height!=_attachments[QGPU_COLOR_TARGET_COUNT].height))
-        return reject(@"multisample-depth-clear-extent");
+    // Raw plane clears initialize owned physical storage, whose RB address
+    // permutation is not a linear subrectangle. Reject constrained plane
+    // clears before recording any operation until a layout-safe path exists.
+    if((_depth.get() && d.depthAttachment.loadAction==MTLLoadActionClear &&
+        (_width!=_attachments[QGPU_COLOR_TARGET_COUNT].width || _height!=_attachments[QGPU_COLOR_TARGET_COUNT].height)) ||
+       (_stencil.get() && d.stencilAttachment.loadAction==MTLLoadActionClear &&
+        (_width!=_attachments[QGPU_COLOR_TARGET_COUNT+1].width || _height!=_attachments[QGPU_COLOR_TARGET_COUNT+1].height)))
+        return reject(@"depth-stencil-clear-extent");
     if(d.depthAttachment.depthResolveFilter>MTLMultisampleDepthResolveFilterMax ||
         d.stencilAttachment.stencilResolveFilter>MTLMultisampleStencilResolveFilterDepthResolvedSample)return reject(@"resolve-filter");
     for(unsigned i=0;i<2;++i)if(_resolveTargets[QGPU_COLOR_TARGET_COUNT+i].get()) {
@@ -5837,11 +5838,12 @@ void resourceBarrier(QcomMTLCommandBuffer *buffer,const id<MTLResource> resource
         clear.destination=texture->_backing;clear.destinationOffset=plane.offset;
         clear.bytes=_width*GPU::Shader::formatBytes(plane.format)*GPU::Shader::textureSamples(plane);
         clear.rows=_height;clear.destinationStride=plane.pitch;
-        // Real2x/4x sample queries expose missing depth data when only the
-        // tightly packed logical width is cleared. This is private, owned
-        // full-extent storage; include its complete physical row, not guards
-        // or another subresource. Partial extents were rejected above.
-        if(i==QGPU_COLOR_TARGET_COUNT && _samples>1)clear.bytes=plane.pitch;
+        // Every word in the owned plane allocation receives the same value;
+        // this is independent of RB's pixel/sample address permutation. Rows
+        // and padding belong to this selected mip/slice, never its neighbor.
+        if(i>=QGPU_COLOR_TARGET_COUNT) {
+            clear.bytes=plane.pitch;clear.rows=(plane.height+31)&~31u;
+        }
         // Uniform pixels have the same physical bit pattern in TILE5_3.
         // Fill its padded allocation linearly; logical rows are swizzled.
         // This backing belongs exclusively to the memoryless attachment.

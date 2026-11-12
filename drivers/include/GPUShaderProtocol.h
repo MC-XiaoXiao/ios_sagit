@@ -7,7 +7,7 @@
 #include <GPUPrivateMemory.h>
 #include <GPUVisibilityQueries.h>
 namespace GPU { namespace Shader {
-constexpr uint32_t Version = 47, MaxBindings = QGPU_STAGE_BUFFER_COUNT;
+constexpr uint32_t Version = 48, MaxBindings = QGPU_STAGE_BUFFER_COUNT;
 constexpr uint32_t MaxComputeThreads = 1024, MaxComputeGroups = 65535;
 // Mesa's A5xx compiler provisions 64 reconvergence entries; the SP register
 // encodes pairs. Barrier shaders retain the prior three-pair admission bound
@@ -716,7 +716,7 @@ inline bool linearTextureLayout(const Texture &t,TextureLayout &out,bool allocat
     if (!t.resource || !t.width || !t.height || t.width > MaxTextureDimension || t.height > MaxTextureDimension ||
         (t.pitch & 63) || t.pitch > MaxTextureRowBytes || t.pitch < uint64_t(formatBlockColumns(t.width,t.format)) * cpp * textureSamples(t) || (t.offset & 63) ||
         (compressedFormat(t.format) && (t.pitch&(alignment-1))) ||
-        (!colorFormat(t.format) && !plane) || !validSamples(t.samples) || ((sampledOnlyFormat(t.format) || unsignedIntegerFormat(t.format)) && t.samples) || (t.samples && (levels!=1 || t.cube || (t.pitch%(alignment*textureSamples(t))))) || !validSwizzle(t.swizzle) || (plane && (t.swizzle || t.cube)) || levels>MaxMipLevels || t.layers>2048 ||
+        (!colorFormat(t.format) && !plane) || !validSamples(t.samples) || ((sampledOnlyFormat(t.format) || unsignedIntegerFormat(t.format)) && t.samples) || (t.samples && (levels!=1 || t.cube || (t.pitch%(alignment*textureSamples(t))))) || !validSwizzle(t.swizzle) || (plane && (t.swizzle || t.cube || (t.pitch%(alignment*textureSamples(t))))) || levels>MaxMipLevels || t.layers>2048 ||
         t.cube>1 || (t.cube && t.width!=t.height) || (!t.layers && !t.cube && t.layerStride) || (t.layerStride&4095) ||
         levels>mipLevelCount(t.width,t.height) || (levels>1 && (t.pitch&(alignment-1)))) return false;
     uint64_t bytes=0;
@@ -727,9 +727,14 @@ inline bool linearTextureLayout(const Texture &t,TextureLayout &out,bool allocat
         if (!pitch) pitch=1;
         if (levels>1) pitch=(pitch+alignment-1)&~(alignment-1);
         uint32_t blockRows=formatBlockRows(height,t.format);
-        uint32_t rows=tiled?(blockRows+15)&~15u:(levels>1 || compressedFormat(t.format)) && i+1==levels?(blockRows+31)&~31u:blockRows;
+        // D32/S8 RB addresses are not ordinary linear rows (A540 hardware
+        // probes). Own complete32-row storage granules at every plane level,
+        // following the conservative fdl5 last-level allocation rule. Clears
+        // may initialize this owned padding; no adjacent subresource is mapped.
+        uint32_t rows=plane?(blockRows+31)&~31u:tiled?(blockRows+15)&~15u:
+            (levels>1 || compressedFormat(t.format)) && i+1==levels?(blockRows+31)&~31u:blockRows;
         uint64_t size=uint64_t(pitch)*rows;
-        uint64_t access=uint64_t(pitch)*(tiled?rows:blockRows);
+        uint64_t access=uint64_t(pitch)*((plane || tiled)?rows:blockRows);
         if (access>MaxBufferBytes || bytes>MaxBufferBytes-access ||
             (allocate && (size>MaxBufferBytes || bytes>MaxBufferBytes-size))) return false;
         out.accessBytes=uint32_t(bytes+access);
