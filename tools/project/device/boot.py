@@ -161,10 +161,11 @@ def main(argv=None) -> int:
                 attempt = args.output / f'readiness-{len(report["console_attempts"])}.json'
                 remaining = deadline - time.monotonic()
                 options = ['--output', str(console_log), '--report', str(attempt), '--require-bash',
-                           '--quiet', '--seconds', str(min(remaining, 12)), '--wait', str(min(remaining, 5)),
+                           '--quiet', '--seconds', str(min(remaining, 25)), '--wait', str(min(remaining, 15)),
                            '--byte-delay', '0.01']
                 if args.console_serial:
                     options += ['--serial', args.console_serial]
+                input_budget_exhausted = False
                 try:
                     # No user command has been sent. Cancel only an incomplete
                     # earlier readiness probe so its open quote cannot swallow
@@ -172,11 +173,16 @@ def main(argv=None) -> int:
                     ready = usb_console.main(options, cancel_readiness=bool(report['console_attempts'])) == 0
                 except InterruptedError:
                     raise
+                except usb_console.CommandInputBudgetError as error:
+                    # The remaining total deadline cannot fit even the paced
+                    # root probe. It sent no input; do not spin or start commands.
+                    report['last_readiness_error'] = str(error)
+                    input_budget_exhausted = True
                 except (OSError, RuntimeError, TimeoutError) as error:
                     report['last_readiness_error'] = str(error)
                 report['console_attempts'].append(str(attempt))
                 save()
-                if ready:
+                if ready or input_budget_exhausted:
                     break
             if not ready:
                 raise TimeoutError('EFI acknowledged, but root USB Bash was not verified before the deadline')

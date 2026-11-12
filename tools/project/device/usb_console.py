@@ -20,6 +20,10 @@ import tty
 from project.device import usb_configuration
 
 
+class CommandInputBudgetError(ValueError):
+    """The encoded command cannot fit its deadline; no bytes were sent."""
+
+
 def ports(serial=None, sysfs=Path('/sys/class/tty')):
     """Select an ACM interface alongside Apple's native DeviceMux interface."""
     found = []
@@ -67,8 +71,8 @@ def run_command(fd, command, receive, timeout=30.0, byte_delay=0.001):
                token + ":%d\\n' \"$__mi6_usb_status\"\r").encode()
     minimum_tx = max(0, len(payload) - 1) * byte_delay
     if minimum_tx >= timeout:
-        raise ValueError(f'USB command needs at least {minimum_tx:.3f}s of paced input; '
-                         f'timeout is {timeout:.3f}s; no command bytes were sent')
+        raise CommandInputBudgetError(f'USB command needs at least {minimum_tx:.3f}s of paced input; '
+                                      f'timeout is {timeout:.3f}s; no command bytes were sent')
     deadline = time.monotonic() + timeout
     received = bytearray()
     pattern = re.compile(rb'(?:^|[\r\n])' + token.encode() + rb':([0-9]+)[\r\n]')
