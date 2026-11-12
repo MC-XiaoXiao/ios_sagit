@@ -5,6 +5,7 @@
 #include "AdrenoSubmit.h"
 #include "AdrenoConstantWindow.h"
 #include "AdrenoUniformBuffers.h"
+#include "AdrenoVisibilityQuery.h"
 #include "AdrenoGMEM.h"
 #include <GPUShaderProtocol.h>
 #include <GPUShaderCounters.h>
@@ -24,6 +25,7 @@ struct ShaderBuffers {
     uint32_t bytes[QGPU_GRAPHICS_BUFFER_COUNT];
     // Only native physical-backing admission may enable a binding.
     uint32_t uniformAllowed[3]{};
+    uint64_t visibilityAddress=0; // exact owned8-byte result, native-resolved only
 };
 struct GraphicsTextures { uint64_t fragment[QGPU_STAGE_TEXTURE_COUNT]={},vertex[QGPU_STAGE_TEXTURE_COUNT]={}; };
 // Native admission has already reconstructed and frozen the builtin fill
@@ -213,6 +215,7 @@ class PipelineEncoder {
     Encoder &e;
     uint64_t ib,completionScratch,borderAddress=0,snapshotBytes=0,snapshotPrimitives=0,snapshot2DBytes=0,snapshotUncroppedBytes=0,inplacePrimitives=0;
     uint32_t scratchBytes,flushSequence=0;
+    uint64_t visibilityScratch=0;
     uint64_t privateAddresses[3]{};uint32_t privateCapacities[3]{};
     uint64_t uniformAddresses[3]{};uint32_t uniformCapacities[3]{},uniformMasks[3]{};
     uint32_t uniformRangeCounts[3]{},uniformStagedBytes[3]{};
@@ -1011,6 +1014,7 @@ public:
         if(stage>=3){status=GPU::Result::Invalid;return;}
         privateAddresses[stage]=address;privateCapacities[stage]=bytes;
     }
+    void setVisibilityMemory(uint64_t address) {visibilityScratch=address;}
     void setComputePrivateMemory(uint64_t address,uint32_t bytes) {setPrivateMemory(0,address,bytes);}
     void setUniformMemory(uint32_t stage,uint64_t address,uint32_t bytes) {
         if(stage>=3){status=GPU::Result::Invalid;return;}
@@ -1310,7 +1314,10 @@ private:
         const auto &linkage=context.linkage;const auto &snapshots=context.snapshots;const auto *targets=context.targets;
         uint32_t width=context.width,height=context.height,targetMask=context.targetMask,targetCount=context.targetCount;
         uint32_t components=context.components,blendMask=context.blendMask;
-        const bool deferThisDraw=deferredColorWrites && !reuse && workspace.rasterCache.valid &&
+        VisibilityQuery query(e,visibilityScratch,bindings.visibilityAddress);
+        if(d.visibilityMode && (gmem || !query.valid() || visibilityScratch<completionScratch+GPU::PageBytes ||
+            !GPU::range(scratchBytes,visibilityScratch-completionScratch,GPU::Visibility::ScratchBytes)))return GPU::Result::Invalid;
+        const bool deferThisDraw=deferredColorWrites && !d.visibilityMode && !reuse && workspace.rasterCache.valid &&
             !gmem && !depth && !stencil && !d.rasterSamples && targetMask;
         auto &vertexParams=workspace.vertexParams;
         __builtin_memset(vertexParams,0,sizeof(vertexParams));
@@ -1580,6 +1587,11 @@ private:
         uint32_t draw[] = {(d.primitive == 1 ? 2u : d.primitive == 3 ? 4u : 6u)|
             ((d.indexSize == 2 ? 1u : 2u)<<10)|(d.indexSize ? 0 : (2u<<6)),
             d.instances,d.count,0,uint32_t(indices),uint32_t(indices>>32),d.count};
+        if(d.visibilityMode) {
+            r(REG_A5XX_RB_RENDER_CNTL,8|A5XX_RB_RENDER_CNTL_SAMPLES_PASSED);
+            r(REG_A5XX_GRAS_SC_CNTL,8|A5XX_GRAS_SC_CNTL_SAMPLES_PASSED);
+        }
+        if(d.visibilityMode && status==GPU::Result::Success)status=query.begin();
         p(0x38,draw,d.indexSize ? 7 : 3);
         colorMemoryPublished=false;
         rasterRegisterFiltering=false;
@@ -1592,6 +1604,13 @@ private:
         else flush(29,0);
         if(depth || stencil)flush(28,1);
         if(fs.framebufferMask && !gmem)flush(4,2);
+        if(d.visibilityMode && status==GPU::Result::Success) {
+            status=query.end();
+            // CP writes bypass shader caches. Publish before a following
+            // shader can consume the query; normal job retirement is intact.
+            if(status==GPU::Result::Success)invalidateUCHE();
+            r(REG_A5XX_RB_RENDER_CNTL,8);r(REG_A5XX_GRAS_SC_CNTL,8);
+        }
         if(status==GPU::Result::Success)rasterCache=workspace.rasterCache;
         idle(); return status;
     }

@@ -854,6 +854,7 @@ public:
             flag("IOGPUNativeAddressSpaces",GPU::MetalCapabilities::AddressSpaces);
             flag("IOGPUNativeImmutableBlitParameters",GPU::MetalCapabilities::ImmutableBlit);
             if(fGPU->nativePurgeableStorage())caps.flags|=GPU::MetalCapabilities::PurgeableStorage;
+            if(fGPU->nativeVisibilityQueries())caps.flags|=GPU::MetalCapabilities::VisibilityQueries;
             caps.flags|=GPU::MetalCapabilities::GMEM|GPU::MetalCapabilities::TiledMemoryless|GPU::MetalCapabilities::ASTCLDR;
             const struct Feature {const char *key;uint32_t bit;} features[]={
                 {"IOGPUNativeMixedShaderBatchVersion",GPU::MetalCapabilities::MixedBatch},
@@ -1819,7 +1820,7 @@ IOReturn QcomGPU::submitNative(QcomGPUCommandQueue *queue, IOGPUDevice *device,
         renderPass=reinterpret_cast<const GPU::RenderPass::Description *>(bytes+GPU::Native::commandOffset(header.responsibleTaskCount));
         valid=GPU::RenderPass::valid(*renderPass) && renderPass->registry==GPUPrograms::Registry;
         for(UInt32 i=0;valid && i<header.count;++i)
-            valid=commands[i].opcode==GPU::ShaderDraw && GPU::RenderPass::drawMatches(*renderPass,
+            valid=commands[i].opcode==GPU::ShaderDraw && !reinterpret_cast<const GPU::Shader::Draw *>(bytes+commands[i].offset)->visibilityMode && GPU::RenderPass::drawMatches(*renderPass,
                 *reinterpret_cast<const GPU::Shader::Draw *>(bytes+commands[i].offset));
     }
     if (data) shmem->unmapKernel();
@@ -2020,6 +2021,7 @@ IOReturn QcomGPU::submitNative(QcomGPUCommandQueue *queue, IOGPUDevice *device,
     }
     GPU::PrivateMemory::Request privateRequest;GPU::PrivateMemory::JobLayout privateStorage;
     uint32_t uniformStages=0;GPU::UniformBuffers::JobLayout uniformStorage;
+    bool visibilityQueries=false;GPU::Visibility::Layout visibilityStorage;
     for(UInt32 i=0;result==kIOReturnSuccess && i<header.count;++i) {
         if(commands[i].opcode==GPU::ShaderDispatch) {
             const auto &d=*reinterpret_cast<const GPU::Shader::Dispatch *>(bytes+commands[i].offset);
@@ -2027,6 +2029,8 @@ IOReturn QcomGPU::submitNative(QcomGPUCommandQueue *queue, IOGPUDevice *device,
                 !nativeUniformStages(lookupProgram(d.program),uniformStages))result=kIOReturnBadArgument;
         } else if(commands[i].opcode==GPU::ShaderDraw) {
             const auto &d=*reinterpret_cast<const GPU::Shader::Draw *>(bytes+commands[i].offset);
+            visibilityQueries|=d.visibilityMode!=0;
+            if(d.visibilityMode && (!fVisibilityQueries || renderPass)) {result=kIOReturnUnsupported;break;}
             if(!nativePrivateMemory(lookupProgram(d.vertex),privateRequest) ||
                 !nativePrivateMemory(lookupProgram(d.fragment),privateRequest) ||
                 !nativeUniformStages(lookupProgram(d.vertex),uniformStages) ||
@@ -2045,6 +2049,11 @@ IOReturn QcomGPU::submitNative(QcomGPUCommandQueue *queue, IOGPUDevice *device,
     if(result==kIOReturnSuccess && privateRequest.bytes()) {
         if(!GPU::PrivateMemory::layout(scratchBytes,privateRequest,privateStorage))result=kIOReturnBadArgument;
         else {fullScratchBytes+=privateStorage.total-scratchBytes;scratchBytes=privateStorage.total;}
+    }
+    if(result==kIOReturnSuccess && visibilityQueries) {
+        const auto existing=scratchBytes>fullScratchBytes?scratchBytes:fullScratchBytes;
+        if(!GPU::Visibility::layout(existing,visibilityStorage))result=kIOReturnNoResources;
+        else scratchBytes=fullScratchBytes=visibilityStorage.total;
     }
     if(result==kIOReturnSuccess && indexBytes) {
         indexBytes=GPU::Native::indexSnapshotAllocation(indexBytes);
@@ -2112,6 +2121,7 @@ IOReturn QcomGPU::submitNative(QcomGPUCommandQueue *queue, IOGPUDevice *device,
         const auto &bank=uniformStorage.stages[stage];
         if(bank.bytes)pipeline.setUniformMemory(stage,job.scratch->address+bank.offset,bank.bytes);
     }
+    if(result==kIOReturnSuccess && visibilityQueries)pipeline.setVisibilityMemory(job.scratch->address+visibilityStorage.offset);
     bool uniformBuffers=false;
     for(auto *object:fNativeClientRegistry)if(auto *client=OSDynamicCast(QcomGPUDeviceUserClient,object))
         if(client->device()==device){uniformBuffers=client->uniformBuffers();break;}
@@ -2520,6 +2530,25 @@ IOReturn QcomGPU::submitNative(QcomGPUCommandQueue *queue, IOGPUDevice *device,
                         }
                     if(!safe)bindings.uniformAllowed[shaderStage]&=~(1u<<slot);
                 }
+            }
+            if(d.visibilityMode) {
+                auto *output=retainBuffer(d.visibility.resource,nullptr,true);
+                const GPU::StridedRange outputRange{d.visibility.offset,GPU::Visibility::ResultBytes,0,1};
+                bool safe=output && GPU::range(output->length,d.visibility.offset,GPU::Visibility::ResultBytes);
+                for(unsigned p=0;safe && p<planeCount;++p)if(planes[p].resource) {
+                    auto *other=retainBuffer(planes[p].resource);GPU::StridedRange range;
+                    safe=other && textureRanges(planes[p],range) && !output->overlapsRanges(other,outputRange,range);
+                }
+                for(unsigned stage=0;safe && stage<2;++stage)for(unsigned slot=0;safe && slot<GPU::Shader::MaxBindings;++slot)if(stages[stage][slot].resource) {
+                    const auto &binding=stages[stage][slot];auto *other=retainBuffer(binding.resource);
+                    safe=other && !output->overlapsRanges(other,outputRange,{binding.offset,binding.bytes,0,1});
+                }
+                if(safe && d.indexSize) {
+                    auto *other=retainBuffer(d.indices.resource);
+                    safe=other && !output->overlapsRanges(other,outputRange,{d.indices.offset,d.indices.bytes,0,1});
+                }
+                if(!safe || !recordAddress(output->address+d.visibility.offset,GPU::Visibility::ResultBytes,true)) {result=kIOReturnBadArgument;break;}
+                bindings.visibilityAddress=output->address+d.visibility.offset;
             }
             drawPhase(job.drawAliasesTicks);
             const GPU::Shader::Program *snapshotProgram=nullptr;

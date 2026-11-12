@@ -544,6 +544,8 @@ IOReturn QcomGPU::configureHardware(IOService *provider)
     fCompletionNotifications=pipe==5 || pipe==6;fNativeSurfaceFences=pipe==6;
     setProperty("GPUPipelinedAdmission",fPipelinedAdmission);setProperty("GPURingPipeline",fRingPipeline);
     kprintf("QcomGPU: pipelined-admission enabled=%u producer-alias-check=1\n",fPipelinedAdmission);
+    UInt32 visibilityQueries=0;PE_parse_boot_argn("gpu-visibility",&visibilityQueries,sizeof(visibilityQueries));
+    fVisibilityQueries=visibilityQueries==1;setProperty("GPUVisibilityQueryVersion",fVisibilityQueries?1:0,32);
     UInt32 purgeableStorage=0;PE_parse_boot_argn("gpu-purgeable",&purgeableStorage,sizeof(purgeableStorage));
     fPurgeableStorage=purgeableStorage==1;setProperty("GPUResourcePurgeableStorageVersion",fPurgeableStorage?1:0,32);
     UInt32 secondaryCache=1;PE_parse_boot_argn("gpu-ib-cache",&secondaryCache,sizeof(secondaryCache));

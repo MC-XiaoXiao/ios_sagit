@@ -5,8 +5,9 @@
 #include <GPUUserProtocol.h>
 #include <GPUShaderInterface.h>
 #include <GPUPrivateMemory.h>
+#include <GPUVisibilityQueries.h>
 namespace GPU { namespace Shader {
-constexpr uint32_t Version = 46, MaxBindings = QGPU_STAGE_BUFFER_COUNT;
+constexpr uint32_t Version = 47, MaxBindings = QGPU_STAGE_BUFFER_COUNT;
 constexpr uint32_t MaxComputeThreads = 1024, MaxComputeGroups = 65535;
 // Mesa's A5xx compiler provisions 64 reconvergence entries; the SP register
 // encodes pairs. Barrier shaders retain the prior three-pair admission bound
@@ -231,6 +232,8 @@ struct Draw {
     Texture colorTargets[QGPU_COLOR_TARGET_COUNT-1];
     ColorState colorStates[QGPU_COLOR_TARGET_COUNT-1];
     uint32_t rasterSamples=0,alphaToCoverage=0;
+    Binding visibility{};
+    uint32_t visibilityMode=0,visibilityReserved=0;
 };
 inline const Texture &colorTarget(const Draw &d,unsigned slot) {return slot?d.colorTargets[slot-1]:d.target;}
 inline ColorState colorState(const Draw &d,unsigned slot) {return slot?d.colorStates[slot-1]:copyColorState(d.state);}
@@ -238,6 +241,7 @@ inline uint32_t colorTargetMask(const Draw &d) {
     uint32_t mask=0;for(unsigned i=0;i<QGPU_COLOR_TARGET_COUNT;++i)if(colorTarget(d,i).resource)mask|=1u<<i;return mask;
 }
 inline bool validDraw(const Draw &d) {
+    if(d.visibilityReserved || !Visibility::valid(d.visibilityMode,d.visibility.resource,d.visibility.offset,d.visibility.bytes,d.visibility.reserved))return false;
     if ((d.primitive!=1 && d.primitive!=3 && d.primitive!=4) || d.reserved || d.vertexReserved || d.textureReserved || !validSamples(d.rasterSamples) || d.alphaToCoverage>1 || !d.count || d.count > MaxDrawVertices || !d.instances || d.instances > MaxDrawInstances ||
         uint64_t(d.count)*d.instances > MaxDrawInvocations ||
         uint64_t(d.baseInstance)+d.instances > UINT32_MAX || !validRenderState(d.state)) return false;
@@ -1023,5 +1027,5 @@ public:
     }
 };
 static_assert(sizeof(Binding) == 16 && sizeof(Texture) == 56, "shader resource ABI");
-static_assert(sizeof(Texture)==56 && sizeof(Sampler)==28 && sizeof(ColorState)==32 && sizeof(RenderState) == 80 && sizeof(DepthStencilState)==72 && sizeof(Dispatch) == 896 && sizeof(Draw) == 3024, "shader submission ABI");
+static_assert(sizeof(Texture)==56 && sizeof(Sampler)==28 && sizeof(ColorState)==32 && sizeof(RenderState) == 80 && sizeof(DepthStencilState)==72 && sizeof(Dispatch) == 896 && sizeof(Draw) == 3048, "shader submission ABI");
 } }

@@ -128,7 +128,7 @@ class QcomGPU : public IOGPU {
     UInt64 fIndexHits=0,fIndexAllocations=0,fIndexEvictions=0;
     bool fIndexCache=true;
     GPU::MemoryPressure::Controller<GPU::MaxClients> fMemoryPressure;
-    bool fPurgeableStorage=false;
+    bool fPurgeableStorage=false,fVisibilityQueries=false;
     GPU::Purgeable::Deferred<QcomGPUBuffer,GPU::Native::Memory::MappingSlots,32*1024*1024> fPendingPurgeable;
     void reapPurgeable();
     bool fStagedAdmissionChecks=true;
@@ -297,6 +297,7 @@ public:
     void copyMemoryPressure(GPU::MemoryPressure::Snapshot &) const;
     bool drainMemoryPressure(unsigned);
     bool nativePurgeableStorage() const {return fPurgeableStorage;}
+    bool nativeVisibilityQueries() const {return fVisibilityQueries;}
     bool nativePurgeableIdle() const {return !fJobCount && !fNativeCalls && !fPreparedSubmission && !fQuarantined;}
     IOReturn nativePurgeable(QcomGPUBuffer *,uint32_t,GPU::Purgeable::Snapshot &,task_t);
     QcomGPUBuffer *mapNativeMemory(IOMemoryDescriptor *, bool shared = false);

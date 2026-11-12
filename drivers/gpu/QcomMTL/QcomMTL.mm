@@ -258,7 +258,7 @@ __attribute__((visibility("default")))
     NSLock *_inlinePoolLock;
     BOOL _inlinePoolStopped;
     uint32_t _inlinePressureLevel;
-    BOOL _nativePurgeableStorage,_purgeableStorageAvailable;
+    BOOL _nativePurgeableStorage,_purgeableStorageAvailable,_visibilityQueries;
     dispatch_queue_t _memoryPressureQueue;
     dispatch_source_t _memoryPressureSource;
     uint64_t _memoryPressureSerial; // pressure queue only; invalidates pending continuations
@@ -868,6 +868,9 @@ static bool visibleTableMatches(QcomMTLBuffer *,QcomMTLFunction *);
     GPU::Shader::RenderState _state; BOOL _emptyViewport;
     MTLViewport _viewport;
     GPU::Shader::DepthStencilState _depthStencil;
+    MetalLifetime::Reference<QcomMTLBuffer *> _visibility;
+    MTLVisibilityResultMode _visibilityMode;NSUInteger _visibilityOffset;
+    std::set<NSUInteger> _visibilityOffsets; // one enabled use per8-byte offset/pass
     NSUInteger _width,_height;
     GPU::RenderPass::Description _renderPass;
     NSUInteger _passStart,_passDrawStart;
@@ -1541,6 +1544,7 @@ QcomMTLLibrary *compileLibrary(QcomMTLDevice *device, NSData *data, BOOL msl, NS
     if(status)return nil;
     return @{@"bindings":@(value.bindings),@"fallbacks":@(value.fallbacks),@"ranges":@(value.ranges),@"staged_bytes":@(value.stagedBytes)};
 }
+- (BOOL)qcomVisibilityQueriesEnabled {return _visibilityQueries;}
 - (BOOL)qcomEnablePurgeableStorage {
     if(!_metalDiagnosticsEnabled || !_purgeableStorageAvailable)return NO;
     [_transportLock lock];
@@ -1692,6 +1696,7 @@ QcomMTLLibrary *compileLibrary(QcomMTLDevice *device, NSData *data, BOOL msl, NS
     _fenceDependencies=caps.flags&GPU::MetalCapabilities::FenceDependencies;
     _localEventDependencies=caps.flags&GPU::MetalCapabilities::LocalEventDependencies;
     _purgeableStorageAvailable=caps.flags&GPU::MetalCapabilities::PurgeableStorage;
+    _visibilityQueries=caps.flags&GPU::MetalCapabilities::VisibilityQueries;
     _metalDiagnosticsEnabled=caps.flags&GPU::MetalCapabilities::Diagnostics;
     // A540 sysmem draws are slower than the vector compute clear. Keep the
     // draw path available to the diagnostic comparison only.
@@ -5554,7 +5559,7 @@ void resourceBarrier(QcomMTLCommandBuffer *buffer,const id<MTLResource> resource
 
 @implementation QcomMTLRenderEncoder
 - (void)clearBindings {
-    _pipeline.set(nil,false);
+    _pipeline.set(nil,false);_visibility.set(nil,false);
     _depth.set(nil,false);
     _stencil.set(nil,false);
     for(auto &reference:_targets)reference.set(nil,false);
@@ -5569,7 +5574,7 @@ void resourceBarrier(QcomMTLCommandBuffer *buffer,const id<MTLResource> resource
 - (NSArray *)copyLiveBindings {
     if(_buffer.retainedReferences)return @[];
     NSMutableArray *live=[NSMutableArray new];
-    if(!captureReference(_pipeline,live) || !captureReference(_depth,live) || !captureReference(_stencil,live))return nil;
+    if(!captureReference(_pipeline,live) || !captureReference(_depth,live) || !captureReference(_stencil,live) || !captureReference(_visibility,live))return nil;
     for(const auto &reference:_targets)if(!captureReference(reference,live))return nil;
     for(const auto &reference:_resolveTargets)if(!captureReference(reference,live))return nil;
     for(const auto &reference:_buffers)if(!captureReference(reference,live))return nil;
@@ -5589,7 +5594,13 @@ void resourceBarrier(QcomMTLCommandBuffer *buffer,const id<MTLResource> resource
     _buffer=buffer;_scope=[[QcomMTLEncoderScope alloc] initWithBuffer:buffer];
     if(buffer->_queue->_owner->_metalTimingEnabled)_encodingBegin=mach_absolute_time();
     _passStart=buffer->_operations.count;
-    if(!d || d.visibilityResultBuffer || d.rasterizationRateMap || d.renderTargetArrayLength>1 || [d getSamplePositions:nullptr count:0])return reject(@"descriptor");
+    if(!d || d.rasterizationRateMap || d.renderTargetArrayLength>1 || [d getSamplePositions:nullptr count:0])return reject(@"descriptor");
+    if(d.visibilityResultBuffer) {
+        auto *result=[d.visibilityResultBuffer isKindOfClass:[QcomMTLBuffer class]]?(QcomMTLBuffer *)d.visibilityResultBuffer:nil;
+        if(!buffer->_queue->_owner->_visibilityQueries || !result || result.device!=self.device || result.length<GPU::Visibility::ResultBytes)
+            return reject(@"visibility-result-buffer");
+        _visibility.set(result,buffer.retainedReferences);
+    }
     _tileWidth=d.tileWidth?:16;_tileHeight=d.tileHeight?:16;
     if(_tileWidth>32 || _tileHeight>32 || _tileWidth*_tileHeight>GPU::Shader::MaxComputeThreads)return reject(@"tile-dimensions");
     _tileEncoder=[[QcomMTLComputeEncoder alloc] initWithBuffer:buffer];
@@ -5720,7 +5731,7 @@ void resourceBarrier(QcomMTLCommandBuffer *buffer,const id<MTLResource> resource
     _renderPass.registry=GPUPrograms::Registry;_renderPass.width=uint32_t(_width);_renderPass.height=uint32_t(_height);
     auto *device=(QcomMTLDevice *)self.device;
     _gmemMode=__atomic_load_n(&device->_gmemMode,__ATOMIC_RELAXED);
-    _gmemCandidate=device->_gmemSupported && _gmemMode!=QcomGMEMBypass && !_depth.get() && !_stencil.get() && _samples==1;
+    _gmemCandidate=device->_gmemSupported && _gmemMode!=QcomGMEMBypass && !_visibility.assigned() && !_depth.get() && !_stencil.get() && _samples==1;
     for(unsigned i=0;i<QGPU_COLOR_TARGET_COUNT;++i)if(planes[i]) {
         auto &a=_renderPass.colors[i];a.texture=_attachments[i];_renderPass.colorMask|=1u<<i;
         a.load=uint32_t(attachments[i].loadAction);a.store=uint32_t(attachments[i].storeAction);
@@ -5807,6 +5818,22 @@ void resourceBarrier(QcomMTLCommandBuffer *buffer,const id<MTLResource> resource
     return self;
 }
 - (id<MTLDevice>)device { return _buffer.device; }
+- (void)setVisibilityResultMode:(MTLVisibilityResultMode)mode offset:(NSUInteger)offset {
+    checkEncoder(_ended);
+    if(mode>MTLVisibilityResultModeCounting) {[_buffer fail:failure(@"Invalid visibility mode")];return;}
+    if(mode==MTLVisibilityResultModeDisabled){_visibilityMode=mode;return;}
+    auto *result=_visibility.get();
+    if(!result || (offset&7) || !validRange(result.length,offset,GPU::Visibility::ResultBytes) ||
+        result->_nativeOffset+offset>UINT32_MAX-GPU::Visibility::ResultBytes || !_visibilityOffsets.insert(offset).second) {
+        [_buffer fail:failure(@"Visibility result requires a live buffer, an aligned8-byte range and a fresh offset per pass",MTLCommandBufferErrorInvalidResource)];return;
+    }
+    _visibilityMode=mode;_visibilityOffset=offset;_gmemCandidate=NO;
+    // GPU-only initialization also defines an enabled test with no draws.
+    // record() converts this reference to weak ownership for unretained buffers.
+    auto zero=[QcomMTLOperation new];zero.destination=result;
+    zero.destinationOffset=result->_nativeOffset+offset;zero.bytes=GPU::Visibility::ResultBytes;zero.value=0;
+    [_buffer record:zero];
+}
 - (BOOL)preserveGMEMPass {
     auto *device=(QcomMTLDevice *)self.device;
     MetalGMEM::Decision decision;
@@ -6344,6 +6371,12 @@ void resourceBarrier(QcomMTLCommandBuffer *buffer,const id<MTLResource> resource
         if(!GPU::Shader::graphicsTextures(*program,texturePlanes[stage],samplerStates[stage])) {
             [_buffer fail:failure(@"Graphics texture dimensions disagree with shader")];return;
         }
+    }
+    if(_visibilityMode!=MTLVisibilityResultModeDisabled) {
+        auto *result=_visibility.get();
+        if(!result){[_buffer fail:failure(@"Expired visibility result buffer",MTLCommandBufferErrorInvalidResource)];return;}
+        draw.visibility={result->_resource.id,uint32_t(result->_nativeOffset+_visibilityOffset),GPU::Visibility::ResultBytes,0};
+        draw.visibilityMode=uint32_t(_visibilityMode);[retained addObject:result];
     }
     QcomMTLOperation *operation = [QcomMTLOperation new]; operation.shaderOpcode = GPU::ShaderDraw;
     operation.shaderBufferWrites=(vertex->writeMask|fragment->writeMask)!=0;
