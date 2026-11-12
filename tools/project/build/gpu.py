@@ -63,6 +63,25 @@ def translate_gpu_msl(source):
     return json.loads(result.stdout)
 
 
+def gpu_msl_source(path, includes):
+    """Expand explicit build inputs, without adding file access to runtime MSL."""
+    if not isinstance(includes, dict):
+        raise RuntimeError('shader includes must be a name-to-path object')
+    source = path.read_text()
+    dependencies = []
+    for name, relative in includes.items():
+        if not isinstance(name, str) or not re.fullmatch(r'[A-Za-z0-9_.-]+', name) or not isinstance(relative, str):
+            raise RuntimeError('invalid shader include name or path')
+        directive = re.compile(r'^[ \t]*#include[ \t]+"' + re.escape(name) + r'"[ \t]*$', re.M)
+        if not directive.search(source):
+            raise RuntimeError('configured shader include is not used: ' + name)
+        dependency = (path.parent / relative).resolve()
+        body = dependency.read_text()
+        source = directive.sub(lambda _: body, source)
+        dependencies.append(dependency)
+    return source, dependencies
+
+
 def patch_gpu_register_delays(mesa):
     """Keep IR3's ALU latency accounting within each physical register file."""
     path = mesa / 'src/freedreno/ir3/ir3_legalize.c'
@@ -606,7 +625,13 @@ def build_gpu_shaders():
     if settings['gpu'] != 540 or settings.get('local_size') != 'variable': raise RuntimeError('unsupported shader profile')
     definitions = [(item,[]) if isinstance(item,str) else (item['path'],item.get('entries',[])) for item in settings['sources']]
     sources = [(root / name).resolve() for name,_ in definitions]
-    inputs = [config, *sources, build_state.TOOLS / 'gpu-compiler/Export.h', build_state.TOOLS / 'gpu-compiler/AuxConstants.h', build_state.TOOLS / 'gpu-compiler/Interface.h',
+    includes = [{} if isinstance(item,str) else item.get('includes',{}) for item in settings['sources']]
+    prepared = []
+    for path, shared in zip(sources, includes):
+        if path.suffix != '.metal' and shared:
+            raise RuntimeError('build includes require an MSL source: ' + str(path))
+        prepared.append(gpu_msl_source(path, shared) if path.suffix == '.metal' else (None, []))
+    inputs = [config, Path(__file__).resolve(), *sources, *(p for _, paths in prepared for p in paths), build_state.TOOLS / 'gpu-compiler/Export.h', build_state.TOOLS / 'gpu-compiler/AuxConstants.h', build_state.TOOLS / 'gpu-compiler/Interface.h',
               build_state.TOOLS / 'gpu-compiler/MSL.cpp', build_state.TOOLS / 'gpu-compiler/MSLMain.cpp', build_state.TOOLS / 'gpu-compiler/Compiler.h',
               build_state.TOOLS / 'gpu-compiler/Semantic.h', build_state.TOOLS / 'gpu-compiler/AIRControlFlow.h', build_state.TOOLS / 'gpu-compiler/LibraryArchive.h', build_state.TOOLS / 'gpu-compiler/FunctionConstants.h', build_state.TOOLS / 'gpu-compiler/AIRSpecialization.h', build_state.TOOLS / 'gpu-compiler/AIRIndirectCalls.h', build_state.TOOLS / 'gpu-compiler/AIRSIMD.h', build_state.TOOLS / 'gpu-compiler/AIRMatrixNIR.h', build_state.TOOLS / 'gpu-compiler/AIRVisibleFunctions.h', build_state.TOOLS / 'gpu-compiler/Source.json', build_state.TOOLS / 'gpu-compiler/AIR.cpp', build_state.SELF,
               build_state.DRIVERS_ROOT / 'include/GPUShaderProtocol.h', build_state.DRIVERS_ROOT / 'include/GPUPrivateMemory.h', build_state.DRIVERS_ROOT / 'include/GPUAuxConstants.h', build_state.DRIVERS_ROOT / 'include/GPUUniformBuffers.h', build_state.DRIVERS_ROOT / 'include/GPUShaderInterface.h', build_state.DRIVERS_ROOT / 'include/GPUJITProtocol.h']
@@ -627,9 +652,9 @@ def build_gpu_shaders():
     programs = []; names = set(); work = build_state.BUILD / 'obj/gpu-compiler/shaders'; work.mkdir(parents=True, exist_ok=True)
     air_work = build_state.BUILD / 'obj/gpu-compiler/air'; air_work.mkdir(parents=True,exist_ok=True)
     binary_libraries = []; generated_libraries = {}
-    for path,(_,selected) in zip(sources,definitions):
+    for path,(_,selected),(msl,_) in zip(sources,definitions,prepared):
         if path.suffix == '.metal':
-            functions = translate_gpu_msl(path.read_text())
+            functions = translate_gpu_msl(msl)
             if selected: raise RuntimeError('MSL entry selection is not supported')
         else:
             functions,aliases = translate_gpu_air(path,selected,air_compiler,air_work)
