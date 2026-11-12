@@ -1,13 +1,19 @@
 // SPDX-License-Identifier: BSD-2-Clause
 #pragma once
 #include <GPUNativeProtocol.h>
+#include <GPUNativeCompletion.h>
 #include <GPUDiagnostics.h>
 namespace GPU { namespace JobActivity {
 constexpr char HistoryProperty[]="GPUJobHistory",ResourceProperty[]="GPUResourceActivity";
 constexpr char ShaderObjectProperty[]="GPUShaderObjectActivity";
 constexpr char RasterStateProperty[]="GPURasterStateActivity";
-constexpr uint32_t Version=4,Capacity=2048,SizeClasses=6,ResourceTypes=3;
+constexpr uint32_t Version=4,HistoryVersion=5,Capacity=2048,SizeClasses=6,ResourceTypes=3;
 enum Flags : uint32_t { Compositor=1,Successful=2,HardwareInterval=4,SurfaceOverflow=8,Admitted=16 };
+// CPU work inside existing synchronization/post/retirement calls. These
+// intervals can overlap GPU execution and are nested in the parent lifecycle.
+struct CPUPhases {
+    uint64_t cachePrepareTicks=0,postTicks=0,addressRetireTicks=0,cacheRetireTicks=0;
+};
 struct Record {
     uint64_t ordinal=0,prepareBegin=0,admitted=0,submitted=0,observed=0,retireBegin=0,retireEnd=0;
     uint64_t gpuBegin=0,gpuEnd=0;
@@ -22,18 +28,38 @@ struct Record {
     uint32_t pid=0,indexBytes=0;
     uint32_t gmemTiles=0,gmemSamples=0;
     uint64_t gmemLoadTicks=0,gmemDrawTicks=0,gmemStoreTicks=0;
+    CPUPhases cpu{};
 };
 struct History {
-    uint32_t version=Version,bytes=sizeof(History),capacity=Capacity,count=0,next=0,reserved=0;
+    uint32_t version=HistoryVersion,bytes=sizeof(History),capacity=Capacity,count=0,next=0,reserved=0;
     uint64_t sequence=0,total=0,timebaseTicks=1000000,timebaseNs=0;
     Record records[Capacity]{};
-    void append(Record record) {
+    void append(const Record &record) {
         if(total==UINT64_MAX)return;
-        record.ordinal=++total;records[next]=record;next=(next+1)%Capacity;
-        if(count<Capacity)++count;
+        // Copy directly into the owned ring. Taking Record by value would
+        // recreate a full retirement-stack temporary at each caller.
+        auto &entry=records[next];entry=record;entry.ordinal=++total;
+        next=(next+1)%Capacity;if(count<Capacity)++count;
     }
     const Record &oldest(unsigned index) const {return records[(next+Capacity-count+index)%Capacity];}
 };
+// Shared by host tools: reject a stale optional ABI or malformed ring before
+// indexing records. Other activity properties deliberately keep Version4.
+inline bool validHistoryHeader(const History &h) {
+    return h.version==HistoryVersion && h.bytes==sizeof(History) && h.capacity==Capacity &&
+        h.count<=Capacity && h.next<Capacity && h.total>=h.count &&
+        (h.count==Capacity || h.count==h.total) && !h.reserved && h.timebaseTicks;
+}
+inline bool validRecord(const Record &r,uint64_t ordinal) {
+    if(r.ordinal!=ordinal || r.reserved || (r.flags&~31u) || !(r.flags&Admitted) ||
+        ((r.flags&HardwareInterval) && (!r.gpuBegin || r.gpuEnd<r.gpuBegin)) ||
+        r.prepareBegin>r.admitted || r.retireEnd<r.retireBegin || r.retireBegin<r.admitted ||
+        r.indexBytes>Native::IndexSnapshotLimit || r.indexSnapshotTicks>r.encodingTicks ||
+        r.indexAcquireTicks>r.encodingTicks ||
+        ((r.flags&Successful) && (!r.sequence || !r.submitted || r.observed<r.submitted)))return false;
+    const uint64_t retirement=r.retireEnd-r.retireBegin;
+    return r.cpu.addressRetireTicks<=retirement && r.cpu.cacheRetireTicks<=retirement;
+}
 // Successful native factory calls grouped by the actual returned allocation
 // size, plus failed requests by requested size. Not unique backing lifetime
 // counts: repeated IOSurface imports may refer to the same cached mapping.
@@ -84,5 +110,5 @@ struct RasterStates {
     RasterStateMetrics native{},compositor{};
 };
 static_assert(sizeof(RasterStates)==64,"raster state optional property ABI");
-static_assert(sizeof(Record)==248 && sizeof(History)==507960 && sizeof(Resources)==1208,"job activity optional properties ABI");
+static_assert(sizeof(Record)==280 && sizeof(History)==573496 && sizeof(Resources)==1208,"job activity optional properties ABI");
 } }

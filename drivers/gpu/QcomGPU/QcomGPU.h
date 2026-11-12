@@ -81,6 +81,7 @@ class QcomGPU : public IOGPU {
         uint64_t admitted=0,retireStarted=0;
         uint64_t prepareBegin=0,observed=0,gpuBegin=0,gpuEnd=0;
         uint64_t preflightTicks=0,indexAcquireTicks=0,indexSnapshotTicks=0,encodingTicks=0,addressSpaceTicks=0,fenceTicks=0;
+        GPU::JobActivity::CPUPhases cpuPhases{};
         uint64_t drawAttachmentsTicks=0,drawIndicesTicks=0,drawBindingsTicks=0,drawAliasesTicks=0,drawEmitTicks=0;
         uint32_t diagnosticPID=0,indexBytes=0,gmemTiles=0,gmemSamples=0;
         uint64_t shaderObjectHits=0,shaderObjectSavedBytes=0;

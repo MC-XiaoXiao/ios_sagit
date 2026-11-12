@@ -487,7 +487,7 @@ IOReturn QcomGPU::configureHardware(IOService *provider)
         fJobHistory=OSData::withCapacity(sizeof(GPU::JobActivity::History));
         if(!fJobHistory || !fJobHistory->appendBytes(nullptr,sizeof(GPU::JobActivity::History)))return kIOReturnNoMemory;
         auto &history=*static_cast<GPU::JobActivity::History *>(const_cast<void *>(fJobHistory->getBytesNoCopy()));
-        history.version=GPU::JobActivity::Version;history.bytes=sizeof(history);
+        history.version=GPU::JobActivity::HistoryVersion;history.bytes=sizeof(history);
         history.capacity=GPU::JobActivity::Capacity;history.timebaseTicks=1000000;
     }
     UInt32 shaderCounters=0;PE_parse_boot_argn("gpu-oc",&shaderCounters,sizeof(shaderCounters));
@@ -864,13 +864,16 @@ bool QcomGPU::finishJob(Job &job, bool success)
 {
     const auto retireBegin=job.retireStarted?job.retireStarted:mach_absolute_time();
     const auto addressBegin=mach_absolute_time();
-    if (job.addressSpace && !job.addressSpace->retire(success && job.hardwareDone)) {
-        quarantineHardware();return false;
-    }
+    const bool addressRetired=!job.addressSpace || job.addressSpace->retire(success && job.hardwareDone);
+    auto detailCursor=mach_absolute_time();
+    // The FIFO path measured the physical retirement before detaching this
+    // job. Its idempotent second retire must not be counted a second time.
+    if(job.addressSpace && !job.retireStarted)
+        GPU::Diagnostics::add(job.cpuPhases.addressRetireTicks,detailCursor-addressBegin);
+    if(!addressRetired){quarantineHardware();return false;}
     auto *native = job.native;
     auto *client = job.client;
     const bool issued=job.sequence!=0;
-    auto detailCursor=mach_absolute_time();
     // The normal FIFO path retires the AS before entering finishJob. Do not
     // count its idempotent second retire as a second address-space sample.
     if(native && issued && !job.retireStarted)
@@ -883,7 +886,11 @@ bool QcomGPU::finishJob(Job &job, bool success)
     bool coherent=true;
     // Called only after a hardware timestamp or a proved CP/AXI drain. Make
     // GPU writes visible before publishing a successful native fence/token.
-    if (issued) coherent=synchronizeJobBuffers(job,fCacheRetire,false);
+    if (issued) {
+        const auto cacheBegin=mach_absolute_time();
+        coherent=synchronizeJobBuffers(job,fCacheRetire,false);
+        GPU::Diagnostics::add(job.cpuPhases.cacheRetireTicks,mach_absolute_time()-cacheBegin);
+    }
     // Keep the private sample cell until real completion, ASID retirement
     // and CPU coherence. Failed jobs retain it until a proved stop/restart.
     if(issued && success && coherent && job.execution.sequence && !fEngine.retireExecution(job.execution))coherent=false;
@@ -987,33 +994,35 @@ bool QcomGPU::finishJob(Job &job, bool success)
     const auto rasterFullSetups=job.rasterFullSetups,rasterReusedPrimitives=job.rasterReusedPrimitives,rasterDriverUpdates=job.rasterDriverUpdates;
     const auto scratchBytes=job.framebufferBytes;
     const auto avoidedScratchBytes=job.framebufferFullBytes>=scratchBytes?job.framebufferFullBytes-scratchBytes:0;
-    GPU::JobActivity::Record activity;
+    auto *activity=native?&native->jobActivity:nullptr;
+    if(activity)bzero(activity,sizeof(*activity));
     if(native && job.admitted && fJobHistory) {
-        activity.prepareBegin=job.prepareBegin;activity.admitted=job.admitted;activity.submitted=job.submitted;
-        activity.observed=job.observed;activity.retireBegin=retireBegin;
-        activity.gpuBegin=job.gpuBegin;activity.gpuEnd=job.gpuEnd;
-        activity.sequence=job.sequence;activity.stamp=native->stamp;activity.kinds=native->commandKinds;
-        activity.flags=GPU::JobActivity::Admitted|(native->compositor?GPU::JobActivity::Compositor:0)|
+        activity->prepareBegin=job.prepareBegin;activity->admitted=job.admitted;activity->submitted=job.submitted;
+        activity->observed=job.observed;activity->retireBegin=retireBegin;
+        activity->gpuBegin=job.gpuBegin;activity->gpuEnd=job.gpuEnd;
+        activity->sequence=job.sequence;activity->stamp=native->stamp;activity->kinds=native->commandKinds;
+        activity->flags=GPU::JobActivity::Admitted|(native->compositor?GPU::JobActivity::Compositor:0)|
             (job.gpuBegin && job.gpuEnd>=job.gpuBegin?GPU::JobActivity::HardwareInterval:0);
-        activity.shaderOperations=job.shaderOperations;activity.ringDepth=job.ringDepth;
-        activity.preflightTicks=job.preflightTicks;activity.indexAcquireTicks=job.indexAcquireTicks;
-        activity.indexSnapshotTicks=job.indexSnapshotTicks;activity.encodingTicks=job.encodingTicks;
-        activity.addressSpaceTicks=job.addressSpaceTicks;activity.fenceTicks=job.fenceTicks;
-        activity.drawAttachmentsTicks=job.drawAttachmentsTicks;activity.drawIndicesTicks=job.drawIndicesTicks;
-        activity.drawBindingsTicks=job.drawBindingsTicks;activity.drawAliasesTicks=job.drawAliasesTicks;activity.drawEmitTicks=job.drawEmitTicks;
-        activity.pid=job.diagnosticPID;activity.indexBytes=job.indexBytes;
-        activity.gmemTiles=job.gmemTiles;activity.gmemSamples=gmemSamples;
-        activity.gmemLoadTicks=gmemTicks[0];activity.gmemDrawTicks=gmemTicks[1];activity.gmemStoreTicks=gmemTicks[2];
+        activity->shaderOperations=job.shaderOperations;activity->ringDepth=job.ringDepth;
+        activity->preflightTicks=job.preflightTicks;activity->indexAcquireTicks=job.indexAcquireTicks;
+        activity->indexSnapshotTicks=job.indexSnapshotTicks;activity->encodingTicks=job.encodingTicks;
+        activity->addressSpaceTicks=job.addressSpaceTicks;activity->fenceTicks=job.fenceTicks;
+        activity->cpu=job.cpuPhases;
+        activity->drawAttachmentsTicks=job.drawAttachmentsTicks;activity->drawIndicesTicks=job.drawIndicesTicks;
+        activity->drawBindingsTicks=job.drawBindingsTicks;activity->drawAliasesTicks=job.drawAliasesTicks;activity->drawEmitTicks=job.drawEmitTicks;
+        activity->pid=job.diagnosticPID;activity->indexBytes=job.indexBytes;
+        activity->gmemTiles=job.gmemTiles;activity->gmemSamples=gmemSamples;
+        activity->gmemLoadTicks=gmemTicks[0];activity->gmemDrawTicks=gmemTicks[1];activity->gmemStoreTicks=gmemTicks[2];
         for(unsigned i=0;i<native->resourceCount;++i)if(native->surfaceWrites.test(i)) {
             const auto *resource=OSDynamicCast(QcomGPUResource,native->resources[i]);
             const auto *info=resource?resource->surfaceInfo():nullptr;
             if(!info)continue;
             // Multiple views may name the same native IOSurface.
-            bool seen=false;for(unsigned n=0;n<activity.writtenSurfaceCount && n<4;++n)
-                if(activity.writtenSurfaces[n]==info->id)seen=true;
+            bool seen=false;for(unsigned n=0;n<activity->writtenSurfaceCount && n<4;++n)
+                if(activity->writtenSurfaces[n]==info->id)seen=true;
             if(seen)continue;
-            if(activity.writtenSurfaceCount<4)activity.writtenSurfaces[activity.writtenSurfaceCount++]=info->id;
-            else activity.flags|=GPU::JobActivity::SurfaceOverflow;
+            if(activity->writtenSurfaceCount<4)activity->writtenSurfaces[activity->writtenSurfaceCount++]=info->id;
+            else activity->flags|=GPU::JobActivity::SurfaceOverflow;
         }
     }
     // Preserve all default sentinels without materializing another full Job
@@ -1024,11 +1033,11 @@ bool QcomGPU::finishJob(Job &job, bool success)
     if (native) {
         if(!success && issued && native->queue)native->queue->fail();
         if (!completeNative(native,success)) coherent=false;
-        if(activity.admitted && fJobHistory) {
-            activity.retireEnd=mach_absolute_time();
-            if(success && coherent && native->result==kIOReturnSuccess)activity.flags|=GPU::JobActivity::Successful;
+        if(activity->admitted && fJobHistory) {
+            activity->retireEnd=mach_absolute_time();
+            if(success && coherent && native->result==kIOReturnSuccess)activity->flags|=GPU::JobActivity::Successful;
             auto &history=*static_cast<GPU::JobActivity::History *>(const_cast<void *>(fJobHistory->getBytesNoCopy()));
-            history.append(activity);
+            history.append(*activity);
         }
         if(operationProfile && fOperationActivity) {
             auto &profile=*static_cast<GPU::OperationActivity::Snapshot *>(const_cast<void *>(fOperationActivity->getBytesNoCopy()));
@@ -1571,16 +1580,22 @@ bool QcomGPU::dispatchNextJob(QcomGPUNativeSubmission *selected)
         if(deviceDependenciesBlocked(offset,dependencies,dependencyCount)){faultHardware();return false;}
         if(job.native) {
             const auto cacheBegin=mach_absolute_time();
-            if(!synchronizeJobBuffers(job,fCachePrepare,true)){faultHardware();return false;}
-            sampleNative(GPU::Diagnostics::CachePrepare,cacheBegin,mach_absolute_time(),job.native->compositor);
+            const bool prepared=synchronizeJobBuffers(job,fCachePrepare,true);
+            const auto cacheEnd=mach_absolute_time();
+            GPU::Diagnostics::add(job.cpuPhases.cachePrepareTicks,cacheEnd-cacheBegin);
+            if(!prepared){faultHardware();return false;}
+            sampleNative(GPU::Diagnostics::CachePrepare,cacheBegin,cacheEnd,job.native->compositor);
         }
         const auto depth=fEngine.lastIssued()-fEngine.lastCompleted()+1;
         const bool profile=fExecutionProfile || fRingPipeline;
         const uint64_t phaseVA=fExecutionProfile && job.native && job.addressSpace && job.scratch &&
             job.scratch->bytes() && job.scratch->length>=128 ? job.scratch->address+GPU::HardwarePhases::ScratchOffset:0;
+        const auto postBegin=mach_absolute_time();
         auto status=job.commandList?fEngine.postBatch(static_cast<const Adreno::IndirectBuffer *>(job.commandList->getBytesNoCopy()),
             job.commandList->getLength()/sizeof(Adreno::IndirectBuffer),job.sequence,addressSpace,profile?&job.execution:nullptr,phaseVA,dependencies,dependencyCount):
             fEngine.post(job.ib->address,job.commandWords,job.sequence,addressSpace,profile?&job.execution:nullptr,phaseVA,dependencies,dependencyCount);
+        // Include Busy attempts as CPU work without reposting anything here.
+        GPU::Diagnostics::add(job.cpuPhases.postTicks,mach_absolute_time()-postBegin);
         if(status==GPU::Result::Busy && !selected && fRingPipeline && fActiveJob<GPU::MaxJobs)return true;
         if(status!=GPU::Result::Success) {
             // Accepted native tickets already own timeline stamps. Fail/drain
@@ -1716,8 +1731,10 @@ void QcomGPU::retireJobs()
         if(success && fRingPipeline && dispatchBlocked(offset)){faultHardware();return;}
         job.retireStarted=mach_absolute_time();
         const bool retired=!job.addressSpace || job.addressSpace->retire(success);
+        const auto addressEnd=mach_absolute_time();
+        if(job.addressSpace)GPU::Diagnostics::add(job.cpuPhases.addressRetireTicks,addressEnd-job.retireStarted);
         if(job.native)sampleNative(GPU::Diagnostics::RetireAddressSpace,
-            job.retireStarted,mach_absolute_time(),job.native->compositor);
+            job.retireStarted,addressEnd,job.native->compositor);
         if(!retired){faultHardware();return;}
         // Keep ownership in the fixed job storage while removing this entry
         // from admission order. finishJob clears the detached tail slot.

@@ -433,25 +433,21 @@ static int metalTiming(uint64_t after=0) {
     CFRelease(value);return 0;
 }
 
+static int liveStatistics(unsigned,bool,uint64_t,bool);
 static int jobHistory(uint64_t after=0)
 {
     using namespace GPU::JobActivity;
+    // Refresh this immutable registry snapshot through the existing CPU-only
+    // diagnostic query. A previous stats-live invocation is not required.
+    if(liveStatistics(0,false,0,true)){puts("GPU_JOBS status=refresh-failed");return 1;}
     auto value=copyGPUProperty(CFSTR("GPUJobHistory"));
     const auto *s=value && CFGetTypeID(value)==CFDataGetTypeID() && CFDataGetLength((CFDataRef)value)==sizeof(History)?
         reinterpret_cast<const History *>(CFDataGetBytePtr((CFDataRef)value)):nullptr;
-    if(!s || s->version!=Version || s->bytes!=sizeof(History) || s->capacity!=Capacity || s->count>Capacity || s->next>=Capacity ||
-        s->total<s->count || (s->count<Capacity && s->count!=s->total) || s->reserved || !s->timebaseTicks) {
+    if(!s || !validHistoryHeader(*s)) {
         puts("GPU_JOBS status=unavailable");if(value)CFRelease(value);return 1;
     }
-    for(unsigned i=0;i<s->count;++i) {
-        const auto &r=s->oldest(i);
-        if(r.ordinal!=s->total-s->count+i+1 || r.reserved || (r.flags&~31u) || !(r.flags&Admitted) ||
-            ((r.flags&HardwareInterval) && (!r.gpuBegin || r.gpuEnd<r.gpuBegin)) ||
-            r.prepareBegin>r.admitted || r.retireEnd<r.retireBegin || r.retireBegin<r.admitted ||
-            r.indexBytes>GPU::Native::IndexSnapshotLimit || r.indexSnapshotTicks>r.encodingTicks || r.indexAcquireTicks>r.encodingTicks ||
-            ((r.flags&Successful) && (!r.sequence || !r.submitted || r.observed<r.submitted))) {
-            puts("GPU_JOBS status=invalid-record");CFRelease(value);return 1;
-        }
+    for(unsigned i=0;i<s->count;++i)if(!validRecord(s->oldest(i),s->total-s->count+i+1)) {
+        puts("GPU_JOBS status=invalid-record");CFRelease(value);return 1;
     }
     unsigned emitted=0;for(unsigned i=0;i<s->count;++i)if(s->oldest(i).retireEnd>after)++emitted;
     printf("GPU_JOBS version=%u sequence=%llu count=%u total=%llu capacity=%u cpu_timebase_ticks=%llu cpu_timebase_ns=%llu gpu_reference_hz=19200000 history_count=%u after=%llu\n",
@@ -460,7 +456,7 @@ static int jobHistory(uint64_t after=0)
     for(unsigned i=0;i<s->count;++i) {
         const auto &r=s->oldest(i);
         if(r.retireEnd<=after)continue;
-        printf("GPU_JOB ordinal=%llu seq=%u stamp=%u kinds=0x%x flags=0x%x ops=%u depth=%u prepare=%llu admitted=%llu submitted=%llu observed=%llu retire_begin=%llu retire_end=%llu gpu_begin=%llu gpu_end=%llu surfaces=%u,%u,%u,%u surface_count=%u pid=%u index_bytes=%u preflight_ticks=%llu index_acquire_ticks=%llu index_snapshot_ticks=%llu encoding_ticks=%llu address_space_ticks=%llu fence_ticks=%llu draw_attachments_ticks=%llu draw_indices_ticks=%llu draw_bindings_ticks=%llu draw_aliases_ticks=%llu draw_emit_ticks=%llu gmem_tiles=%u gmem_samples=%u gmem_load_ticks=%llu gmem_draw_ticks=%llu gmem_store_ticks=%llu\n",
+        printf("GPU_JOB ordinal=%llu seq=%u stamp=%u kinds=0x%x flags=0x%x ops=%u depth=%u prepare=%llu admitted=%llu submitted=%llu observed=%llu retire_begin=%llu retire_end=%llu gpu_begin=%llu gpu_end=%llu surfaces=%u,%u,%u,%u surface_count=%u pid=%u index_bytes=%u preflight_ticks=%llu index_acquire_ticks=%llu index_snapshot_ticks=%llu encoding_ticks=%llu address_space_ticks=%llu fence_ticks=%llu draw_attachments_ticks=%llu draw_indices_ticks=%llu draw_bindings_ticks=%llu draw_aliases_ticks=%llu draw_emit_ticks=%llu gmem_tiles=%u gmem_samples=%u gmem_load_ticks=%llu gmem_draw_ticks=%llu gmem_store_ticks=%llu cache_prepare_ticks=%llu post_ticks=%llu address_retire_ticks=%llu cache_retire_ticks=%llu\n",
             (unsigned long long)r.ordinal,r.sequence,r.stamp,r.kinds,r.flags,r.shaderOperations,r.ringDepth,
             (unsigned long long)r.prepareBegin,(unsigned long long)r.admitted,(unsigned long long)r.submitted,(unsigned long long)r.observed,
             (unsigned long long)r.retireBegin,(unsigned long long)r.retireEnd,(unsigned long long)r.gpuBegin,(unsigned long long)r.gpuEnd,
@@ -469,13 +465,15 @@ static int jobHistory(uint64_t after=0)
             (unsigned long long)r.encodingTicks,(unsigned long long)r.addressSpaceTicks,(unsigned long long)r.fenceTicks,
             (unsigned long long)r.drawAttachmentsTicks,(unsigned long long)r.drawIndicesTicks,(unsigned long long)r.drawBindingsTicks,
             (unsigned long long)r.drawAliasesTicks,(unsigned long long)r.drawEmitTicks,r.gmemTiles,r.gmemSamples,
-            (unsigned long long)r.gmemLoadTicks,(unsigned long long)r.gmemDrawTicks,(unsigned long long)r.gmemStoreTicks);
+            (unsigned long long)r.gmemLoadTicks,(unsigned long long)r.gmemDrawTicks,(unsigned long long)r.gmemStoreTicks,
+            (unsigned long long)r.cpu.cachePrepareTicks,(unsigned long long)r.cpu.postTicks,
+            (unsigned long long)r.cpu.addressRetireTicks,(unsigned long long)r.cpu.cacheRetireTicks);
     }
     printf("GPU_JOBS_END sequence=%llu count=%u\n",(unsigned long long)s->sequence,emitted);
     CFRelease(value);return 0;
 }
 
-static int liveStatistics(unsigned scope=1,bool operationExamples=false,uint64_t after=0)
+static int liveStatistics(unsigned scope=1,bool operationExamples=false,uint64_t after=0,bool quiet=false)
 {
     GPU::NativeConnection connection;GPU::Diagnostics::LiveSnapshot s{};
     auto status=connection.open();if(!status)status=connection.liveStatistics(scope,s);
@@ -484,6 +482,7 @@ static int liveStatistics(unsigned scope=1,bool operationExamples=false,uint64_t
         s.addressSpaces.version!=GPU::Diagnostics::AddressSpaces::Version || s.addressSpaces.bytes!=sizeof(s.addressSpaces)) {
         puts("GPU_LIVE status=invalid-snapshot");return 1;
     }
+    if(quiet)return 0;
     printf("GPU_LIVE_BEGIN version=%u bytes=%u scope=%s sequence=%llu begin_ticks=%llu end_ticks=%llu forced_retirement=0\n",
         s.version,s.bytes,scope?"compositor":"native",(unsigned long long)s.sequence,(unsigned long long)s.beginTicks,(unsigned long long)s.endTicks);
     for(unsigned i=0;i<2;++i) {

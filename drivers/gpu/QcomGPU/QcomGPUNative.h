@@ -3,6 +3,7 @@
 #include <IOKit/graphics/IOGPU.h>
 #include <GPUNativeProtocol.h>
 #include <GPUNativeTiming.h>
+#include <GPUJobActivity.h>
 #include <GPUSurfaceProtocol.h>
 #include <GPUNativeMemory.h>
 #include <GPUSurfaceAccess.h>
@@ -149,6 +150,9 @@ public:
     UInt32 commandKinds=0;
     UInt64 endToken=0;
     GPU::Native::Timing::Sample timing;
+    // The retained ticket outlives synchronous Family completion callbacks.
+    // Keep the optional retirement record off the shared kernel stack.
+    GPU::JobActivity::Record jobActivity{};
     QcomGPUNativeSubmission *dependencies[GPU::Native::Dependencies::MaxSources]{};
     UInt32 dependencyCount=0;
     bool dependencyBarrier=false;
