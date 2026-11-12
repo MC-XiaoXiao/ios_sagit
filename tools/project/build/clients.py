@@ -295,7 +295,7 @@ def build_iokit_client(name, source_paths, extra_exports=(), headers=(), protoco
                        'depth_stencil':True, 'depth_stencil_formats':['depth32float','stencil8','depth32float_stencil8'],
                        'depth_stencil_aspect_blits':True, 'depth_stencil_plane_storage':'A540 tiled bytes; fdl5 CPP1 rows32, otherCPP rows16, per-mip ownership and page-aligned layers',
                        'depth_stencil_plane_transfers':'GPU layout conversion; complete destination words preserve partial lanes; bounded GPU-owned snapshot for known aliases',
-                       'depth_stencil_constrained_clear':'explicit rejection before recording operations', 'varying_linkage':True, 'interpolation':['perspective','linear','flat'], 'shared_msl_frontend':True,
+                       'depth_stencil_constrained_clear':'bounded private GPU fill followed by physical plane conversion; outside pixels and packed lanes preserved', 'varying_linkage':True, 'interpolation':['perspective','linear','flat'], 'shared_msl_frontend':True,
                        'runtime_llvm_exports_verified':sorted(llvm_symbols),
                        'full_metal_family_supported':False,
                        'native_command_version':int(re.search(r'\bCommandVersion\s*=\s*(\d+)',
