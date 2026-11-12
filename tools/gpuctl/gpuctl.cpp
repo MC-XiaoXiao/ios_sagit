@@ -659,7 +659,7 @@ static int registryInfo(bool statisticsOnly=false,bool failuresOnly=false)
 }
 
 // Compiled here for later, explicit target use. The build never executes it.
-static kern_return_t nativeFillTest(GPU::NativeConnection &gpu,bool batch=false,bool events=false)
+static kern_return_t nativeFillTest(GPU::NativeConnection &gpu,bool batch=false,bool events=false,bool timing=false)
 {
     GPU::Native::QueueData queue{};
     GPU::Native::ResourceData resources[GPU::Native::Memory::ResourcesPerJob]{};
@@ -724,7 +724,37 @@ static kern_return_t nativeFillTest(GPU::NativeConnection &gpu,bool batch=false,
         for(unsigned i=0;i<(batch?128u:64u);++i)
             if(values[i]!=(i<64?0x12345678u+n:0x87654321u+n)){r=kIOReturnIOError;break;}
     }
+    if(!r && timing) {
+        GPU::Native::Timing::Sample samples[2],duplicate;
+        mach_timebase_info_data_t timebase{};r=mach_timebase_info(&timebase);
+        for(unsigned i=0;i<2 && !r;++i)r=gpu.retiredTiming(queue,2+i*2,samples[i]);
+        uint64_t begin[2]{},end[2]{};
+        for(unsigned i=0;i<2 && !r;++i) {
+            if(!GPU::Native::Timing::nanoseconds(samples[i],timebase.numer,timebase.denom,begin[i],end[i]) ||
+                end[i]<=begin[i])r=kIOReturnIOError;
+        }
+        if(!r && (samples[0].epoch!=samples[1].epoch || samples[1].begin<samples[0].end))r=kIOReturnIOError;
+        if(!r)r=gpu.retiredTiming(queue,2,duplicate);
+        if(!r && memcmp(&samples[0],&duplicate,sizeof(duplicate)))r=kIOReturnIOError;
+        if(!r) {
+            GPU::NativeConnection stranger;r=stranger.open();
+            if(!r && stranger.retiredTiming(queue,2,duplicate)!=kIOReturnBadArgument)r=kIOReturnIOError;
+        }
+        auto wrong=queue;wrong.uniqueID=queue.uniqueID==UINT64_MAX?queue.uniqueID-1:queue.uniqueID+1;
+        if(!r && gpu.retiredTiming(wrong,2,duplicate)!=kIOReturnNotFound)r=kIOReturnIOError;
+        if(!r && gpu.retiredTiming(queue,6,duplicate)!=kIOReturnNotFound)r=kIOReturnIOError;
+        wrong=queue;wrong.id=UINT32_MAX;
+        if(!r && gpu.retiredTiming(wrong,2,duplicate)!=kIOReturnBadArgument)r=kIOReturnIOError;
+        if(!r)printf("GPU_NATIVE_TIMING jobs=2 first_ticks=%llu second_ticks=%llu first_ns=%llu second_ns=%llu epoch=%llu duplicate=stable cross_client=reject wrong_generation=reject future_token=reject unknown_queue=reject\n",
+            (unsigned long long)(samples[0].end-samples[0].begin),(unsigned long long)(samples[1].end-samples[1].begin),
+            (unsigned long long)(end[0]-begin[0]),(unsigned long long)(end[1]-begin[1]),(unsigned long long)samples[0].epoch);
+    }
     if (queue.id) { auto status = gpu.deleteQueue(queue.id); if (!r) r = status; }
+    if(!r && timing) {
+        GPU::Native::Timing::Sample sample;
+        if(gpu.retiredTiming(queue,2,sample)!=kIOReturnBadArgument)r=kIOReturnIOError;
+        else puts("GPU_NATIVE_TIMING_CLOSED deleted_queue=reject");
+    }
     if (notifications.id) { auto status = gpu.deleteNotificationQueue(notifications.id); if (!r) r = status; }
     if(events && !r && gpu.setNotificationPort(notifications.id,notificationPort)!=kIOReturnBadArgument)r=kIOReturnIOError;
     if(notificationPort)mach_port_mod_refs(mach_task_self(),notificationPort,MACH_PORT_RIGHT_RECEIVE,-1);
@@ -1179,6 +1209,10 @@ int main(int argc, char **argv)
     if(argc==2 && (!strcmp(argv[1],"native-dependency-test") || !strcmp(argv[1],"native-fence-dependency-test"))) {
         GPU::NativeConnection gpu;auto status=gpu.open();
         if(!status)status=nativeDependencyTest(gpu,!strcmp(argv[1],"native-fence-dependency-test"));return status?1:0;
+    }
+    if(argc==2 && !strcmp(argv[1],"native-timing-test")) {
+        GPU::NativeConnection gpu;auto r=gpu.open();if(!r)r=nativeFillTest(gpu,true,false,true);
+        if(r)fprintf(stderr,"GPU_NATIVE_TIMING_FAILED status=0x%x\n",r);return r?1:0;
     }
     if (argc == 2 && (!strcmp(argv[1], "native-fill-test") || !strcmp(argv[1],"native-async-test") || !strcmp(argv[1],"native-notify-test"))) {
         GPU::NativeConnection gpu; auto r = gpu.open();
