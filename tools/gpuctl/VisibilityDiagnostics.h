@@ -41,7 +41,7 @@ kernel void visibility_consume(device const uint *source [[buffer(0)]],device ui
     unsigned constrained=0;
     if(const char *value=getenv("QCOM_VISIBILITY_CONSTRAINED_DEPTH")) {
         if(!strcmp(value,"width"))constrained=1;else if(!strcmp(value,"height"))constrained=2;else return 2;
-        if(selectedSamples<2 || selectedAspects>1 || width<2 || height<2)return 2;
+        if(!selectedSamples || selectedAspects>1 || width<2 || height<2)return 2;
     }
     bool drawDepthClear=false;
     if(const char *value=getenv("QCOM_VISIBILITY_DEPTH_INIT")) {
@@ -124,10 +124,10 @@ kernel void visibility_consume(device const uint *source [[buffer(0)]],device ui
         if(constrained==2)pass.renderTargetHeight=height-1;
         auto encoder=[commands renderCommandEncoderWithDescriptor:pass];
         if(constrained) {
-            if(encoder || !commands.error || ![commands.error.localizedDescription containsString:@"multisample-depth-clear-extent"]) {
-                if(encoder)[encoder endEncoding];fprintf(stderr,"Expected explicit constrained MSAA depth clear rejection\n");return 1;
+            if(encoder || !commands.error || ![commands.error.localizedDescription containsString:@"depth-stencil-clear-extent"]) {
+                if(encoder)[encoder endEncoding];fprintf(stderr,"Expected explicit constrained depth/stencil clear rejection\n");return 1;
             }
-            printf("METAL_VISIBILITY_REJECTED constrained=%s samples=%u width=%u height=%u submitted=0 reason=multisample-depth-clear-extent\n",
+            printf("METAL_VISIBILITY_REJECTED constrained=%s samples=%u width=%u height=%u submitted=0 reason=depth-stencil-clear-extent\n",
                 constrained==1?"width":"height",samples,width,height);return 0;
         }
         if(!encoder)return 1;
