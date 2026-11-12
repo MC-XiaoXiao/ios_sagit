@@ -4,7 +4,7 @@
 // permutation is assumed, and no bytes outside the texture allocation may change.
 static int depthStorageProbe(id<MTLDevice> device,id<MTLCommandQueue> queue,
     id<MTLRenderPipelineState> pipeline,unsigned width,unsigned height,unsigned samples,bool stencil=false) {
-    if(width<8 || height<4 || width>256 || height>256)return 2;
+    if(width<8 || height<4 || width>4096 || height>1024)return 2;
     bool clearStorage=false;
     if(const char *value=getenv("QCOM_VISIBILITY_STORAGE_CLEAR")) {
         if(strcmp(value,"1"))return 2;clearStorage=true;
@@ -17,6 +17,7 @@ static int depthStorageProbe(id<MTLDevice> device,id<MTLCommandQueue> queue,
     const auto allocation=[device heapTextureSizeAndAlignWithDescriptor:descriptor];
     if(!allocation.size || !allocation.align || guard%allocation.align)return 1;
     const NSUInteger heapBytes=(guard*2+allocation.size+4095)&~NSUInteger(4095);
+    if(device.maxBufferLength<2*guard || heapBytes>device.maxBufferLength-2*guard)return 2;
     auto heapDescriptor=[MTLHeapDescriptor new];heapDescriptor.type=MTLHeapTypePlacement;
     heapDescriptor.storageMode=MTLStorageModePrivate;heapDescriptor.size=heapBytes;
     auto heap=[device newHeapWithDescriptor:heapDescriptor];

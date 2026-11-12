@@ -35,8 +35,10 @@ kernel void visibility_consume(device const uint *source [[buffer(0)]],device ui
     if(const char *extent=getenv("QCOM_VISIBILITY_EXTENT")) {
         int consumed=0;
         if(sscanf(extent,"%u:%u%n",&width,&height,&consumed)!=2 || !consumed || extent[consumed] ||
-            !width || !height || width>256 || height>256)return 2;
+            !width || !height || width>4096 || height>1024)return 2;
     }
+    if((width>256 || height>256) && !getenv("QCOM_VISIBILITY_DEPTH_LAYOUT") &&
+        !getenv("QCOM_VISIBILITY_STENCIL_LAYOUT"))return 2;
     const unsigned pitch=(width*4+63)&~63u;
     unsigned constrained=0;
     if(const char *value=getenv("QCOM_VISIBILITY_CONSTRAINED_DEPTH")) {
