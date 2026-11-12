@@ -7,7 +7,7 @@
 #include <GPUPrivateMemory.h>
 #include <GPUVisibilityQueries.h>
 namespace GPU { namespace Shader {
-constexpr uint32_t Version = 48, MaxBindings = QGPU_STAGE_BUFFER_COUNT;
+constexpr uint32_t Version = 49, MaxBindings = QGPU_STAGE_BUFFER_COUNT;
 constexpr uint32_t MaxComputeThreads = 1024, MaxComputeGroups = 65535;
 // Mesa's A5xx compiler provisions 64 reconvergence entries; the SP register
 // encodes pairs. Barrier shaders retain the prior three-pair admission bound
@@ -75,7 +75,7 @@ struct Texture {
     uint32_t swizzle=0; // Read/sample only; never changes writes or storage.
     uint32_t layers=0,layerStride=0; // Zero layers denotes a single2D/cube texture; arrays retain the original mip-chain stride in views.
     uint32_t cube=0; // Boolean dimension tag; layers counts cubes for cube arrays, zero denotes a single cube.
-    uint32_t samples=0; // Canonical 0 means one sample; 2/4 are linear per-pixel sample arrays.
+    uint32_t samples=0; // Canonical0 means one sample; 2/4 samples stay contiguous inside each linear or tiled pixel.
     uint32_t depth=0; // Nonzero selects 3D storage, including depth-one volumes.
     // 3D views retain the owner's smallest mip slice. Single-level 2D
     // memoryless backings use the same ABI word for A5xx tile mode (0/3).
@@ -83,6 +83,7 @@ struct Texture {
 };
 inline uint32_t textureTileMode(const Texture &t) {return t.depth?0:t.minSliceStride;}
 inline uint32_t textureSamples(const Texture &t) {return t.samples?t.samples:1;}
+inline uint32_t planeRowAlignment(const Texture &t) {return formatBytes(t.format)*textureSamples(t)==1?32:16;}
 inline bool validSamples(uint32_t samples) {return !samples || samples==2 || samples==4;}
 
 struct TextureCopyRegion {uint64_t offset=0,rowBytes=0,rows=0;};
@@ -489,7 +490,7 @@ template<class P> inline bool validInterface(const P &p) {
         descriptors|=1u<<slot;
     }
     if(p.multisampleMask>255 || (p.multisampleMask&p.sampleMask) ||
-        (p.stage==Compute?(p.multisampleMask&(~p.imageMask|p.imageWriteMask)):
+        (p.stage==Compute?(p.multisampleMask&(~(p.imageMask|p.fetchMask|p.queryMask)|p.imageWriteMask)):
             (p.multisampleMask&~(p.fetchMask|p.queryMask))))return false;
     if(p.multisampleMask&((p.flags&QGPU_CUBE_TEXTURE_MASK)>>QGPU_CUBE_TEXTURE_SHIFT))return false;
     if(p.colorMask>255 || (p.stage!=Fragment && (p.colorMask || (p.flags&QGPU_FRAGMENT_FLAGS))))return false;
@@ -521,7 +522,7 @@ template<class P> inline bool validInterface(const P &p) {
         }
     }
     if (p.sampleMask>255 || p.fetchMask>255 || p.queryMask>255 || (p.fetchMask&~p.queryMask) ||
-        (p.stage==Compute && (p.fetchMask || p.queryMask)) || p.samplerMask>255 || (p.explicitSamplerMask&~p.samplerMask) || (p.cubeSamplerMask&~p.samplerMask) ||
+        (p.stage==Compute && (((p.fetchMask|p.queryMask)&~p.depthTextureMask) || (p.depthTextureMask&p.imageMask))) || p.samplerMask>255 || (p.explicitSamplerMask&~p.samplerMask) || (p.cubeSamplerMask&~p.samplerMask) ||
         bool(((p.flags&QGPU_CUBE_TEXTURE_MASK)>>QGPU_CUBE_TEXTURE_SHIFT)&p.sampleMask)!=bool(p.cubeSamplerMask|p.constantCubeSamplerMask) || (p.sampleMask&p.imageWriteMask) ||
         bool(p.sampleMask)!=bool(p.samplerMask|p.constantSamplerMask) ||
         p.textureCount!=(descriptors?32u-__builtin_clz(descriptors):0u)) return false;
@@ -727,11 +728,12 @@ inline bool linearTextureLayout(const Texture &t,TextureLayout &out,bool allocat
         if (!pitch) pitch=1;
         if (levels>1) pitch=(pitch+alignment-1)&~(alignment-1);
         uint32_t blockRows=formatBlockRows(height,t.format);
-        // D32/S8 RB addresses are not ordinary linear rows (A540 hardware
-        // probes). Own complete32-row storage granules at every plane level,
-        // following the conservative fdl5 last-level allocation rule. Clears
-        // may initialize this owned padding; no adjacent subresource is mapped.
-        uint32_t rows=plane?(blockRows+31)&~31u:tiled?(blockRows+15)&~15u:
+        // RB planes use the fdl5 tiled row granule (CPP1:32, others:16),
+        // including every mip. TP's automatic mip offsets use this layout.
+        // Our raw compute transfers do not use the32x32 legacy GMEM blitter;
+        // their whole-word accesses remain inside this owned padding.
+        const auto planeAlign=planeRowAlignment(t);
+        uint32_t rows=plane?(blockRows+planeAlign-1)&~(planeAlign-1):tiled?(blockRows+15)&~15u:
             (levels>1 || compressedFormat(t.format)) && i+1==levels?(blockRows+31)&~31u:blockRows;
         uint64_t size=uint64_t(pitch)*rows;
         uint64_t access=uint64_t(pitch)*((plane || tiled)?rows:blockRows);
@@ -895,13 +897,13 @@ template<class P> inline uint32_t baseMemoryConstantWords(const P &p) {
     if(p.flags&QGPU_BUFFER_SIZE_CONSTANTS)return QGPU_MEMORY_CONSTANT_WORDS;
     if(p.flags&QGPU_FRAMEBUFFER_TILE_ORIGIN)return QGPU_FRAMEBUFFER_TILE_MEMORY_CONSTANT_WORDS;
     if(p.stage!=Compute)return p.framebufferMask?QGPU_FRAMEBUFFER_MEMORY_CONSTANT_WORDS:p.queryMask?QGPU_GRAPHICS_MEMORY_CONSTANT_WORDS:p.samplerMask?QGPU_SAMPLER_CONSTANT_WORDS:0;
-    return p.volumeMask || (p.flags&(QGPU_ARRAY_TEXTURE_MASK|QGPU_CUBE_TEXTURE_MASK))?QGPU_ARRAY_MEMORY_CONSTANT_WORDS:p.flags&QGPU_DISPATCH_GEOMETRY?QGPU_DISPATCH_MEMORY_CONSTANT_WORDS:p.samplerMask?QGPU_SAMPLER_MEMORY_CONSTANT_WORDS:p.imageMask?QGPU_IMAGE_MEMORY_CONSTANT_WORDS:p.threadgroupMask?QGPU_THREADGROUP_CONSTANT_WORDS:0;
+    return p.volumeMask || (p.flags&(QGPU_ARRAY_TEXTURE_MASK|QGPU_CUBE_TEXTURE_MASK))?QGPU_ARRAY_MEMORY_CONSTANT_WORDS:p.flags&QGPU_DISPATCH_GEOMETRY?QGPU_DISPATCH_MEMORY_CONSTANT_WORDS:p.samplerMask?QGPU_SAMPLER_MEMORY_CONSTANT_WORDS:(p.imageMask|p.queryMask)?QGPU_IMAGE_MEMORY_CONSTANT_WORDS:p.threadgroupMask?QGPU_THREADGROUP_CONSTANT_WORDS:0;
 }
 template<class P> inline uint32_t memoryConstantWords(const P &p) {
     return qgpu_uniform_memory_words(baseMemoryConstantWords(p),p.ubo.mask);
 }
 inline bool imageFootprint(const Dispatch &d,const Program &p,uint32_t (&constants)[QGPU_IMAGE_CONSTANT_WORDS]) {
-    if (p.stage!=Compute || p.imageMask>255 || p.sampleMask>255 || p.samplerMask>255 ||
+    if (p.stage!=Compute || p.imageMask>255 || p.sampleMask>255 || p.fetchMask>255 || p.queryMask>255 || p.samplerMask>255 ||
         bool(p.sampleMask)!=bool(p.samplerMask|p.constantSamplerMask) || (p.sampleMask&p.imageWriteMask) ||
         ((p.imageReadMask|p.imageWriteMask|p.imageUintMask)&~p.imageMask) ||
         (p.imageUintMask&(p.sampleMask|p.multisampleMask|p.depthTextureMask))) return false;
@@ -910,10 +912,15 @@ inline bool imageFootprint(const Dispatch &d,const Program &p,uint32_t (&constan
         for(unsigned c=0;c<4;++c)constants[i*4+c]=0;
         if (p.samplerMask&(1u<<i)) {if (!validSampler(d.samplers[i]) || ((p.cubeSamplerMask&(1u<<i)) && !d.samplers[i].normalized)) return false;}
         else if (!emptySampler(d.samplers[i])) return false;
-        if (!((p.imageMask|p.sampleMask)&(1u<<i))) {if (!emptyTexture(t)) return false;continue;}
+        if (!((p.imageMask|p.sampleMask|p.queryMask)&(1u<<i))) {if (!emptyTexture(t)) return false;continue;}
         if (!shaderTextureSize(p,i,t,bytes) || bool(t.layers)!=bool(p.flags&(1u<<(QGPU_ARRAY_TEXTURE_SHIFT+i))) ||
             bool(t.cube)!=bool(p.flags&(1u<<(QGPU_CUBE_TEXTURE_SHIFT+i))) ||
             (!tileImageSlot(p,i) && bool(t.samples)!=bool(p.multisampleMask&(1u<<i)))) return false;
+        if(p.queryMask&(1u<<i)) {
+            if(!(p.depthTextureMask&(1u<<i)) || (p.imageMask&(1u<<i)))return false;
+            constants[i*4]=t.width;constants[i*4+1]=t.height;constants[i*4+2]=t.layers?t.layers:1;
+            constants[i*4+3]=t.format|((t.mipLevels?t.mipLevels:1)<<8)|(t.swizzle<<16)|((t.samples==4?2u:t.samples==2?1u:0u)<<28);
+        }
         if (!(p.imageMask&(1u<<i))) continue;
         // These formats use native A5xx texture conversion. The raw SSBO
         // image encoder still implements only the existing formats.
@@ -975,7 +982,8 @@ inline bool depthStencilResolvePlan(const Texture &source,const Texture &destina
             out.buffers[2]={depth->resource,depth->offset,uint32_t(depthBytes),0};
         }
     }
-    out.width=stencil?(source.width+3)/4:source.width;out.height=source.height;return true;
+    out.width=stencil?(source.width+1)/2:source.width;
+    out.height=stencil?(source.height+1)/2:source.height;return true;
 }
 inline bool validAttachments(const Draw &d,uint32_t &width,uint32_t &height) {
     const Texture *frame=d.depth.resource?&d.depth:&d.stencil;

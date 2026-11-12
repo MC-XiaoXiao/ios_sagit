@@ -2308,7 +2308,7 @@ IOReturn QcomGPU::submitNative(QcomGPUCommandQueue *queue, IOGPUDevice *device,
                 memcpy(frozenParameters,values,sizeof(values));frozenSlot=parameterSlot;freezeParameters=true;
                 bindings.bytes[parameterSlot]=sizeof(values);bindings.bytes[destinationSlot]=plan.destinationBytes;
             }
-            for (UInt32 slot=0;slot<QGPU_COMPUTE_IMAGE_COUNT;++slot) if ((program->imageMask|program->sampleMask)&(1u<<slot)) {
+            for (UInt32 slot=0;slot<QGPU_COMPUTE_IMAGE_COUNT;++slot) if ((program->imageMask|program->sampleMask|program->queryMask)&(1u<<slot)) {
                 const auto &image=d.images[slot];UInt64 bytes=0;
                 UInt64 address=resolveTexture(image,(program->imageWriteMask&(1u<<slot))!=0);
                 if (!address || !GPU::Shader::textureBytes(image,bytes)) {result=kIOReturnBadArgument;break;}
@@ -2331,7 +2331,7 @@ IOReturn QcomGPU::submitNative(QcomGPUCommandQueue *queue, IOGPUDevice *device,
                 }
                 if(!safe)bindings.uniformAllowed[0]&=~(1u<<slot);
             }
-            for(UInt32 slot=0;slot<QGPU_COMPUTE_IMAGE_COUNT && result==kIOReturnSuccess;++slot) if(program->sampleMask&(1u<<slot)) {
+            for(UInt32 slot=0;slot<QGPU_COMPUTE_IMAGE_COUNT && result==kIOReturnSuccess;++slot) if((program->sampleMask|program->fetchMask)&(1u<<slot)) {
                 const auto &sample=d.images[slot];auto *a=retainBuffer(sample.resource);GPU::StridedRange sampledRange;
                 if(!a || !textureRanges(sample,sampledRange)){result=kIOReturnBadArgument;break;}
                 for(UInt32 other=0;other<QGPU_COMPUTE_IMAGE_COUNT;++other)if(program->imageWriteMask&(1u<<other)) {

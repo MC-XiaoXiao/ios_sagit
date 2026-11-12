@@ -374,7 +374,7 @@ static unsigned qgpu_base_memory_constants(const QGPUProgramDescription *p) {
     if(p->flags&QGPU_BUFFER_SIZE_CONSTANTS)return QGPU_MEMORY_CONSTANT_WORDS;
     if(p->flags&QGPU_FRAMEBUFFER_TILE_ORIGIN)return QGPU_FRAMEBUFFER_TILE_MEMORY_CONSTANT_WORDS;
     if(p->stage!=0)return p->framebufferMask?QGPU_FRAMEBUFFER_MEMORY_CONSTANT_WORDS:p->queryMask?QGPU_GRAPHICS_MEMORY_CONSTANT_WORDS:p->samplerMask?QGPU_SAMPLER_CONSTANT_WORDS:0;
-    return p->volumeMask || (p->flags&(QGPU_ARRAY_TEXTURE_MASK|QGPU_CUBE_TEXTURE_MASK))?QGPU_ARRAY_MEMORY_CONSTANT_WORDS:p->flags&QGPU_DISPATCH_GEOMETRY?QGPU_DISPATCH_MEMORY_CONSTANT_WORDS:p->samplerMask?QGPU_SAMPLER_MEMORY_CONSTANT_WORDS:p->imageMask?QGPU_IMAGE_MEMORY_CONSTANT_WORDS:p->threadgroupMask?QGPU_THREADGROUP_CONSTANT_WORDS:0;
+    return p->volumeMask || (p->flags&(QGPU_ARRAY_TEXTURE_MASK|QGPU_CUBE_TEXTURE_MASK))?QGPU_ARRAY_MEMORY_CONSTANT_WORDS:p->flags&QGPU_DISPATCH_GEOMETRY?QGPU_DISPATCH_MEMORY_CONSTANT_WORDS:p->samplerMask?QGPU_SAMPLER_MEMORY_CONSTANT_WORDS:(p->imageMask|p->queryMask)?QGPU_IMAGE_MEMORY_CONSTANT_WORDS:p->threadgroupMask?QGPU_THREADGROUP_CONSTANT_WORDS:0;
 }
 static unsigned qgpu_memory_constants(const QGPUProgramDescription *p) {
     return qgpu_uniform_memory_words(qgpu_base_memory_constants(p),p->ubo.mask);
@@ -401,7 +401,7 @@ static bool qgpu_bind_samples(nir_shader *nir,QGPUProgramDescription *p) {
             }
             if(framebuffer)continue;
         }
-        if(nir->info.stage!=MESA_SHADER_COMPUTE) {
+        {
             unsigned shape=0;
             const char *fetch=nir->info.stage==MESA_SHADER_VERTEX?"_qvertex_fetch%u_%u%n":"_qfetch%u_%u%n";
             if(var->name && sscanf(var->name,fetch,&shape,&texture,&consumed)==2) {
@@ -485,7 +485,7 @@ static bool qgpu_remap_samples(nir_shader *nir,QGPUProgramDescription *p) {
                         BITSET_SET(nir->info.textures_used,tex->texture_index);}
                     continue;
                 }
-                if(nir->info.stage==MESA_SHADER_COMPUTE || tex->texture_index<128 || (tex->texture_index>=176 && (tex->texture_index<192 || tex->texture_index>=200)))return false;
+                if(tex->texture_index<128 || (tex->texture_index>=176 && (tex->texture_index<192 || tex->texture_index>=200)))return false;
                 unsigned shape=(tex->texture_index-128)/8,image=tex->texture_index%8;
                 if(tex->is_array!=((shape>0 && shape<4) || shape==5) || ((shape==4 || shape==5)?
                     (tex->op!=nir_texop_txf_ms || tex->sampler_dim!=GLSL_SAMPLER_DIM_MS):
@@ -635,7 +635,7 @@ static bool qgpu_guard_memory_profile(nir_shader *nir,QGPUProgramDescription *de
             for(unsigned stage=0;stage<2;++stage)for(unsigned shape=0;shape<6;++shape)
                 if(!strcmp(var->name,graphics_names[stage][shape])) {graphics_shape=shape;graphics_stage=stage;}
             if(graphics_shape>=0) {
-                if(!description || (nir->info.stage!=MESA_SHADER_VERTEX && nir->info.stage!=MESA_SHADER_FRAGMENT) ||
+                if(!description || (nir->info.stage!=MESA_SHADER_VERTEX && nir->info.stage!=MESA_SHADER_FRAGMENT && nir->info.stage!=MESA_SHADER_COMPUTE) ||
                     (graphics_stage!=0)!=(nir->info.stage==MESA_SHADER_VERTEX) || in->def.bit_size!=32 || in->def.num_components!=4 ||
                     deref->deref_type!=nir_deref_type_array || !nir_src_is_const(deref->arr.index) ||
                     nir_src_as_uint(deref->arr.index)>=QGPU_STAGE_TEXTURE_COUNT)return false;
@@ -645,7 +645,7 @@ static bool qgpu_guard_memory_profile(nir_shader *nir,QGPUProgramDescription *de
                 if(graphics_shape==4 || graphics_shape==5)description->multisampleMask|=1u<<slot;
                 if(graphics_shape==8)description->volumeMask|=1u<<slot;
                 b.cursor=nir_before_instr(instr);
-                nir_def *value=nir_load_const_ir3(&b,4,32,nir_imm_int(&b,QGPU_GRAPHICS_TEXTURE_CONSTANT_BASE+slot*4),.base=0);
+                nir_def *value=nir_load_const_ir3(&b,4,32,nir_imm_int(&b,(nir->info.stage==MESA_SHADER_COMPUTE?QGPU_IMAGE_CONSTANT_BASE:QGPU_GRAPHICS_TEXTURE_CONSTANT_BASE)+slot*4),.base=0);
                 nir_def_rewrite_uses(&in->def,value);nir_instr_remove(instr);continue;
             }
             bool vertex_sampler=!strcmp(var->name,"_qvertex_sampler_info");

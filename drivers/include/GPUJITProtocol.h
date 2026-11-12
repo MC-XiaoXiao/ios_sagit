@@ -50,7 +50,7 @@ typedef struct QGPUProgramImage {
 #include <GPUShaderProtocol.h>
 #include <stddef.h>
 namespace GPU { namespace JIT {
-constexpr uint32_t Version = 45, MaxPrograms = 256, FirstID = 0x80000000;
+constexpr uint32_t Version = 46, MaxPrograms = 256, FirstID = 0x80000000;
 constexpr uint32_t UploadChunkBytes=64*1024, UploadChunks=2;
 constexpr uint32_t uploadChunkBytes(unsigned index) {
     return index>=UploadChunks || index*UploadChunkBytes>=sizeof(QGPUProgramImage)?0:
@@ -75,7 +75,7 @@ inline bool validDescription(const QGPUProgramDescription &p) {
         p.immediateBase > p.constlen * 4 || p.immediateCount > p.constlen * 4 - p.immediateBase ||
         p.driverBase > p.constlen * 4 || p.driverCount > p.constlen * 4 - p.driverBase ||
         p.driverCount > (p.stage == Shader::Vertex ? 40u : p.stage == Shader::Compute ? 16u : 4u) ||
-        p.bufferMask > 255 || (p.writeMask & ~p.bufferMask) || p.textureCount > (p.stage==Shader::Compute?QGPU_STAGE_TEXTURE_COUNT:QGPU_GRAPHICS_TEXTURE_COUNT) || (p.flags & ~(16777215u|QGPU_FRAGMENT_FLAGS|QGPU_BUFFER_SIZE_CONSTANTS|QGPU_CONSTANT_WINDOWS_REQUIRED|QGPU_FRAMEBUFFER_TILE_ORIGIN|QGPU_TILE_SHADER|QGPU_SIMD_MATRIX)) ||
+        p.bufferMask > 255 || (p.writeMask & ~p.bufferMask) || p.textureCount > QGPU_GRAPHICS_TEXTURE_COUNT || (p.flags & ~(16777215u|QGPU_FRAGMENT_FLAGS|QGPU_BUFFER_SIZE_CONSTANTS|QGPU_CONSTANT_WINDOWS_REQUIRED|QGPU_FRAMEBUFFER_TILE_ORIGIN|QGPU_TILE_SHADER|QGPU_SIMD_MATRIX)) ||
         ((p.flags&QGPU_FRAMEBUFFER_TILE_ORIGIN) && (p.stage!=Shader::Fragment || !p.framebufferMask)) ||
         (p.stage==Shader::Compute ? (p.flags&19u) : p.stage==Shader::Vertex ? (p.flags&119u) : (p.flags&100u)) ||
         p.localID > 252 || p.groupID > 252 || p.vertexID > 252 || p.position > 252 ||

@@ -519,9 +519,10 @@ struct Parser {
                 if(!s) {
                     if(cube){if(cubeHeaders.insert(array).second)header+=cubeImageHeader(array);}
                     else if(!imageIncluded){header+=imageHeader();imageIncluded=true;}
-                } else if(graphicsHeaders.insert(shape).second)
+                }
+                if((s || depthTexture) && graphicsHeaders.insert(shape).second)
                     header+=graphicsTextureHeader(shape,s);
-                images[variable]={slot,access};if(!s && (access<4 || depthTexture))header+=ms?msImageFunctions(slot,array,depthTexture):cube?cubeImageFunctions(slot,access,array,unsignedTexture):imageFunctions(slot,depthTexture?1:access,array,depthTexture,unsignedTexture);
+                images[variable]={slot,access};if(!s && !depthTexture && access<4)header+=ms?msImageFunctions(slot,array,depthTexture):cube?cubeImageFunctions(slot,access,array,unsignedTexture):imageFunctions(slot,depthTexture?1:access,array,depthTexture,unsignedTexture);
                 if(access==4 && !samplerIncluded){header+=samplerHeader(s==2,s==1);samplerIncluded=true;}
             } else if (!pointer && kind=="sampler" && attr=="sampler") {
                 for(const auto &bound:samplerBindings)if(bound.second==slot)fail("duplicate sampler slot");
@@ -920,18 +921,19 @@ struct Parser {
                 unsigned shape=ms?(array?5:4):unsigned(array)+2u*unsigned(cube);
                 if(ms)function=(array?"_qmsarrayimage":"_qmsimage")+std::to_string(memory.first);
                 if(e.reflection.imageUintMask&(1u<<memory.first))function+="_uint";
-                if(s) {prefix=graphicsTexturePrefix(shape,s);function=prefix+std::to_string(memory.first);}
+                const bool hardwareRead=s || depthTexture;
+                if(hardwareRead) {prefix=graphicsTexturePrefix(shape,s);function=prefix+std::to_string(memory.first);}
                 auto indexArguments=[&](unsigned first) {
                     std::string result;
                     for(unsigned j=0;j<imageExtra;++j)result+="uint("+expression(args[first+j])+"),";
                     return result;
                 };
                 if(ms && method=="read" && args.size()==2+sampleExtra) {
-                    if(s && fetchSlots.insert(memory.first).second)header+=graphicsFetchFunctions(memory.first,shape,s);
+                    if(hardwareRead && fetchSlots.insert(memory.first).second)header+=graphicsFetchFunctions(memory.first,shape,s);
                     value=function+"_read(uvec2("+expression(args[0])+"),"+(array?"uint("+expression(args[1])+"),":"")+"uint("+expression(args[1+sampleExtra])+")"+")";
-                } else if(ms && method=="get_num_samples" && args.empty())value=s?"(1u<<(("+prefix+"_info["+slot+"].w>>28u)&3u))":(array?"_q_ms_array_samples(":"_q_ms_samples(")+slot+")";
-                else if(ms && (method=="get_width" || method=="get_height") && args.empty())value=(s?prefix+"_info":array?"_qimage_ms_array_info":"_qimage_ms_info")+"["+slot+"]."+(method=="get_width"?"x":"y");
-                else if(ms && array && method=="get_array_size" && args.empty())value=s?prefix+"_info["+slot+"].z":"_q_ms_array_layers("+slot+")";
+                } else if(ms && method=="get_num_samples" && args.empty())value=hardwareRead?"(1u<<(("+prefix+"_info["+slot+"].w>>28u)&3u))":(array?"_q_ms_array_samples(":"_q_ms_samples(")+slot+")";
+                else if(ms && (method=="get_width" || method=="get_height") && args.empty())value=(hardwareRead?prefix+"_info":array?"_qimage_ms_array_info":"_qimage_ms_info")+"["+slot+"]."+(method=="get_width"?"x":"y");
+                else if(ms && array && method=="get_array_size" && args.empty())value=hardwareRead?prefix+"_info["+slot+"].z":"_q_ms_array_layers("+slot+")";
                 else if(ms)fail("unsupported multisample texture operation");
                 else if((method=="sample" || (method=="sample_compare" && depthTexture)) && memory.second==4 &&
                     (args.size()==2+sampleExtra+unsigned(method=="sample_compare") || args.size()==3+sampleExtra+unsigned(method=="sample_compare"))) {
@@ -945,20 +947,20 @@ struct Parser {
                     value=sampled(memory.first,samplerSlot,args[1],args.size()==3+sampleExtra+compareExtra?&args[2+sampleExtra+compareExtra]:nullptr,array?&args[2]:nullptr,cube,compareExtra?&args[2+sampleExtra]:nullptr);
                     if(depthTexture && !compareExtra)value="("+value+").r";
                 } else if(method=="read" && ((memory.second&1) || ((s || depthTexture) && memory.second==4)) && (args.size()==1+imageExtra || args.size()==2+imageExtra)) {
-                    if(s && fetchSlots.insert(memory.first).second)header+=graphicsFetchFunctions(memory.first,shape,s);
+                    if(hardwareRead && fetchSlots.insert(memory.first).second)header+=graphicsFetchFunctions(memory.first,shape,s);
                     value=function+"_read(uvec2("+expression(args[0])+"),"+indexArguments(1)+(args.size()==2+imageExtra?"uint("+expression(args[1+imageExtra])+")":"0u")+")";
                 } else if(!s && method=="write" && (memory.second&2) && (args.size()==2+imageExtra || args.size()==3+imageExtra))
                     value=function+"_write("+expression(args[0])+",uvec2("+expression(args[1])+"),"+indexArguments(2)+(args.size()==3+imageExtra?"uint("+expression(args[2+imageExtra])+")":"0u")+")";
-                else if(s && (method=="get_width" || method=="get_height") && args.size()<=1)
+                else if(hardwareRead && (method=="get_width" || method=="get_height") && args.size()<=1)
                     value=prefix+"_size("+slot+","+(args.empty()?"0u":"uint("+expression(args[0])+")")+")."+(method=="get_width"?"x":"y");
-                else if(s && method=="get_num_mip_levels" && args.empty())value="(("+prefix+"_info["+slot+"].w>>8u)&255u)";
-                else if(s && method=="get_array_size" && array && args.empty())value=prefix+"_info["+slot+"].z";
+                else if(hardwareRead && method=="get_num_mip_levels" && args.empty())value="(("+prefix+"_info["+slot+"].w>>8u)&255u)";
+                else if(hardwareRead && method=="get_array_size" && array && args.empty())value=prefix+"_info["+slot+"].z";
                 else if(!s && (method=="get_width" || method=="get_height") && args.size()<=1)
                     value=prefix+(array?"_array_image_size(":"_image_size(")+slot+","+(args.empty()?"0u":"uint("+expression(args[0])+")")+")."+(method=="get_width"?"x":"y");
                 else if(!s && method=="get_num_mip_levels" && args.empty())value=array?prefix+"_array_image_mips("+slot+")":"(("+(cube?prefix+"_info":"_qimage_info")+"["+slot+"].w>>8u)&255u)";
                 else if(!s && method=="get_array_size" && array && args.empty())value=cube?"("+prefix+"_face_info["+slot+"].x/6u)":"_qimage_array_info["+slot+"].x";
                 else fail("unsupported texture operation/access qualifier");
-                if(depthTexture && s && method=="read")value="("+value+").r";
+                if(depthTexture && method=="read")value="("+value+").r";
                 lowered+=" "+value;i=end;continue;
             }
             if(samplerBindings.count(v) && !locals.count(v))fail("sampler handles cannot escape");

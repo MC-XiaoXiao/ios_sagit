@@ -5,7 +5,12 @@
     "Textures.air.ll",
     "SampleShading.metal",
     "SampleShading.air.ll",
-    "Resolve.metal",
+    {
+      "path": "Resolve.metal",
+      "includes": {
+        "GPUPlaneOffset.inc": "../../include/GPUPlaneOffset.inc"
+      }
+    },
     "Multisample.metal",
     "Depth.metal",
     "Mipmaps.metal",
@@ -13,7 +18,39 @@
     "Blit.metal",
     "ConstantWindows.metal",
     "ConstantWindows.air.ll",
-    "IntegerTextures.air.ll"
+    "IntegerTextures.air.ll",
+    {
+      "path": "PlaneBlit.metal",
+      "includes": {
+        "GPUPlaneCopyParameters.inc": "../../include/GPUPlaneCopyParameters.inc",
+        "PlaneCopyBody.inc": "PlaneCopyBody.inc",
+        "GPUPlaneOffset.inc": "../../include/GPUPlaneOffset.inc"
+      }
+    },
+    {
+      "path": "PlaneCopyToLinear.metal",
+      "includes": {
+        "GPUPlaneCopyParameters.inc": "../../include/GPUPlaneCopyParameters.inc",
+        "PlaneCopyBody.inc": "PlaneCopyBody.inc",
+        "GPUPlaneOffset.inc": "../../include/GPUPlaneOffset.inc"
+      }
+    },
+    {
+      "path": "PlaneCopyFromLinear.metal",
+      "includes": {
+        "GPUPlaneCopyParameters.inc": "../../include/GPUPlaneCopyParameters.inc",
+        "PlaneCopyBody.inc": "PlaneCopyBody.inc",
+        "GPUPlaneOffset.inc": "../../include/GPUPlaneOffset.inc"
+      }
+    },
+    {
+      "path": "PlaneCopyTiled.metal",
+      "includes": {
+        "GPUPlaneCopyParameters.inc": "../../include/GPUPlaneCopyParameters.inc",
+        "PlaneCopyBody.inc": "PlaneCopyBody.inc",
+        "GPUPlaneOffset.inc": "../../include/GPUPlaneOffset.inc"
+      }
+    }
   ],
   "gpu": 540,
   "local_size": "variable",

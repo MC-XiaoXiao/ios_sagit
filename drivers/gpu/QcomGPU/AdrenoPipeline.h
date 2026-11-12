@@ -715,16 +715,17 @@ class PipelineEncoder {
         // TFMT5_16_16_16_16_FLOAT. No CPU conversion or normalized repacking.
         uint32_t format=GPU::Shader::compressedFormat(texture.format)?astcTextureFormat(texture.format):texture.format==GPU::Shader::Depth32?0x4a:texture.format==GPU::Shader::RGBA16Float?0x62:texture.format==GPU::Shader::RGBA16Unorm?0x60:texture.format==GPU::Shader::RG32Float?0x67:
             texture.format==GPU::Shader::R8 || texture.format==GPU::Shader::A8?0x03:texture.format==GPU::Shader::RG8?0x0f:0x30;
-        values[3] = A5XX_TEX_CONST_0_FMT(format) | A5XX_TEX_CONST_0_TILE_MODE(tile?2:GPU::Shader::textureTileMode(texture)) | A5XX_TEX_CONST_0_MIPLVLS(layout.levels-1) | A5XX_TEX_CONST_0_SWIZ_X(channel(0)) |
+        const bool depthPlane=texture.format==GPU::Shader::Depth32;
+        values[3] = A5XX_TEX_CONST_0_FMT(format) | A5XX_TEX_CONST_0_TILE_MODE(tile?2:depthPlane?3:GPU::Shader::textureTileMode(texture)) | A5XX_TEX_CONST_0_MIPLVLS(layout.levels-1) | A5XX_TEX_CONST_0_SWIZ_X(channel(0)) |
             A5XX_TEX_CONST_0_SWIZ_Y(channel(1)) | A5XX_TEX_CONST_0_SWIZ_Z(channel(2)) | A5XX_TEX_CONST_0_SWIZ_W(channel(3)) |
             (GPU::Shader::srgbFormat(texture.format) ? A5XX_TEX_CONST_0_SRGB : 0)|
             A5XX_TEX_CONST_0_SAMPLES(texture.samples==4?2:texture.samples==2?1:0);
         values[4] = A5XX_TEX_CONST_1_WIDTH(texture.width) | A5XX_TEX_CONST_1_HEIGHT(texture.height);
-        uint32_t pitchAlign=tile || GPU::Shader::textureTileMode(texture) || texture.depth || texture.samples || layout.levels>1 || GPU::Shader::compressedFormat(texture.format)?uint32_t(__builtin_ctz(GPU::Shader::formatBytes(texture.format)*GPU::Shader::textureSamples(texture))):0;
+        uint32_t pitchAlign=tile || depthPlane || GPU::Shader::textureTileMode(texture) || texture.depth || texture.samples || layout.levels>1 || GPU::Shader::compressedFormat(texture.format)?uint32_t(__builtin_ctz(GPU::Shader::formatBytes(texture.format)*GPU::Shader::textureSamples(texture))):0;
         values[5] = A5XX_TEX_CONST_2_PITCH(texture.pitch) | A5XX_TEX_CONST_2_PITCHALIGN(pitchAlign) | A5XX_TEX_CONST_2_TYPE(texture.depth?3:texture.cube && !fetch?2:1);
         // Views preserve the owner's layer stride even when mip/slice ranges
         // are rebased. Native range checks cover only their actual access span.
-        values[6] = A5XX_TEX_CONST_3_ARRAY_PITCH(layout.layerStride);
+        values[6] = A5XX_TEX_CONST_3_ARRAY_PITCH(layout.layerStride) | (depthPlane?A5XX_TEX_CONST_3_TILE_ALL:0);
         if(texture.depth)values[6]|=A5XX_TEX_CONST_3_MIN_LAYERSZ(texture.minSliceStride?texture.minSliceStride:layout.level[layout.levels-1].sliceStride);
         values[7] = A5XX_TEX_CONST_4_BASE_LO(uint32_t(address));
         values[8] = A5XX_TEX_CONST_5_BASE_HI(uint32_t(address>>32)) | A5XX_TEX_CONST_5_DEPTH(texture.depth?texture.depth:fetch?GPU::Shader::textureSlices(texture):(texture.layers?texture.layers:1));
@@ -822,14 +823,14 @@ class PipelineEncoder {
         r(REG_A5XX_GRAS_SU_DEPTH_BUFFER_INFO,depth?A5XX_GRAS_SU_DEPTH_BUFFER_INFO_DEPTH_FORMAT(4):0);
         r(REG_A5XX_RB_DEPTH_BUFFER_BASE_LO,uint32_t(depth));r(REG_A5XX_RB_DEPTH_BUFFER_BASE_HI,uint32_t(depth>>32));
         r(REG_A5XX_RB_DEPTH_BUFFER_PITCH,depth?A5XX_RB_DEPTH_BUFFER_PITCH(d.depth.pitch):0);
-        // Wire48 admits single-level views with independently owned32-row
-        // plane granules. Match that physical slice size, including padding;
-        // native addresses already select the attachment's mip/slice.
-        r(REG_A5XX_RB_DEPTH_BUFFER_ARRAY_PITCH,depth?A5XX_RB_DEPTH_BUFFER_ARRAY_PITCH(d.depth.pitch*((d.depth.height+31u)&~31u)):0);
+        // Wire49's rebased views own complete physical plane granules. Match
+        // the sampler's mip layout, including each selected level's padding.
+        r(REG_A5XX_RB_DEPTH_BUFFER_ARRAY_PITCH,depth?A5XX_RB_DEPTH_BUFFER_ARRAY_PITCH(d.depth.pitch*((d.depth.height+15u)&~15u)):0);
         r(REG_A5XX_RB_STENCIL_INFO,stencil?A5XX_RB_STENCIL_INFO_SEPARATE_STENCIL:0);
         r(REG_A5XX_RB_STENCIL_BASE_LO,uint32_t(stencil));r(REG_A5XX_RB_STENCIL_BASE_HI,uint32_t(stencil>>32));
         r(REG_A5XX_RB_STENCIL_PITCH,stencil?A5XX_RB_STENCIL_PITCH(d.stencil.pitch):0);
-        r(REG_A5XX_RB_STENCIL_ARRAY_PITCH,stencil?A5XX_RB_STENCIL_ARRAY_PITCH(d.stencil.pitch*((d.stencil.height+31u)&~31u)):0);
+        const auto stencilAlign=GPU::Shader::planeRowAlignment(d.stencil);
+        r(REG_A5XX_RB_STENCIL_ARRAY_PITCH,stencil?A5XX_RB_STENCIL_ARRAY_PITCH(d.stencil.pitch*((d.stencil.height+stencilAlign-1)&~(stencilAlign-1))):0);
         const auto &f=state.front,&b=state.back;
         control=0;
         if (stencil && (f.enabled || b.enabled)) {
@@ -1067,7 +1068,7 @@ public:
         if (!GPU::Shader::threadgroupFootprint(d,program,group,total) || !GPU::Shader::imageFootprint(d,program,images)) return GPU::Result::Invalid;
         for(unsigned i=0;i<QGPU_THREADGROUP_CONSTANT_WORDS;++i)memory[i]=group[i];
         for(unsigned i=0;i<QGPU_IMAGE_CONSTANT_WORDS;++i)memory[QGPU_IMAGE_CONSTANT_BASE+i]=images[i];
-        for(unsigned i=0;i<QGPU_COMPUTE_IMAGE_COUNT;++i)if((program.imageMask|program.sampleMask)&(1u<<i)) {
+        for(unsigned i=0;i<QGPU_COMPUTE_IMAGE_COUNT;++i)if((program.imageMask|program.sampleMask|program.queryMask)&(1u<<i)) {
             GPU::Shader::TextureLayout layout;if(!GPU::Shader::textureStorageLayout(d.images[i],layout,false))return GPU::Result::Invalid;
             memory[QGPU_ARRAY_CONSTANT_BASE+i*2]=d.images[i].depth?d.images[i].depth|(((d.images[i].minSliceStride?d.images[i].minSliceStride:layout.level[layout.levels-1].sliceStride)>>12)<<16):d.images[i].cube?GPU::Shader::textureSlices(d.images[i]):d.images[i].layers;
             memory[QGPU_ARRAY_CONSTANT_BASE+i*2+1]=layout.layerStride;
@@ -1106,6 +1107,7 @@ public:
             if(program.implicitSamplerMask&(1u<<i))samplerState(d.samplers[i],5,i,false,program.cubeSamplerMask&(1u<<i));
             if(program.explicitSamplerMask&(1u<<i))samplerState(d.samplers[i],5,i+8,true,program.cubeSamplerMask&(1u<<i));
             if(program.sampleMask&(1u<<i))textureView(d.images[i],bindings.addresses[QGPU_COMPUTE_IMAGE_BASE+i],5,i);
+            if(program.fetchMask&(1u<<i))textureView(d.images[i],bindings.addresses[QGPU_COMPUTE_IMAGE_BASE+i],5,QGPU_FETCH_TEXTURE_BASE+i,true);
         }
         constantSamplers(program,5);
         r(REG_A5XX_TPL1_CS_TEX_COUNT,program.textureCount);
