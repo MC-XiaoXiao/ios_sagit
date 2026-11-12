@@ -2825,7 +2825,10 @@ int main(int argc, char **argv) {
         if (!strcmp(argv[1], "aux-constants-test")) return auxiliaryConstants(device);
         if (!strcmp(argv[1], "private-memory-test")) return privateMemory(device);
         if (!strcmp(argv[1], "astc-test")) return astcTextures(device);
-        if (!strcmp(argv[1], "gmem-test")) return gmemTest(device);
+        if (!strcmp(argv[1], "gmem-test")) {
+            const char *benchmark=getenv("QCOM_GMEM_BENCH");
+            return benchmark?gmemPerformance(device,benchmark):gmemTest(device);
+        }
         if (!strcmp(argv[1], "gmem-policy-test")) return gmemTest(device,true);
         if (!strcmp(argv[1], "readonly-feedback-test")) return framebufferReadOnly(device);
         if (!strcmp(argv[1], "direct-drawable-test")) return directDrawableAdmission(device);

@@ -31,7 +31,7 @@ def build_metal_client():
     from project.build import clients as _component_clients
     source = build_state.ROOT / 'drivers/gpu/QcomMTL'
     _component_clients.build_iokit_client('metalctl', ['gpuctl/metalctl.mm'],
-                       headers=['gpuctl/UniformBufferDiagnostics.h','gpuctl/AuxConstantsDiagnostics.h','gpuctl/AIRNIROutputDiagnostics.h','gpuctl/RenderClearDiagnostics.h','gpuctl/RenderFeedbackDiagnostics.h','gpuctl/GMEMDiagnostics.h',
+                       headers=['gpuctl/UniformBufferDiagnostics.h','gpuctl/AuxConstantsDiagnostics.h','gpuctl/AIRNIROutputDiagnostics.h','gpuctl/RenderClearDiagnostics.h','gpuctl/RenderFeedbackDiagnostics.h','gpuctl/GMEMDiagnostics.h','gpuctl/GMEMPerformanceDiagnostics.h',
                                 'gpuctl/DepthStorageDiagnostics.h','gpuctl/VisibilityDiagnostics.h','gpuctl/PlaneStorageDiagnostics.h', '../drivers/gpu/QcomMTL/CoreFSCache.h',
                                 '../drivers/gpu/QcomMTL/QcomMTL.h', '../drivers/gpu/QcomMTL/NativeMetal.h', 'include/IOKitUser.h'],
                        protocol=['GPUDiagnostics.h', 'GPUUserProtocol.h','GPUNativeProtocol.h', 'GPUNativeDependencies.h','GPURenderPass.h','GPUShaderProtocol.h', 'GPUPrivateMemory.h', 'GPUAuxConstants.h', 'GPUUniformBuffers.h','GPUShaderInterface.h','GPUJITProtocol.h'],

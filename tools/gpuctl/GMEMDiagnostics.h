@@ -9,6 +9,8 @@
 - (NSDictionary *)qcomGMEMDecisions;
 @end
 
+#include "GMEMPerformanceDiagnostics.h"
+
 static int gmemTest(id<MTLDevice> device,bool automatic=false) {
     auto control=(id<QcomGMEMDiagnostics>)device;
     if(![device respondsToSelector:@selector(qcomSetGMEMEnabled:)] || ![control qcomSetGMEMEnabled:NO])return 1;
