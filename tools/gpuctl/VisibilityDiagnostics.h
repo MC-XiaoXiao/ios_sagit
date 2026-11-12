@@ -24,8 +24,17 @@ kernel void visibility_consume(device const uint *source [[buffer(0)]],device ui
     auto back=[device newBufferWithBytes:&hidden length:4 options:MTLResourceStorageModeShared];
     if(!library || !queue || !consume || !front || !back){fprintf(stderr,"Visibility setup: %s\n",error.localizedDescription.UTF8String);return 1;}
     constexpr unsigned width=32,height=32,pitch=width*4,queries=8;
+    unsigned selectedSamples=0,selectedAspects=0,selectedBorrowed=0;
+    if(const char *selection=getenv("QCOM_VISIBILITY_CASE")) {
+        int consumed=0;
+        if(sscanf(selection,"%u:%u:%u%n",&selectedSamples,&selectedAspects,&selectedBorrowed,&consumed)!=3 ||
+            !consumed || selection[consumed] || (selectedSamples!=1 && selectedSamples!=2 && selectedSamples!=4) ||
+            selectedAspects>2 || selectedBorrowed>1)return 2;
+    }
     const unsigned guard=getpagesize();unsigned cases=0,failedCases=0;
     for(unsigned samples:{1u,2u,4u})for(unsigned borrowed:{0u,1u})for(unsigned aspects=0;aspects<3;++aspects) {@autoreleasepool {
+        if(selectedSamples && (samples!=selectedSamples || aspects!=selectedAspects || borrowed!=selectedBorrowed))continue;
+        printf("METAL_VISIBILITY_BEGIN samples=%u borrowed=%u aspects=%u\n",samples,borrowed,aspects);fflush(stdout);
         if(![device supportsTextureSampleCount:samples])return 1;
         auto pd=[MTLRenderPipelineDescriptor new];pd.vertexFunction=[library newFunctionWithName:@"visibility_vertex"];
         pd.fragmentFunction=[library newFunctionWithName:@"visibility_fragment"];
@@ -96,6 +105,7 @@ kernel void visibility_consume(device const uint *source [[buffer(0)]],device ui
         if(!next || !encodeConsumer(next,guard+queries*8))return 1;
         [commands commit];[next commit];[next waitUntilCompleted];
         if(commands.status!=MTLCommandBufferStatusCompleted || next.status!=MTLCommandBufferStatusCompleted){fprintf(stderr,"Visibility execution: %s / %s\n",commands.error.localizedDescription.UTF8String,next.error.localizedDescription.UTF8String);return 1;}
+        printf("METAL_VISIBILITY_RETIRED samples=%u borrowed=%u aspects=%u\n",samples,borrowed,aspects);fflush(stdout);
         const auto *inputWords=reinterpret_cast<const uint32_t *>(static_cast<const uint8_t *>(results.contents)+guard+8);
         const auto *consumed=reinterpret_cast<const uint32_t *>(static_cast<const uint8_t *>(consumers.contents)+guard);
         for(unsigned bank=0;bank<2;++bank)for(unsigned i=0;i<queries*2;++i) {
