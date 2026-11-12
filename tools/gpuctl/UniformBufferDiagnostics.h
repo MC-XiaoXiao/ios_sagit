@@ -9,11 +9,13 @@
 - (NSDictionary *)qcomUniformBufferLayout;
 @end
 
+static void uniformFailure(unsigned line) {fprintf(stderr,"METAL_UNIFORM_FAILURE source_line=%u\n",line);}
+
 static bool uniformGraphics(id<MTLDevice>,id<MTLLibrary>,id<MTLComputePipelineState>);
 
 static int uniformBuffers(id<MTLDevice> device) {
     if(![device respondsToSelector:@selector(qcomSetUniformBuffersEnabled:)] ||
-        ![device respondsToSelector:@selector(qcomUniformBufferStatistics)])return 1;
+        ![device respondsToSelector:@selector(qcomUniformBufferStatistics)]){uniformFailure(__LINE__);return 1;}
     id<QcomUniformDiagnostics> control=(id)device;
     struct Restore {id<QcomUniformDiagnostics> value;~Restore(){[value qcomSetUniformBuffersEnabled:YES];}} restore{control};
     NSError *error=nil;
@@ -45,29 +47,29 @@ fragment float4 uniform_fragment(float4 p [[position]],constant uint *t [[buffer
     auto consumer=library?[device newComputePipelineStateWithFunction:[library newFunctionWithName:@"uniform_consume"] error:&error]:nil;
     auto alias=library?[device newComputePipelineStateWithFunction:[library newFunctionWithName:@"uniform_alias"] error:&error]:nil;
     if(!producer || !consumer || !alias || ![consumer respondsToSelector:@selector(qcomUniformBufferLayout)]) {
-        fprintf(stderr,"Uniform setup: %s\n",error.localizedDescription.UTF8String);return 1;
+        fprintf(stderr,"Uniform setup: %s\n",error.localizedDescription.UTF8String);{uniformFailure(__LINE__);return 1;}
     }
     auto layout=[(id<QcomUniformDiagnostics>)consumer qcomUniformBufferLayout];
     auto aliasLayout=[(id<QcomUniformDiagnostics>)alias qcomUniformBufferLayout];
     if([layout[@"mask"] unsignedIntValue]!=(1u<<3) || ![layout[@"ranges"] unsignedIntValue] ||
-        [aliasLayout[@"mask"] unsignedIntValue]!=(1u<<3))return 1;
+        [aliasLayout[@"mask"] unsignedIntValue]!=(1u<<3)){uniformFailure(__LINE__);return 1;}
     printf("METAL_UNIFORM_LAYOUT mask=%u ranges=%u pointers=%u registers=%u code_words=%u constant_vec4=%u\n",
         [layout[@"mask"] unsignedIntValue],[layout[@"ranges"] unsignedIntValue],[layout[@"pointers"] unsignedIntValue],
         [layout[@"registers"] unsignedIntValue],[layout[@"code_words"] unsignedIntValue],[layout[@"constant_vec4"] unsignedIntValue]);
     constexpr unsigned words=4096,prefix=64;
     const unsigned guard=getpagesize(),outputBytes=guard*2+words*4;
     auto output=[device newBufferWithLength:outputBytes options:MTLResourceStorageModeShared];
-    auto queue=[device newCommandQueue];if(!output.contents || !queue)return 1;
+    auto queue=[device newCommandQueue];if(!output.contents || !queue){uniformFailure(__LINE__);return 1;}
     std::vector<double> durations[2];uint64_t checked=0,totalSelected=0,totalFallback=0,totalRanges=0,totalStaged=0;
     for(unsigned pair=0;pair<12;++pair)for(unsigned sample=0;sample<2;++sample) {@autoreleasepool {
         const unsigned path=sample^(pair&1u); // Balance first-run/cache order across the two paths.
         const unsigned kind=pair%4,offset=prefix+(kind==1?4:0),bytes=kind<2?128:kind==2?7:2;
         const uint32_t seed=0x59a70000u+pair*0x101u;
         auto input=[device newBufferWithLength:offset+bytes options:MTLResourceStorageModeShared];
-        if(!input.contents || ![control qcomSetUniformBuffersEnabled:path!=0])return 1;
+        if(!input.contents || ![control qcomSetUniformBuffersEnabled:path!=0]){uniformFailure(__LINE__);return 1;}
         memset(input.contents,0xa5,input.length);memset(output.contents,0xa5,outputBytes);
-        auto before=[control qcomUniformBufferStatistics];if(!before)return 1;
-        auto commands=[queue commandBuffer];auto encode=[commands computeCommandEncoder];if(!encode)return 1;
+        auto before=[control qcomUniformBufferStatistics];if(!before){uniformFailure(__LINE__);return 1;}
+        auto commands=[queue commandBuffer];auto encode=[commands computeCommandEncoder];if(!encode){uniformFailure(__LINE__);return 1;}
         [encode setComputePipelineState:producer];[encode setBuffer:input offset:offset atIndex:0];
         [encode setBytes:&seed length:4 atIndex:1];
         [encode dispatchThreads:MTLSizeMake(32,1,1) threadsPerThreadgroup:MTLSizeMake(32,1,1)];
@@ -77,52 +79,54 @@ fragment float4 uniform_fragment(float4 p [[position]],constant uint *t [[buffer
         [encode setComputePipelineState:consumer];[encode setBuffer:output offset:guard atIndex:0];
         [encode setBuffer:nil offset:0 atIndex:1];[encode setBuffer:input offset:offset atIndex:3];
         [encode dispatchThreads:MTLSizeMake(words,1,1) threadsPerThreadgroup:MTLSizeMake(64,1,1)];
-        [encode endEncoding];if(!completed(commands))return 1;
-        auto after=[control qcomUniformBufferStatistics];if(!after)return 1;
+        [encode endEncoding];if(!completed(commands)){uniformFailure(__LINE__);return 1;}
+        auto after=[control qcomUniformBufferStatistics];if(!after){uniformFailure(__LINE__);return 1;}
         uint64_t selected=[after[@"bindings"] unsignedLongLongValue]-[before[@"bindings"] unsignedLongLongValue];
         uint64_t fallback=[after[@"fallbacks"] unsignedLongLongValue]-[before[@"fallbacks"] unsignedLongLongValue];
         uint64_t ranges=[after[@"ranges"] unsignedLongLongValue]-[before[@"ranges"] unsignedLongLongValue];
         uint64_t staged=[after[@"staged_bytes"] unsignedLongLongValue]-[before[@"staged_bytes"] unsignedLongLongValue];
-        if(path?(!selected || !ranges || ((kind!=0) && !staged)):(selected || !fallback || ranges || staged))return 1;
+        printf("METAL_UNIFORM_ROUND pair=%u path=%u kind=%u offset=%u bytes=%u selected=%llu fallback=%llu ranges=%llu staged=%llu gpu_start=%.9f gpu_end=%.9f\n",
+            pair,path,kind,offset,bytes,(unsigned long long)selected,(unsigned long long)fallback,(unsigned long long)ranges,(unsigned long long)staged,commands.GPUStartTime,commands.GPUEndTime);
+        if(path?(!selected || !ranges || ((kind!=0) && !staged)):(selected || !fallback || ranges || staged)){uniformFailure(__LINE__);return 1;}
         auto value=[&](unsigned index){return index<bytes/4?((index*1664525u)^seed):0u;};
         const auto *actual=static_cast<const uint32_t *>(output.contents);
         const uint32_t sum=value(0)+value(1)+value(2);
         for(unsigned i=0;i<outputBytes/4;++i) {
             const bool payload=i>=guard/4 && i<guard/4+words;const unsigned index=i-guard/4;
             const uint32_t expected=payload?sum^value((index*17u)&31u)^(index*747796405u):0xa5a5a5a5u;
-            if(actual[i]!=expected){fprintf(stderr,"Uniform mismatch pair=%u path=%u word=%u got=%x expected=%x\n",pair,path,i,actual[i],expected);return 1;}
+            if(actual[i]!=expected){fprintf(stderr,"Uniform mismatch pair=%u path=%u word=%u got=%x expected=%x\n",pair,path,i,actual[i],expected);{uniformFailure(__LINE__);return 1;}}
         }
         const auto *inputBytes=static_cast<const uint8_t *>(input.contents);
-        for(unsigned i=0;i<offset;++i)if(inputBytes[i]!=0xa5)return 1;
-        for(unsigned i=0;i<bytes/4;++i)if(static_cast<const uint32_t *>(input.contents)[offset/4+i]!=value(i))return 1;
-        for(unsigned i=offset+(bytes&~3u);i<input.length;++i)if(inputBytes[i]!=0xa5)return 1;
+        for(unsigned i=0;i<offset;++i)if(inputBytes[i]!=0xa5){uniformFailure(__LINE__);return 1;}
+        for(unsigned i=0;i<bytes/4;++i)if(static_cast<const uint32_t *>(input.contents)[offset/4+i]!=value(i)){uniformFailure(__LINE__);return 1;}
+        for(unsigned i=offset+(bytes&~3u);i<input.length;++i)if(inputBytes[i]!=0xa5){uniformFailure(__LINE__);return 1;}
         const double duration=commands.GPUEndTime-commands.GPUStartTime;
-        if(!(duration>0) || !std::isfinite(duration))return 1;
+        if(!(duration>0) || !std::isfinite(duration)){uniformFailure(__LINE__);return 1;}
         durations[path].push_back(duration*1000000.0);checked+=words;
         totalSelected+=selected;totalFallback+=fallback;totalRanges+=ranges;totalStaged+=staged;
     }}
-    if(![control qcomSetUniformBuffersEnabled:YES])return 1;
+    if(![control qcomSetUniformBuffersEnabled:YES]){uniformFailure(__LINE__);return 1;}
     for(unsigned imported=0;imported<2;++imported) {@autoreleasepool {
     id<MTLBuffer> aliased=nil,readAlias=nil;
     if(imported) {
-        void *storage=nullptr;if(posix_memalign(&storage,guard,guard*2))return 1;
+        void *storage=nullptr;if(posix_memalign(&storage,guard,guard*2)){uniformFailure(__LINE__);return 1;}
         NSData *owner=[NSData dataWithBytesNoCopy:storage length:guard*2 freeWhenDone:YES];
         aliased=[device newBufferWithBytesNoCopy:storage length:guard*2 options:MTLResourceStorageModeShared
             deallocator:^(void *memory,NSUInteger size){if(owner.bytes!=memory || owner.length!=size)abort();}];
         readAlias=[device newBufferWithBytesNoCopy:storage length:guard*2 options:MTLResourceStorageModeShared
             deallocator:^(void *memory,NSUInteger size){if(owner.bytes!=memory || owner.length!=size)abort();}];
     } else {aliased=[device newBufferWithLength:guard*2 options:MTLResourceStorageModeShared];readAlias=aliased;}
-    if(!aliased.contents || !readAlias.contents)return 1;
+    if(!aliased.contents || !readAlias.contents){uniformFailure(__LINE__);return 1;}
     memset(aliased.contents,0xa5,aliased.length);auto *data=static_cast<uint32_t *>(aliased.contents);data[guard/4]=0x913abc45u;
     auto before=[control qcomUniformBufferStatistics];auto commands=[queue commandBuffer];auto encode=[commands computeCommandEncoder];
     [encode setComputePipelineState:alias];[encode setBuffer:aliased offset:guard atIndex:0];[encode setBuffer:readAlias offset:guard atIndex:3];
     [encode dispatchThreads:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(1,1,1)];[encode endEncoding];
-    if(!completed(commands))return 1;auto after=[control qcomUniformBufferStatistics];
+    if(!completed(commands)){uniformFailure(__LINE__);return 1;}auto after=[control qcomUniformBufferStatistics];
     if(!before || !after || [after[@"bindings"] unsignedLongLongValue]!=[before[@"bindings"] unsignedLongLongValue] ||
-        [after[@"fallbacks"] unsignedLongLongValue]<=[before[@"fallbacks"] unsignedLongLongValue])return 1;
+        [after[@"fallbacks"] unsignedLongLongValue]<=[before[@"fallbacks"] unsignedLongLongValue]){uniformFailure(__LINE__);return 1;}
     for(unsigned i=0;i<aliased.length/4;++i) {
         const auto expected=i==guard/4?0x913abc45u:i==guard/4+1?(0x913abc45u^0x679a340du):0xa5a5a5a5u;
-        if(data[i]!=expected)return 1;
+        if(data[i]!=expected){uniformFailure(__LINE__);return 1;}
     }
     }}
     for(unsigned path=0;path<2;++path) {
@@ -143,14 +147,14 @@ fragment float4 uniform_fragment(float4 p [[position]],constant uint *t [[buffer
 
 static bool uniformGraphics(id<MTLDevice> device,id<MTLLibrary> library,id<MTLComputePipelineState> producer) {
     auto control=(id<QcomUniformDiagnostics>)device;auto gmem=(id<QcomBatchGMEMControl>)device;
-    if(![device respondsToSelector:@selector(qcomSetGMEMEnabled:)])return false;
+    if(![device respondsToSelector:@selector(qcomSetGMEMEnabled:)]){uniformFailure(__LINE__);return false;}
     struct Restore {id<QcomBatchGMEMControl> value;~Restore(){[value qcomSetGMEMAutomatic];}} restore{gmem};
     NSError *error=nil;auto desc=[MTLRenderPipelineDescriptor new];
     desc.vertexFunction=[library newFunctionWithName:@"uniform_vertex"];desc.fragmentFunction=[library newFunctionWithName:@"uniform_fragment"];
     desc.colorAttachments[0].pixelFormat=MTLPixelFormatRGBA8Unorm;
     auto ordinary=[device newRenderPipelineStateWithDescriptor:desc error:&error];desc.rasterSampleCount=4;
     auto multisample=[device newRenderPipelineStateWithDescriptor:desc error:&error];
-    if(!ordinary || !multisample){fprintf(stderr,"Uniform graphics: %s\n",error.localizedDescription.UTF8String);return false;}
+    if(!ordinary || !multisample){fprintf(stderr,"Uniform graphics: %s\n",error.localizedDescription.UTF8String);{uniformFailure(__LINE__);return false;}}
     constexpr unsigned width=64,height=64,pitch=256;
     const unsigned guard=getpagesize(),bytes=guard*2+pitch*height;
     auto backing=[device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
@@ -159,15 +163,15 @@ static bool uniformGraphics(id<MTLDevice> device,id<MTLLibrary> library,id<MTLCo
     auto target=[backing newTextureWithDescriptor:td offset:guard bytesPerRow:pitch];
     td.textureType=MTLTextureType2DMultisample;td.sampleCount=4;td.storageMode=MTLStorageModePrivate;
     auto msaa=[device newTextureWithDescriptor:td];auto queue=[device newCommandQueue];
-    if(!backing.contents || !target || !msaa || !queue)return false;
+    if(!backing.contents || !target || !msaa || !queue){uniformFailure(__LINE__);return false;}
     uint64_t checked=0,selected=0,fallback=0;
     for(unsigned round=0;round<12;++round) {@autoreleasepool {
         const unsigned path=round&1,mode=(round/2)%3,offset=64+(round/6)*4;
         const uint32_t seed=0x6e73abcdu;
-        if(![control qcomSetUniformBuffersEnabled:path!=0] || ![gmem qcomSetGMEMEnabled:mode==1])return false;
-        auto input=[device newBufferWithLength:offset+128 options:MTLResourceStorageModeShared];if(!input.contents)return false;
+        if(![control qcomSetUniformBuffersEnabled:path!=0] || ![gmem qcomSetGMEMEnabled:mode==1]){uniformFailure(__LINE__);return false;}
+        auto input=[device newBufferWithLength:offset+128 options:MTLResourceStorageModeShared];if(!input.contents){uniformFailure(__LINE__);return false;}
         memset(input.contents,0xa5,input.length);memset(backing.contents,0xa5,bytes);
-        auto before=[control qcomUniformBufferStatistics];if(!before)return false;
+        auto before=[control qcomUniformBufferStatistics];if(!before){uniformFailure(__LINE__);return false;}
         const auto oldPasses=[gmem qcomGMEMPasses];
         auto commands=[queue commandBuffer];auto compute=[commands computeCommandEncoder];
         [compute setComputePipelineState:producer];[compute setBuffer:input offset:offset atIndex:0];[compute setBytes:&seed length:4 atIndex:1];
@@ -176,16 +180,18 @@ static bool uniformGraphics(id<MTLDevice> device,id<MTLLibrary> library,id<MTLCo
         color.texture=mode==2?msaa:target;color.loadAction=MTLLoadActionClear;
         color.storeAction=mode==2?MTLStoreActionMultisampleResolve:MTLStoreActionStore;
         if(mode==2)color.resolveTexture=target;color.clearColor=MTLClearColorMake(0,0,0,1);
-        auto render=[commands renderCommandEncoderWithDescriptor:pass];if(!render)return false;
+        auto render=[commands renderCommandEncoderWithDescriptor:pass];if(!render){uniformFailure(__LINE__);return false;}
         [render setRenderPipelineState:mode==2?multisample:ordinary];
         [render setVertexBuffer:input offset:offset atIndex:3];[render setFragmentBuffer:input offset:offset atIndex:3];
         [render drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];[render endEncoding];
-        if(!completed(commands))return false;
-        auto after=[control qcomUniformBufferStatistics];if(!after)return false;
+        if(!completed(commands)){uniformFailure(__LINE__);return false;}
+        auto after=[control qcomUniformBufferStatistics];if(!after){uniformFailure(__LINE__);return false;}
         const auto active=[after[@"bindings"] unsignedLongLongValue]-[before[@"bindings"] unsignedLongLongValue];
         const auto inactive=[after[@"fallbacks"] unsignedLongLongValue]-[before[@"fallbacks"] unsignedLongLongValue];
-        if(path?(active<3):(active || inactive<3))return false;
-        if(mode==1 && [gmem qcomGMEMPasses]<=oldPasses)return false;
+        printf("METAL_UNIFORM_GRAPHICS_ROUND round=%u path=%u mode=%u offset=%u selected=%llu fallback=%llu gmem_before=%llu gmem_after=%llu\n",
+            round,path,mode,offset,(unsigned long long)active,(unsigned long long)inactive,(unsigned long long)oldPasses,(unsigned long long)[gmem qcomGMEMPasses]);
+        if(path?(active<3):(active || inactive<3)){uniformFailure(__LINE__);return false;}
+        if(mode==1 && [gmem qcomGMEMPasses]<=oldPasses){uniformFailure(__LINE__);return false;}
         const auto *actual=static_cast<const uint8_t *>(backing.contents);
         for(unsigned i=0;i<bytes;++i) {
             uint8_t expected=0xa5;
@@ -194,11 +200,11 @@ static bool uniformGraphics(id<MTLDevice> device,id<MTLLibrary> library,id<MTLCo
                 const uint32_t value=(((x*17u+y*19u)&31u)*1664525u)^seed;
                 expected=channel==3?255:uint8_t(value>>(channel*8));
             }
-            if(actual[i]!=expected){fprintf(stderr,"Uniform graphics round=%u byte=%u got=%x expected=%x\n",round,i,actual[i],expected);return false;}
+            if(actual[i]!=expected){fprintf(stderr,"Uniform graphics round=%u byte=%u got=%x expected=%x\n",round,i,actual[i],expected);{uniformFailure(__LINE__);return false;}}
         }
         const auto *source=static_cast<const uint8_t *>(input.contents);
-        for(unsigned i=0;i<offset;++i)if(source[i]!=0xa5)return false;
-        for(unsigned i=0;i<32;++i)if(static_cast<const uint32_t *>(input.contents)[offset/4+i]!=((i*1664525u)^seed))return false;
+        for(unsigned i=0;i<offset;++i)if(source[i]!=0xa5){uniformFailure(__LINE__);return false;}
+        for(unsigned i=0;i<32;++i)if(static_cast<const uint32_t *>(input.contents)[offset/4+i]!=((i*1664525u)^seed)){uniformFailure(__LINE__);return false;}
         checked+=width*height;selected+=active;fallback+=inactive;
     }}
     printf("METAL_UNIFORM_GRAPHICS rounds=12 checked_pixels=%llu selected=%llu fallback=%llu bypass=4 gmem=4 msaa_resolve=4 gpu_producer=pass aligned_and_unaligned=pass guards=pass\n",
