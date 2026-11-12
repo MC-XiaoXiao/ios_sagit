@@ -146,6 +146,8 @@ uint64_t QcomGPU::blockers() const {
 }
 bool QcomGPU::publishHardwareState()
 {
+    UInt32 indexReuse=1;PE_parse_boot_argn("gpu-index-snapshot-reuse",&indexReuse,sizeof(indexReuse));
+    setProperty("GPUIndexSnapshotReuseVersion",indexReuse?1:0,32);
     int batch=1;PE_parse_boot_argn("gpu-native-batch",&batch,sizeof(batch));
     setProperty("IOGPUNativeShaderBatchVersion",batch?GPU::Native::BatchCommandVersion:0,32);
     int mixed=1;PE_parse_boot_argn("gpu-mixed-batch",&mixed,sizeof(mixed));

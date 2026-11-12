@@ -3,6 +3,7 @@
 #include <sys/proc.h>
 #include "QcomGPUNative.h"
 #include <GPUNativeCompletion.h>
+#include <GPUIndexSnapshots.h>
 #include "QcomGPUMapper.h"
 #include "AdrenoPipeline.h"
 #include "NativeTimeline.h"
@@ -1856,6 +1857,8 @@ IOReturn QcomGPU::submitNative(QcomGPUCommandQueue *queue, IOGPUDevice *device,
         GPU::Shader::Texture planes[QGPU_COLOR_TARGET_COUNT+2+2*QGPU_STAGE_TEXTURE_COUNT];
         GPU::MappingBounds::Plan mappingPlan;
         UInt32 resourceIDs[GPU::Native::Memory::ResourcesPerJob],indexOffsets[GPU::Native::MaxBatchCommands];
+        unsigned indexSlots[GPU::Native::MaxBatchCommands];
+        GPU::IndexSnapshots::Plan indexPlan;
         GPU::OperationActivity::ProgramDescriptions programDescriptions;
     };
     static_assert(sizeof(Adreno::PipelineEncoder)%alignof(EncodingBindings)==0,"aligned native encoding workspace");
@@ -2002,6 +2005,8 @@ IOReturn QcomGPU::submitNative(QcomGPUCommandQueue *queue, IOGPUDevice *device,
     // Compute-only batches need private flush timestamps and GPU progress too.
     UInt32 scratchBytes=renderPass || header.count>1 || fOperationActivity?GPU::PageBytes:0;
     auto &indexOffsets=encodingBindings.indexOffsets;memset(indexOffsets,0,sizeof(indexOffsets));UInt64 indexBytes=0;
+    auto &indexPlan=encodingBindings.indexPlan;
+    UInt32 indexReuse=1;PE_parse_boot_argn("gpu-index-snapshot-reuse",&indexReuse,sizeof(indexReuse));
     // A standalone builtin clear also needs a private color-flush cell.
     for(UInt32 i=0;!scratchBytes && i<header.count;++i)if(commands[i].opcode==GPU::ShaderDispatch) {
         const auto &d=*reinterpret_cast<const GPU::Shader::Dispatch *>(bytes+commands[i].offset);
@@ -2026,11 +2031,12 @@ IOReturn QcomGPU::submitNative(QcomGPUCommandQueue *queue, IOGPUDevice *device,
         if(storage.snapshots.bytes>fullScratchBytes)fullScratchBytes=storage.snapshots.bytes;
         framebuffer|=GPU::Shader::rasterProgram(*fragment,d.rasterSamples).framebufferMask!=0;
         if(d.indexSize) {
-            if(!GPU::Native::appendIndexSnapshot(d.indices.bytes,indexBytes,indexOffsets[i])) {
+            if(!indexPlan.reserve(d,indexReuse!=0,indexOffsets[i],encodingBindings.indexSlots[i])) {
                 result=kIOReturnNoResources;break;
             }
         }
     }
+    indexBytes=indexPlan.bytes;
     GPU::PrivateMemory::Request privateRequest;GPU::PrivateMemory::JobLayout privateStorage;
     uint32_t uniformStages=0;GPU::UniformBuffers::JobLayout uniformStorage;
     bool visibilityQueries=false;GPU::Visibility::Layout visibilityStorage;
@@ -2456,7 +2462,15 @@ IOReturn QcomGPU::submitNative(QcomGPUCommandQueue *queue, IOGPUDevice *device,
                 auto *indexCopy=static_cast<UInt8 *>(job.indices->bytes())+indexOffsets[i];
                 auto *cachedIndices=static_cast<UInt8 *>(const_cast<void *>(snapshot.indices->getBytesNoCopy()))+indexOffsets[i];
                 GPU::MetalTiming::Record indexTiming{};
-                const bool indexValid=snapshotIndices(indexBuffer,d,cachedIndices,indexCopy,elements,indexTiming);
+                // Hazard and alias checks above apply to every draw, including hits.
+                // Only this immutable command batch can share a frozen result.
+                const auto slot=encodingBindings.indexSlots[i];
+                const auto source=reinterpret_cast<uintptr_t>(indexBuffer);
+                const auto prepared=indexPlan.lookup(slot,source,elements);
+                bool indexValid=prepared==GPU::IndexSnapshots::Plan::Prepared;
+                if(prepared==GPU::IndexSnapshots::Plan::Missing)
+                    indexValid=snapshotIndices(indexBuffer,d,cachedIndices,indexCopy,elements,indexTiming) &&
+                        indexPlan.prepare(slot,source,elements);
                 const auto indexSnapshotEnd=mach_absolute_time();job.indexSnapshotTicks+=indexSnapshotEnd-indexSnapshotBegin;
                 if(fMetalTiming) {
                     indexTiming.stage=GPU::MetalTiming::KernelIndexSnapshot;
@@ -2681,6 +2695,10 @@ IOReturn QcomGPU::submitNative(QcomGPUCommandQueue *queue, IOGPUDevice *device,
     }
     trace.mark(GPU::Diagnostics::Encoding);
     job.encodingTicks=mach_absolute_time()-encodingBegin;
+    if(result==kIOReturnSuccess && indexPlan.count) {
+        setProperty("GPUIndexLastEncodedSnapshotReuseHits",indexPlan.reuses,64);
+        setProperty("GPUIndexLastEncodedSnapshotAvoidedBytes",indexPlan.avoidedBytes,64);
+    }
     // Cache preparation belongs immediately before dispatch,
     // after overlapping GPU users have retired. This also fixes the CPU-only
     // admission mode: encoding a second job must not clean an active writer.
