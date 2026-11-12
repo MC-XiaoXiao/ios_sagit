@@ -685,7 +685,7 @@ public:
              selector==GPU::Diagnostics::MetalConfigurationSelector || selector==GPU::MetalTiming::ReportSelector || selector==GPU::MetalTiming::CopySelector ||
              selector==GPU::MetalCapabilities::Selector || selector==GPU::Native::Dependencies::StatisticsSelector ||
              selector==GPU::UniformBuffers::PolicySelector || selector==GPU::UniformBuffers::StatisticsSelector ||
-             selector==GPU::MemoryPressure::Selector || selector==GPU::Purgeable::Selector || selector==GPU::Purgeable::PolicySelector) &&
+             selector==GPU::Native::Timing::Selector || selector==GPU::MemoryPressure::Selector || selector==GPU::Purgeable::Selector || selector==GPU::Purgeable::PolicySelector) &&
             (!device() || !QcomGPU::nativeShaderTask(device()->owningTask())))
             return kIOReturnNotPrivileged;
         if (selector < 6) ob = sizes[selector];
@@ -710,6 +710,7 @@ public:
             case GPU::Purgeable::PolicySelector: ni=2;break;
             case GPU::Purgeable::Selector: ib=sizeof(GPU::Purgeable::Request);ob=sizeof(GPU::Purgeable::Snapshot);break;
             case GPU::MemoryPressure::Selector: ib=sizeof(GPU::MemoryPressure::Request);ob=sizeof(GPU::MemoryPressure::Snapshot);break;
+            case GPU::Native::Timing::Selector: ni=3;ob=sizeof(GPU::Native::Timing::Sample);break;
             case GPU::UniformBuffers::PolicySelector: ni=2;break;
             case GPU::UniformBuffers::StatisticsSelector: ob=sizeof(GPU::UniformBuffers::Statistics);break;
             default: return kIOReturnUnsupported;
@@ -814,6 +815,16 @@ public:
         if(selector==GPU::MemoryPressure::Selector) {
             return fGPU->nativeMemoryPressure(this,*static_cast<const GPU::MemoryPressure::Request *>(a->structureInput),
                 *static_cast<GPU::MemoryPressure::Snapshot *>(a->structureOutput));
+        }
+        if(selector==GPU::Native::Timing::Selector) {
+            const auto id=a->scalarInput[0],token=a->scalarInput[2];bool owned=false;
+            for(auto queue:fQueues)owned|=queue && queue==id;
+            if(!owned || id>UINT32_MAX || !token)return kIOReturnBadArgument;
+            auto *object=device()->copyCommandQueue(UInt32(id));auto *queue=OSDynamicCast(QcomGPUCommandQueue,object);
+            auto &out=*static_cast<GPU::Native::Timing::Sample *>(a->structureOutput);
+            const GPU::Native::Dependencies::Reference reference{id,a->scalarInput[1],token};
+            const bool found=queue && queue->matchesIdentity(device(),reference) && queue->copyTiming(token,out);
+            if(object)object->release();return found?kIOReturnSuccess:kIOReturnNotFound;
         }
         if(selector==GPU::UniformBuffers::StatisticsSelector) {
             auto *version=OSDynamicCast(OSNumber,fGPU->getProperty("GPUMetalDiagnosticVersion"));
@@ -1365,6 +1376,7 @@ bool QcomGPU::completeNative(QcomGPUNativeSubmission *ticket,bool success)
     ticket->releaseDependencies(); // do not retain an unbounded chain of retired producer tickets
     if(success && valid) {
         ticket->queue->retireToken(ticket->endToken);
+        ticket->queue->recordTiming(ticket->timing);
         ++fNativeCompleted;if(ticket->compositor)++fCompositorCompleted;
         if(ticket->commandKinds&(GPU::Diagnostics::Transfer|GPU::Diagnostics::Compute|GPU::Diagnostics::Render))
             fLastResponsibleTasks=ticket->responsibleTasks;

@@ -183,6 +183,13 @@ kern_return_t NativeConnection::uniformBufferPolicy(bool enabled) {
     const uint64_t input[]={UniformBuffers::PolicyVersion,uint64_t(enabled)};
     return call(UniformBuffers::PolicySelector,input,2,nullptr,0,nullptr,0);
 }
+kern_return_t NativeConnection::retiredTiming(const Native::QueueData &queue,uint64_t token,Native::Timing::Sample &out) {
+    if(!queue.id || queue.id>UINT32_MAX || !queue.uniqueID || !token)return BadArgument;
+    const uint64_t input[]={queue.id,queue.uniqueID,token};Native::Timing::Sample value;
+    auto result=call(Native::Timing::Selector,input,3,nullptr,0,&value,sizeof(value));
+    if(!result && (value.version!=Native::Timing::Version || value.bytes!=sizeof(value) || value.token!=token))return Error;
+    if(!result)out=value;return result;
+}
 kern_return_t NativeConnection::uniformBufferStatistics(UniformBuffers::Statistics &out) {
     UniformBuffers::Statistics value;
     auto status=query(UniformBuffers::StatisticsSelector,&value,sizeof(value));

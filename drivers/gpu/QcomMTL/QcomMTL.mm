@@ -41,6 +41,8 @@
 #include <map>
 #include <set>
 #include <vector>
+#include <new>
+#include "MetalExecutionTiming.h"
 
 namespace {
 NSError *failure(NSString *message, NSInteger code = MTLCommandBufferErrorInternal) {
@@ -561,6 +563,10 @@ public:
     kern_return_t _completionError;
     uint64_t _token, _retiredToken;
     GPU::Native::CompletionWindow _completions;
+    MetalExecutionTiming::Interval *_timingOwners[GPU::MaxJobs];
+    uint64_t _timingTokens[GPU::MaxJobs];
+    mach_timebase_info_data_t _gpuTimebase;
+    BOOL _timingUnsupported;
     uint64_t _nativeProgress;
     BOOL _pollScheduled,_retryScheduled,_markerOnly;
     mach_port_t _completionPort;
@@ -598,6 +604,8 @@ public:
 - (void)pollNative:(BOOL)watchdog;
 - (void)notificationReady;
 - (void)failNative:(kern_return_t)status;
+- (void)recordTimingToken:(uint64_t)token;
+- (void)retireTimingTokens;
 - (kern_return_t)admitNative;
 - (kern_return_t)deferNativeForBuffer:(QcomMTLCommandBuffer *)buffer;
 - (kern_return_t)waitNative:(uint64_t)token buffer:(QcomMTLCommandBuffer *)buffer allQueues:(BOOL)all;
@@ -635,6 +643,7 @@ public:
     BOOL _presentationsSubmitted,_writesDrawable;
     BOOL _cleanupStarted,_cleanupFinished;
     uint64_t _completionToken,_timingIdentity;
+    MetalExecutionTiming::Interval *_gpuTiming;
     uint64_t _localEventDeadline;
     NSUInteger _nextOperation;
     NSData *_executionResponsibleTasks;
@@ -3960,6 +3969,7 @@ static bool makeBlitDispatch(const GPU::Blit::ComputePlan &plan,GPU::Shader::Dis
 }
 - (instancetype)initWithDevice:(QcomMTLDevice *)device capacity:(NSUInteger)capacity {
     if (!(self = [super init])) return nil;
+    (void)mach_timebase_info(&_gpuTimebase);
     _owner = device; _token = 1; _orderLock = [NSRecursiveLock new]; _pending = [NSMutableArray new];
     // IOGPUMetalCommandQueue starts at normal priority (1); callers such as
     // QuartzCore can explicitly request High without promoting every queue.
@@ -4022,6 +4032,7 @@ static bool makeBlitDispatch(const GPU::Blit::ComputePlan &plan,GPU::Shader::Dis
 }
 - (void)dealloc {
     if(_completionSource)dispatch_source_cancel(_completionSource);
+    for(auto *interval:_timingOwners)if(interval){interval->invalidate();interval->release();}
     [_owner->_transportLock lock];
     for(QcomMTLEventSignal *update in _eventUpdates)[update->event retireSignal:update->key status:kIOReturnAborted];
     [_eventUpdates removeAllObjects];
@@ -4230,6 +4241,9 @@ static bool makeBlitDispatch(const GPU::Blit::ComputePlan &plan,GPU::Shader::Dis
     if(!_completionError)_completionError=status?status:kIOReturnIOError;
     if(!_owner->_submissionError)_owner->_submissionError=_completionError;
     [_owner->_inlinePoolLock lock];_owner->_inlinePoolStopped=YES;[_owner->_inlinePoolLock unlock];
+    for(unsigned i=0;i<GPU::MaxJobs;++i)if(auto *interval=_timingOwners[i]) {
+        _timingOwners[i]=nullptr;_timingTokens[i]=0;interval->invalidate();interval->release();
+    }
     auto count=_completions.abort();
     if(count<=_owner->_nativeJobs)_owner->_nativeJobs-=count;
     else _owner->_nativeJobs=0;
@@ -4261,6 +4275,24 @@ static bool makeBlitDispatch(const GPU::Blit::ComputePlan &plan,GPU::Shader::Dis
     }
     [self pollNative:NO];
 }
+- (void)recordTimingToken:(uint64_t)token {
+    auto *interval=_executing?_executing->_gpuTiming:nullptr;if(!interval)return;
+    if(_timingUnsupported){interval->invalidate();return;}
+    for(unsigned i=0;i<GPU::MaxJobs;++i)if(!_timingOwners[i]) {
+        interval->retain();_timingOwners[i]=interval;_timingTokens[i]=token;return;
+    }
+    interval->invalidate(); // Profiling capacity never fails or retires GPU work.
+}
+- (void)retireTimingTokens {
+    for(unsigned i=0;i<GPU::MaxJobs;++i) {
+        auto *interval=_timingOwners[i];if(!interval || _timingTokens[i]>_completions.retired())continue;
+        GPU::Native::Timing::Sample sample;
+        const auto result=_owner->_connection.retiredTiming(_queue,_timingTokens[i],sample);
+        if(result==kIOReturnUnsupported)_timingUnsupported=YES;
+        if(result)interval->invalidate();else interval->append(sample,_gpuTimebase.numer,_gpuTimebase.denom);
+        _timingOwners[i]=nullptr;_timingTokens[i]=0;interval->release();
+    }
+}
 - (void)pollNative:(BOOL)watchdog {
     NSArray *wakeups=nil,*failedQueues=nil;
     [_owner->_transportLock lock];
@@ -4277,6 +4309,7 @@ static bool makeBlitDispatch(const GPU::Blit::ComputePlan &plan,GPU::Shader::Dis
         if(retired>_owner->_nativeJobs)status=kIOReturnIOError;
         else _owner->_nativeJobs-=retired;
         _retiredToken=_completions.retired();
+        if(!status)[self retireTimingTokens];
         for(NSUInteger i=_fenceUpdates.count;i;--i)
             if([_fenceUpdates[i-1] retireThrough:_retiredToken])[_fenceUpdates removeObjectAtIndex:i-1];
         for(NSUInteger i=_eventUpdates.count;i;--i) {
@@ -4359,6 +4392,7 @@ static bool makeBlitDispatch(const GPU::Blit::ComputePlan &plan,GPU::Shader::Dis
     status=connection.submit((uint32_t)_queue.id,_shmem.id,_token,endToken);
     if(uint32_t(status)==GPU::Native::AdmissionDeferredStatus)return status;
     if(!status && !_completions.admit(_token,endToken))status=kIOReturnIOError;
+    if(!status)[self recordTimingToken:endToken];
     _token+=2;
     if(status){[self failNative:status];[self armRetirement];return status;}
     if(_completions.pending()==1)_nativeProgress=nativeCompletionClock();
@@ -4501,6 +4535,7 @@ static bool makeBlitDispatch(const GPU::Blit::ComputePlan &plan,GPU::Shader::Dis
     status=connection.submit(uint32_t(_queue.id),_shmem.id,_token,endToken);
     if(uint32_t(status)==GPU::Native::AdmissionDeferredStatus)return status;
     if(!status && !_completions.admit(_token,endToken))status=kIOReturnIOError;
+    if(!status)[self recordTimingToken:endToken];
     _token+=2;
     if(status){[self failNative:status];[self armRetirement];return status;}
     if(_completions.pending()==1)_nativeProgress=nativeCompletionClock();
@@ -4536,6 +4571,7 @@ static bool makeBlitDispatch(const GPU::Blit::ComputePlan &plan,GPU::Shader::Dis
     if(!status && pass)__atomic_add_fetch(&_owner->_gmemPasses,1,__ATOMIC_RELAXED);
     if(uint32_t(status)==GPU::Native::AdmissionDeferredStatus)return status;
     if(!status && !_completions.admit(_token,endToken))status=kIOReturnIOError;
+    if(!status)[self recordTimingToken:endToken];
     _token+=2;
     if(status){[self failNative:status];[self armRetirement];return status;}
     if(_completions.pending()==1)_nativeProgress=nativeCompletionClock();
@@ -4549,11 +4585,13 @@ static bool makeBlitDispatch(const GPU::Blit::ComputePlan &plan,GPU::Shader::Dis
     if (!(self = [super init])) return nil;
     static uint64_t timingIdentity=1;
     if(queue->_owner->_metalTimingEnabled)_timingIdentity=__atomic_fetch_add(&timingIdentity,uint64_t(1),__ATOMIC_RELAXED);
+    _gpuTiming=new(std::nothrow) MetalExecutionTiming::Interval;
     _queue = queue;_retainedReferences=retained;_ownedResources=[NSMutableArray new]; _condition = [NSCondition new]; _operations = [NSMutableArray new];_presentations=[NSMutableArray new];
     _scheduledHandlers = [NSMutableArray new]; _completedHandlers = [NSMutableArray new]; _hasCapacity = YES;
     return self;
 }
 - (void)dealloc {
+    if(_gpuTiming)_gpuTiming->release();
     if (_hasCapacity) dispatch_semaphore_signal(_queue->_capacity);
     if (_status == MTLCommandBufferStatusEnqueued) [_queue abandon];
 }
@@ -4594,9 +4632,10 @@ static bool makeBlitDispatch(const GPU::Blit::ComputePlan &plan,GPU::Shader::Dis
 }
 - (MTLCommandBufferStatus)status { [_condition lock]; auto status = _status; [_condition unlock]; return status; }
 - (NSError *)error { [_condition lock]; NSError *error = _error; [_condition unlock]; return error; }
-// No calibrated hardware clock exists yet. Zero means timing is unavailable.
-- (CFTimeInterval)GPUStartTime { return 0; }
-- (CFTimeInterval)GPUEndTime { return 0; }
+// Publish only after native retirement and all of this buffer's owned samples.
+// Empty/error buffers and unavailable/unstable clocks retain the public zero.
+- (CFTimeInterval)GPUStartTime { return self.status==MTLCommandBufferStatusCompleted && _gpuTiming?_gpuTiming->seconds(false):0; }
+- (CFTimeInterval)GPUEndTime { return self.status==MTLCommandBufferStatusCompleted && _gpuTiming?_gpuTiming->seconds(true):0; }
 - (CFTimeInterval)kernelStartTime { return 0; }
 - (CFTimeInterval)kernelEndTime { return 0; }
 - (id<MTLLogContainer>)logs { return nil; }

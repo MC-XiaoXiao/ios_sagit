@@ -3,6 +3,7 @@
 #include <IOKitUser.h>
 #include <GPUUserProtocol.h>
 #include <GPUNativeProtocol.h>
+#include <GPUNativeTiming.h>
 #include <GPUNativeDependencies.h>
 #include <GPUNativeCompletion.h>
 #include <GPUJITProtocol.h>
@@ -62,6 +63,7 @@ public:
     kern_return_t metalTimingSnapshot(uint64_t &);
     kern_return_t reportMetalFailure(const Diagnostics::MetalFailure &);
     kern_return_t metalDiagnosticConfiguration(bool registryEnabled,uint64_t &version);
+    kern_return_t retiredTiming(const Native::QueueData &queue,uint64_t endToken,Native::Timing::Sample &);
     kern_return_t uniformBufferPolicy(bool enabled);
     kern_return_t uniformBufferStatistics(UniformBuffers::Statistics &);
     kern_return_t liveStatistics(uint32_t scope,Diagnostics::LiveSnapshot &);

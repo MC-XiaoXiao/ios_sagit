@@ -2,6 +2,7 @@
 #pragma once
 #include <IOKit/graphics/IOGPU.h>
 #include <GPUNativeProtocol.h>
+#include <GPUNativeTiming.h>
 #include <GPUSurfaceProtocol.h>
 #include <GPUNativeMemory.h>
 #include <GPUSurfaceAccess.h>
@@ -84,6 +85,7 @@ class QcomGPUCommandQueue : public IOGPUCommandQueue {
     UInt64 fRetiredToken = 0;
     GPU::Native::Dependencies::Identity fIdentity;
     GPU::Native::Dependencies::Statistics fDependencyStatistics;
+    GPU::Native::Timing::History fTimingHistory;
     UInt32 fPending = 0;
     UInt32 fPriority = 0;
     bool fNativeInitialized = false,fFaulted=false;
@@ -110,6 +112,8 @@ public:
     bool matchesIdentity(IOGPUDevice *owner,const GPU::Native::Dependencies::Reference &r) const {
         return owner==fOwner && !fFaulted && fIdentity.matches(r);
     }
+    __attribute__((noinline)) void recordTiming(const GPU::Native::Timing::Sample &s) {fTimingHistory.append(s);}
+    bool copyTiming(UInt64 token,GPU::Native::Timing::Sample &out) const {return !fFaulted && fTimingHistory.copy(token,out);}
     UInt64 retiredToken() const {return fRetiredToken;}
     void retireToken(UInt64 token) {if(token>fRetiredToken)fRetiredToken=token;}
     const GPU::Native::Dependencies::Statistics &dependencyStatistics() const {return fDependencyStatistics;}
@@ -144,6 +148,7 @@ public:
     bool compositor = false;
     UInt32 commandKinds=0;
     UInt64 endToken=0;
+    GPU::Native::Timing::Sample timing;
     QcomGPUNativeSubmission *dependencies[GPU::Native::Dependencies::MaxSources]{};
     UInt32 dependencyCount=0;
     bool dependencyBarrier=false;

@@ -840,6 +840,25 @@ bool QcomGPU::synchronizeJobBuffers(const Job &job,GPU::CacheMaintenance::Statis
     }
     return GPU::CacheMaintenance::synchronize(job.buffers,job.bufferCount,stats,stopOnFailure);
 }
+// Keep clock sampling off the Family retirement stack. These helpers hold
+// only clock words/references; the64-byte reply remains in the heap ticket.
+template<class Job,class Registers> __attribute__((noinline)) static void correlateNativeTiming(Job &job,Registers &registers) {
+    auto *native=job.native;
+    if(native) {
+        auto &sample=native->timing;sample.token=native->endToken;
+        if(job.sequence && job.hardwareDone && job.gpuBegin && job.gpuEnd>=job.gpuBegin) {
+            sample.epoch=job.execution.epoch;sample.begin=job.gpuBegin;sample.end=job.gpuEnd;
+            sample.cpuBefore=mach_absolute_time();
+            const auto hi=registers.read(0x4d3*4),lo=registers.read(0x4d2*4),after=registers.read(0x4d3*4);
+            sample.cpuAfter=mach_absolute_time();
+            if(hi==after)sample.gpuAnchor=lo|(uint64_t(after)<<32);
+        }
+    }
+ }
+template<class Job,class Engine> __attribute__((noinline)) static void captureNativeTiming(Job &job,Engine &engine) {
+    uint64_t begin=0,end=0;
+    if(engine.executionInterval(job.execution,begin,end)){job.gpuBegin=begin;job.gpuEnd=end;}
+}
 bool QcomGPU::finishJob(Job &job, bool success)
 {
     const auto retireBegin=job.retireStarted?job.retireStarted:mach_absolute_time();
@@ -1611,6 +1630,7 @@ void QcomGPU::retireJobs()
         auto &job=fJobs[(fJobHead+i)%GPU::MaxJobs];
         if(!job.sequence || job.hardwareDone || job.sequence>completed)continue;
         const bool jobNative=job.native!=nullptr,jobCompositor=jobNative && job.native->compositor;
+        if(!fExecutionProfile && job.execution.sequence && jobNative)captureNativeTiming(job,fEngine);
         if(fExecutionProfile && jobNative) {
             uint64_t begin=0,end=0;
             if(fEngine.executionInterval(job.execution,begin,end)) {
@@ -1647,6 +1667,7 @@ void QcomGPU::retireJobs()
         job.observed=observed;
         if(jobNative)sampleNative(GPU::Diagnostics::RunObserved,job.submitted,observed,jobCompositor);
         job.hardwareDone=true;
+        if(jobNative)correlateNativeTiming(job,fRegisters);
     }
     // Native queues have independent completion channels. Retire actual GPU
     // completions without holding a finished UI job behind an unrelated
