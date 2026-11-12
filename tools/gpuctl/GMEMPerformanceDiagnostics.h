@@ -99,19 +99,20 @@ fragment float4 gmem_bench_fragment(float4 p [[position]],float4 previous [[colo
                 fprintf(stderr,"GMEM benchmark command: %s\n",commands.error.localizedDescription.UTF8String);return 1;
             }
             if([control qcomGMEMPasses]-before!=(mode?1u:0u)) {fputs("GMEM benchmark requested path was not admitted\n",stderr);return 1;}
-            uint32_t binningSequence=0,binningBytes=0;
+            uint32_t binningSequence=0,binningSizeValue=0;
             if(mode==2) {
                 const auto data=IORegistryEntryCreateCFProperty(service,CFSTR("GPUVSCResultV1"),kCFAllocatorDefault,0);
                 GPU::RenderPass::BinningReport report{};
                 const bool valid=data && CFGetTypeID(data)==CFDataGetTypeID() && CFDataGetLength((CFDataRef)data)==sizeof(report);
                 if(valid)memcpy(&report,CFDataGetBytePtr((CFDataRef)data),sizeof(report));
                 if(data)CFRelease(data);
+                // Sanity ceiling on the raw size values; their units are not decoded here.
                 bool bounded=true;
                 for(auto bytes:report.words) {
-                    bounded&=bytes<=GPU::RenderPass::BinningStreamBytes-32;binningBytes+=bytes;
+                    bounded&=bytes<=GPU::RenderPass::BinningStreamBytes-32;binningSizeValue+=bytes;
                 }
                 if(!valid || report.pid!=uint32_t(getpid()) || !report.completed || report.control ||
-                    !report.progress || report.sequence<=lastBinningSequence || !bounded || !binningBytes) {
+                    !report.progress || report.sequence<=lastBinningSequence || !bounded || !binningSizeValue) {
                     fputs("GMEM benchmark lacks a fresh completed hardware VSC report\n",stderr);return 1;
                 }
                 lastBinningSequence=binningSequence=report.sequence;
@@ -132,7 +133,7 @@ fragment float4 gmem_bench_fragment(float4 p [[position]],float4 previous [[colo
                 auto &v=values[mode];v.encode.push_back(encodeMs);v.submitRetire.push_back(submitMs);v.gpuSpan.push_back(gpuMs);
                 if(encodeMs+submitMs>1000.0/60.0)++v.longFrames;
             }
-            printf("GMEM_BENCH_SAMPLE round=%u warmup=%u mode=%s encode_ms=%.6f submit_retire_ms=%.6f gpu_span_ms=%.6f vsc_sequence=%u vsc_bytes=%u full_bytes=%llu checked=exact\n",round,round<warmup,names[mode],encodeMs,submitMs,gpuMs,binningSequence,binningBytes,(unsigned long long)(length[0]+length[1]));fflush(stdout);
+            printf("GMEM_BENCH_SAMPLE round=%u warmup=%u mode=%s encode_ms=%.6f submit_retire_ms=%.6f gpu_span_ms=%.6f vsc_sequence=%u vsc_size_sum=%u full_bytes=%llu checked=exact\n",round,round<warmup,names[mode],encodeMs,submitMs,gpuMs,binningSequence,binningSizeValue,(unsigned long long)(length[0]+length[1]));fflush(stdout);
         }}
         auto quantile=[](std::vector<double> &samples,unsigned percentile) {
             std::sort(samples.begin(),samples.end());return samples[(samples.size()*percentile+99)/100-1];
