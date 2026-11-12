@@ -899,6 +899,39 @@ static bool visibleTableMatches(QcomMTLBuffer *,QcomMTLFunction *);
 @end
 
 namespace {
+static BOOL recordPlaneTransfer(QcomMTLCommandBuffer *buffer,const GPU::Plane::CopyPlan &plan,
+    QcomMTLBuffer *source,QcomMTLBuffer *destination,NSArray *owners) {
+    if(!buffer || !source || !destination || plan.snapshot || source.device!=buffer.device || destination.device!=buffer.device ||
+        plan.source.binding.resource!=source->_resource.id || plan.destination.binding.resource!=destination->_resource.id ||
+        !GPU::range(source->_resource.bytes,plan.source.binding.offset,plan.source.binding.bytes) ||
+        !GPU::range(destination->_resource.bytes,plan.destination.binding.offset,plan.destination.binding.bytes)) {
+        [buffer fail:failure(@"Invalid physical plane dispatch binding",MTLCommandBufferErrorInvalidResource)];return NO;
+    }
+    const auto &p=plan.parameters;char name[64];
+    if(p.flags>3) {[buffer fail:failure(@"Invalid plane copy direction",MTLCommandBufferErrorInvalidResource)];return NO;}
+    if(!p.flags)snprintf(name,sizeof(name),"plane_copy_linear");
+    else snprintf(name,sizeof(name),"plane_copy_%s_%u",p.flags==1?"to_linear":p.flags==2?"from_linear":"tiled",p.cpp);
+    const GPU::Shader::Program *program=nullptr;
+    for(const auto &candidate:GPUPrograms::Programs)if(!strcmp(candidate.name,name)){program=&candidate;break;}
+    if(!program) {[buffer fail:failure(@"Missing physical plane copy program")];return NO;}
+    auto parameters=[buffer newInlineSnapshot:&p length:sizeof(p)];
+    if(!parameters) {[buffer fail:failure(@"Plane copy parameters allocation failed",MTLCommandBufferErrorOutOfMemory)];return NO;}
+    GPU::Shader::Dispatch dispatch{};dispatch.registry=GPUPrograms::Registry;dispatch.version=GPU::Shader::Version;dispatch.program=program->id;
+    if(!GPU::Plane::copyLaunch(p.threads,dispatch.groups[0],dispatch.local[0])) {
+        [buffer fail:failure(@"Invalid physical plane launch geometry",MTLCommandBufferErrorInvalidResource)];return NO;
+    }
+    dispatch.groups[1]=dispatch.groups[2]=dispatch.local[1]=dispatch.local[2]=1;
+    dispatch.buffers[0]=plan.source.binding;dispatch.buffers[1]=plan.destination.binding;
+    dispatch.buffers[2]={parameters->_resource.id,uint32_t(parameters->_nativeOffset),sizeof(p),0};
+    uint64_t elements=0;unsigned dimensions=0;
+    if(!GPU::Shader::dispatchFootprint(dispatch,*program,elements,dimensions)) {
+        [buffer fail:failure(@"Invalid physical plane copy dispatch",MTLCommandBufferErrorInvalidResource)];return NO;
+    }
+    auto operation=[QcomMTLOperation new];operation.shaderOpcode=GPU::ShaderDispatch;
+    operation.shaderPayload=[NSData dataWithBytes:&dispatch length:sizeof(dispatch)];
+    operation.resources=[owners arrayByAddingObjectsFromArray:@[source,destination,parameters]];
+    [buffer record:operation];return YES;
+}
 uint64_t retiredStorageBytes(NSArray<QcomMTLOperation *> *operations,NSArray *owned,NSArray<QcomMTLPresentation *> *presentations) {
     // Charge each native backing once, including a heap's whole root, and
     // command payloads/reference storage. Borrowed bindings must stay weak;
@@ -5726,14 +5759,6 @@ void resourceBarrier(QcomMTLCommandBuffer *buffer,const id<MTLResource> resource
     if(d.renderTargetWidth>_width || d.renderTargetHeight>_height)return reject(@"render-extent");
     if(d.renderTargetWidth)_width=d.renderTargetWidth;
     if(d.renderTargetHeight)_height=d.renderTargetHeight;
-    // Raw plane clears initialize owned physical storage, whose RB address
-    // permutation is not a linear subrectangle. Reject constrained plane
-    // clears before recording any operation until a layout-safe path exists.
-    if((_depth.get() && d.depthAttachment.loadAction==MTLLoadActionClear &&
-        (_width!=_attachments[QGPU_COLOR_TARGET_COUNT].width || _height!=_attachments[QGPU_COLOR_TARGET_COUNT].height)) ||
-       (_stencil.get() && d.stencilAttachment.loadAction==MTLLoadActionClear &&
-        (_width!=_attachments[QGPU_COLOR_TARGET_COUNT+1].width || _height!=_attachments[QGPU_COLOR_TARGET_COUNT+1].height)))
-        return reject(@"depth-stencil-clear-extent");
     if(d.depthAttachment.depthResolveFilter>MTLMultisampleDepthResolveFilterMax ||
         d.stencilAttachment.stencilResolveFilter>MTLMultisampleStencilResolveFilterDepthResolvedSample)return reject(@"resolve-filter");
     for(unsigned i=0;i<2;++i)if(_resolveTargets[QGPU_COLOR_TARGET_COUNT+i].get()) {
@@ -5838,7 +5863,29 @@ void resourceBarrier(QcomMTLCommandBuffer *buffer,const id<MTLResource> resource
             clear.shaderPayload=[NSData dataWithBytes:&draw length:sizeof(draw)];
             clear.resources=@[planes[i],clearPacket];[_buffer record:clear];continue;
         }
-        auto texture=planes[i];auto plane=_attachments[i];QcomMTLOperation *clear=[QcomMTLOperation new];
+        auto texture=planes[i];auto plane=_attachments[i];
+        if(i>=QGPU_COLOR_TARGET_COUNT && (_width!=plane.width || _height!=plane.height)) {
+            uint32_t bytes=0;
+            if(!GPU::Plane::clearBytes(plane,_width,_height,bytes))return reject(@"plane-clear-layout");
+            auto temporary=(QcomMTLBuffer *)[self.device newBufferWithLength:bytes options:MTLResourceStorageModePrivate];
+            if(!temporary)return reject(@"plane-clear-storage");
+            [_buffer retainInternalResource:temporary];
+            GPU::Plane::CopyPlan copy;GPU::Blit::ComputePlan fillPlan;
+            if(!GPU::Plane::clearCopy(plane,_width,_height,temporary->_resource.id,temporary->_nativeOffset,temporary->_resource.bytes,copy) ||
+                !GPU::Blit::fillRowsPlan(temporary->_nativeOffset,bytes,bytes,1,clearValues[i],fillPlan))return reject(@"plane-clear-plan");
+            GPU::Shader::Dispatch fill{};
+            if(!makeBlitDispatch(fillPlan,fill))return reject(@"plane-clear-fill");
+            auto parameters=[_buffer newInlineSnapshot:fillPlan.parameters length:sizeof(fillPlan.parameters)];
+            if(!parameters)return reject(@"plane-clear-parameters");
+            fill.buffers[0]={temporary->_resource.id,fillPlan.destinationOffset,fillPlan.destinationBytes,0};
+            fill.buffers[1]={parameters->_resource.id,uint32_t(parameters->_nativeOffset),sizeof(fillPlan.parameters),0};
+            auto initialize=[QcomMTLOperation new];initialize.shaderOpcode=GPU::ShaderDispatch;initialize.immutableFill=YES;
+            initialize.shaderPayload=[NSData dataWithBytes:&fill length:sizeof(fill)];initialize.resources=@[temporary,parameters];
+            [_buffer record:initialize];
+            if(!recordPlaneTransfer(_buffer,copy,temporary,texture->_backing,@[texture]))return reject(@"plane-clear-copy");
+            continue;
+        }
+        QcomMTLOperation *clear=[QcomMTLOperation new];
         clear.destination=texture->_backing;clear.destinationOffset=plane.offset;
         clear.bytes=_width*GPU::Shader::formatBytes(plane.format)*GPU::Shader::textureSamples(plane);
         clear.rows=_height;clear.destinationStride=plane.pitch;
@@ -6555,30 +6602,7 @@ void resourceBarrier(QcomMTLCommandBuffer *buffer,const id<MTLResource> resource
         return [self copyPlane:&read source:source destination:temporary owners:owners] &&
             [self copyPlane:&write source:temporary destination:destination owners:owners];
     }
-    const auto &p=plan->parameters;char name[64];
-    if(p.flags>3) {[_buffer fail:failure(@"Invalid plane copy direction",MTLCommandBufferErrorInvalidResource)];return NO;}
-    if(!p.flags)snprintf(name,sizeof(name),"plane_copy_linear");
-    else snprintf(name,sizeof(name),"plane_copy_%s_%u",p.flags==1?"to_linear":p.flags==2?"from_linear":"tiled",p.cpp);
-    const GPU::Shader::Program *program=nullptr;
-    for(const auto &candidate:GPUPrograms::Programs)if(!strcmp(candidate.name,name)){program=&candidate;break;}
-    if(!program) {[_buffer fail:failure(@"Missing physical plane copy program")];return NO;}
-    auto parameters=[_buffer newInlineSnapshot:&p length:sizeof(p)];
-    if(!parameters) {[_buffer fail:failure(@"Plane copy parameters allocation failed",MTLCommandBufferErrorOutOfMemory)];return NO;}
-    GPU::Shader::Dispatch dispatch{};dispatch.registry=GPUPrograms::Registry;dispatch.version=GPU::Shader::Version;dispatch.program=program->id;
-    if(!GPU::Plane::copyLaunch(p.threads,dispatch.groups[0],dispatch.local[0])) {
-        [_buffer fail:failure(@"Invalid physical plane launch geometry",MTLCommandBufferErrorInvalidResource)];return NO;
-    }
-    dispatch.groups[1]=dispatch.groups[2]=dispatch.local[1]=dispatch.local[2]=1;
-    dispatch.buffers[0]=plan->source.binding;dispatch.buffers[1]=plan->destination.binding;
-    dispatch.buffers[2]={parameters->_resource.id,uint32_t(parameters->_nativeOffset),sizeof(p),0};
-    uint64_t elements=0;unsigned dimensions=0;
-    if(!GPU::Shader::dispatchFootprint(dispatch,*program,elements,dimensions)) {
-        [_buffer fail:failure(@"Invalid physical plane copy dispatch",MTLCommandBufferErrorInvalidResource)];return NO;
-    }
-    auto operation=[QcomMTLOperation new];operation.shaderOpcode=GPU::ShaderDispatch;
-    operation.shaderPayload=[NSData dataWithBytes:&dispatch length:sizeof(dispatch)];
-    operation.resources=[owners arrayByAddingObjectsFromArray:@[source,destination,parameters]];
-    [_buffer record:operation];return YES;
+    return recordPlaneTransfer(_buffer,*plan,source,destination,owners);
 }
 - (void)copyFromTexture:(id<MTLTexture>)source sourceSlice:(NSUInteger)slice sourceLevel:(NSUInteger)level
     sourceOrigin:(MTLOrigin)origin sourceSize:(MTLSize)size toBuffer:(id<MTLBuffer>)destination

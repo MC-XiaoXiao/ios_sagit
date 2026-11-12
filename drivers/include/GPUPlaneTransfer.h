@@ -89,6 +89,23 @@ inline bool fromBuffer(uint32_t resource,uint64_t offset,uint64_t resourceBytes,
         bufferEndpoint(resource,offset,resourceBytes,pitch,width,height,to.cpp,from) &&
         copyPlan(from,to,uint32_t(width),uint32_t(height),out);
 }
+// A constrained clear fills a bounded linear GPU temporary, then uses the
+// same word-owned conversion as an upload. No CPU pixel contents are needed.
+inline bool clearBytes(const Shader::Texture &destination,uint64_t width,uint64_t height,uint32_t &bytes) {
+    bytes=0;Endpoint target;
+    if(!textureEndpoint(destination,0,0,width,height,target))return false;
+    const uint64_t total=width*height*target.cpp;
+    if(total>MaxBufferBytes)return false;
+    bytes=uint32_t((total+3)&~uint64_t(3));return true;
+}
+inline bool clearCopy(const Shader::Texture &destination,uint64_t width,uint64_t height,
+    uint32_t temporary,uint64_t offset,uint64_t resourceBytes,CopyPlan &out) {
+    out={};uint32_t bytes=0;
+    if(!temporary || temporary==destination.resource || !clearBytes(destination,width,height,bytes) ||
+        (offset&3) || !range(resourceBytes,offset,bytes))return false;
+    return fromBuffer(temporary,offset,resourceBytes,width*Shader::formatBytes(destination.format)*Shader::textureSamples(destination),
+        destination,0,0,width,height,out) && !out.snapshot;
+}
 inline bool between(const Shader::Texture &source,uint64_t sourceX,uint64_t sourceY,
     const Shader::Texture &destination,uint64_t destinationX,uint64_t destinationY,uint64_t width,uint64_t height,CopyPlan &out) {
     out={};Endpoint from,to;
