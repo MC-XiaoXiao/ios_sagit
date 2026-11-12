@@ -70,12 +70,16 @@ fragment float4 uniform_fragment(float4 p [[position]],constant uint *t [[buffer
         memset(input.contents,0xa5,input.length);memset(output.contents,0xa5,outputBytes);
         auto before=[control qcomUniformBufferStatistics];if(!before){uniformFailure(__LINE__);return 1;}
         auto commands=[queue commandBuffer];auto encode=[commands computeCommandEncoder];if(!encode){uniformFailure(__LINE__);return 1;}
-        [encode setComputePipelineState:producer];[encode setBuffer:input offset:offset atIndex:0];
-        [encode setBytes:&seed length:4 atIndex:1];
-        [encode dispatchThreads:MTLSizeMake(32,1,1) threadsPerThreadgroup:MTLSizeMake(32,1,1)];
-        // Same command buffer: the consumer's promoted source is still old
-        // on the CPU while encoding. Only GPU ordering can supply this data.
-        [encode memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        // A uint producer needs at least one whole output word. A2-byte
+        // source has no legal producer store; its consumer must still return
+        // zero for every full-word read and preserve both untouched bytes.
+        if(bytes>=sizeof(uint32_t)) {
+            [encode setComputePipelineState:producer];[encode setBuffer:input offset:offset atIndex:0];
+            [encode setBytes:&seed length:4 atIndex:1];
+            [encode dispatchThreads:MTLSizeMake(32,1,1) threadsPerThreadgroup:MTLSizeMake(32,1,1)];
+            // The source is still old on the CPU while encoding this consumer.
+            [encode memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        }
         [encode setComputePipelineState:consumer];[encode setBuffer:output offset:guard atIndex:0];
         [encode setBuffer:nil offset:0 atIndex:1];[encode setBuffer:input offset:offset atIndex:3];
         [encode dispatchThreads:MTLSizeMake(words,1,1) threadsPerThreadgroup:MTLSizeMake(64,1,1)];
@@ -139,7 +143,7 @@ fragment float4 uniform_fragment(float4 p [[position]],constant uint *t [[buffer
         printf("METAL_UNIFORM_AB path=%s samples=%lu gpu_us_p50=%.3f gpu_us_p95=%.3f gpu_us_p99=%.3f workload=producer_plus_consumer\n",
             path?"ubo":"ssbo",(unsigned long)values.size(),percentile(50),percentile(95),percentile(99));
     }
-    printf("METAL_UNIFORM_BUFFERS rounds=24 checked_words=%llu selected=%llu fallback=%llu ranges=%llu staged_bytes=%llu gpu_producer=pass short_and_unaligned=pass physical_alias_fallback=2 distinct_imports=pass guards=pass scope=owned-device-connection\n",
+    printf("METAL_UNIFORM_BUFFERS rounds=24 checked_words=%llu selected=%llu fallback=%llu ranges=%llu staged_bytes=%llu gpu_producer=pass short_and_unaligned=pass empty_word_source=pass physical_alias_fallback=2 distinct_imports=pass guards=pass scope=owned-device-connection\n",
         (unsigned long long)checked,(unsigned long long)totalSelected,(unsigned long long)totalFallback,
         (unsigned long long)totalRanges,(unsigned long long)totalStaged);
     return uniformGraphics(device,library,producer)?0:1;
