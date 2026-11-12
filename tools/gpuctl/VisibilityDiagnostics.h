@@ -13,12 +13,16 @@ vertex float4 visibility_vertex(uint i [[vertex_id]],constant float &depth [[buf
     float x=i==1?3.0:-1.0;float y=i==2?3.0:-1.0;return float4(x,y,depth,1.0);
 }
 fragment float4 visibility_fragment() {return float4(1.0,0.0,0.0,1.0);}
+kernel void visibility_consume(device const uint *source [[buffer(0)]],device uint *destination [[buffer(1)]],uint i [[thread_position_in_grid]]) {
+    destination[i]=source[i]^(0x51700000u+i*0x010101u);
+}
 )MSL";
     auto library=[device newLibraryWithSource:source options:nil error:&error];auto queue=[device newCommandQueue];
+    auto consume=[device newComputePipelineStateWithFunction:[library newFunctionWithName:@"visibility_consume"] error:&error];
     const float visible=0.25f,hidden=0.75f;
     auto front=[device newBufferWithBytes:&visible length:4 options:MTLResourceStorageModeShared];
     auto back=[device newBufferWithBytes:&hidden length:4 options:MTLResourceStorageModeShared];
-    if(!library || !queue || !front || !back){fprintf(stderr,"Visibility setup: %s\n",error.localizedDescription.UTF8String);return 1;}
+    if(!library || !queue || !consume || !front || !back){fprintf(stderr,"Visibility setup: %s\n",error.localizedDescription.UTF8String);return 1;}
     constexpr unsigned width=32,height=32,pitch=width*4,queries=8;
     const unsigned guard=getpagesize();unsigned cases=0;
     for(unsigned samples:{1u,2u,4u})for(unsigned borrowed:{0u,1u}) {@autoreleasepool {
@@ -43,10 +47,15 @@ fragment float4 visibility_fragment() {return float4(1.0,0.0,0.0,1.0);}
         td.pixelFormat=MTLPixelFormatDepth32Float;auto depth=[device newTextureWithDescriptor:td];
         td.pixelFormat=MTLPixelFormatStencil8;auto stencil=[device newTextureWithDescriptor:td];
         auto results=[device newBufferWithLength:guard*2+128 options:MTLResourceStorageModeShared];
-        if(!pipeline || !passState || !rejectStencil || !target || !msaa || !depth || !stencil || !results.contents || !pixels.contents) {
+        auto consumers=[device newBufferWithLength:guard*2+queries*16 options:MTLResourceStorageModeShared];
+        if(!consumers.contents || !pipeline || !passState || !rejectStencil || !target || !msaa || !depth || !stencil || !results.contents || !pixels.contents) {
             fprintf(stderr,"Visibility configuration samples=%u: %s\n",samples,error.localizedDescription.UTF8String);return 1;
         }
-        memset(results.contents,0xa5,results.length);memset(pixels.contents,0xa5,pixels.length);
+        // Unretained command buffers require the test itself to keep every
+        // borrowed resource alive through completion, including under ARC -O2.
+        NSArray * __attribute__((objc_precise_lifetime)) liveResources=@[pipeline,passState,rejectStencil,
+            pixels,target,msaa,depth,stencil,results,consumers,front,back,consume,queue];
+        memset(results.contents,0xa5,results.length);memset(pixels.contents,0xa5,pixels.length);memset(consumers.contents,0xa5,consumers.length);
         auto pass=[MTLRenderPassDescriptor renderPassDescriptor];pass.visibilityResultBuffer=results;
         pass.colorAttachments[0].texture=msaa;pass.colorAttachments[0].loadAction=MTLLoadActionClear;
         pass.colorAttachments[0].clearColor=MTLClearColorMake(0,0,1,1);
@@ -71,8 +80,30 @@ fragment float4 visibility_fragment() {return float4(1.0,0.0,0.0,1.0);}
         [encoder setVisibilityResultMode:MTLVisibilityResultModeDisabled offset:0];
         [encoder setDepthStencilState:passState];[encoder setVertexBuffer:front offset:0 atIndex:0];
         [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];[encoder endEncoding];
-        [commands commit];[commands waitUntilCompleted];
-        if(commands.status!=MTLCommandBufferStatusCompleted){fprintf(stderr,"Visibility execution: %s\n",commands.error.localizedDescription.UTF8String);return 1;}
+        // Neither consumer uses a CPU readback or a host wait on the query.
+        // First consume after raster in this command buffer, then from the next
+        // buffer on the same queue. All borrowed resources remain live here.
+        auto encodeConsumer=[&](id<MTLCommandBuffer> buffer,NSUInteger outputOffset)->bool {
+            auto compute=[buffer computeCommandEncoder];if(!compute)return false;
+            [compute setComputePipelineState:consume];
+            [compute setBuffer:results offset:guard+8 atIndex:0];
+            [compute setBuffer:consumers offset:outputOffset atIndex:1];
+            [compute dispatchThreadgroups:MTLSizeMake(queries*2,1,1) threadsPerThreadgroup:MTLSizeMake(1,1,1)];
+            [compute endEncoding];return true;
+        };
+        if(!encodeConsumer(commands,guard))return 1;
+        auto next=borrowed?[queue commandBufferWithUnretainedReferences]:[queue commandBuffer];
+        if(!next || !encodeConsumer(next,guard+queries*8))return 1;
+        [commands commit];[next commit];[next waitUntilCompleted];
+        if(commands.status!=MTLCommandBufferStatusCompleted || next.status!=MTLCommandBufferStatusCompleted){fprintf(stderr,"Visibility execution: %s / %s\n",commands.error.localizedDescription.UTF8String,next.error.localizedDescription.UTF8String);return 1;}
+        const auto *inputWords=reinterpret_cast<const uint32_t *>(static_cast<const uint8_t *>(results.contents)+guard+8);
+        const auto *consumed=reinterpret_cast<const uint32_t *>(static_cast<const uint8_t *>(consumers.contents)+guard);
+        for(unsigned bank=0;bank<2;++bank)for(unsigned i=0;i<queries*2;++i) {
+            const auto expected=inputWords[i]^(0x51700000u+i*0x010101u);
+            if(consumed[bank*queries*2+i]!=expected){fprintf(stderr,"Visibility GPU consumer mismatch samples=%u borrowed=%u bank=%u word=%u actual=%x expected=%x\n",samples,borrowed,bank,i,consumed[bank*queries*2+i],expected);return 1;}
+        }
+        const auto *c=static_cast<const uint8_t *>(consumers.contents);
+        for(NSUInteger i=0;i<consumers.length;++i)if((i<guard || i>=guard+queries*16) && c[i]!=0xa5)return 1;
         auto values=reinterpret_cast<const uint64_t *>(static_cast<const uint8_t *>(results.contents)+guard+8);
         const uint64_t area=width*height*samples;
         const uint64_t expected[]={area,0,area*2,1,0,0,0,area};
@@ -86,8 +117,9 @@ fragment float4 visibility_fragment() {return float4(1.0,0.0,0.0,1.0);}
             const uint8_t expected=i<guard || i>=guard+pitch*height?0xa5:((i-guard)%4==0 || (i-guard)%4==3?255:0);
             if(p[i]!=expected)return 1;
         }
+        (void)liveResources;
         ++cases;
     }}
-    printf("METAL_VISIBILITY cases=%u samples=1,2,4 queries_per_case=%u depth_stencil=pass multi_draw=pass no_draw=pass disabled=pass unretained_live=pass result_color_guards=pass\n",cases,queries);
+    printf("METAL_VISIBILITY cases=%u samples=1,2,4 queries_per_case=%u depth_stencil=pass multi_draw=pass no_draw=pass disabled=pass unretained_live=pass result_color_guards=pass gpu_consumers=same-and-next-command-buffer consumer_guards=pass\n",cases,queries);
     return 0;
 }
