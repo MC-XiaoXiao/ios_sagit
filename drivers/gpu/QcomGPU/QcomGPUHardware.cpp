@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause
 #include <GPUJobRing.h>
+#include <GPUVSCFault.h>
 #include "QcomGPU.h"
 #include "QcomGPUMapper.h"
 #include "QcomGPUPlatform.h"
@@ -1081,6 +1082,26 @@ bool QcomGPU::finishJob(Job &job, bool success)
     OSSafeReleaseNULL(operationProfile);
     return coherent;
 }
+template<class Device,class Job> __attribute__((noinline,minsize)) static void captureVSCFaultStreams(Device &device,const Job &job) {
+    UInt32 captureVSCFaults=0;PE_parse_boot_argn("gpu-vsc-faults",&captureVSCFaults,sizeof(captureVSCFaults));
+    if(captureVSCFaults!=1 || !job.commandList || !job.commandBuffers || !job.scratch || !job.scratch->bytes() ||
+        job.commandList->getLength()!=sizeof(Adreno::IndirectBuffer))return;
+    const auto &root=*static_cast<const Adreno::IndirectBuffer *>(job.commandList->getBytesNoCopy());
+    for(unsigned i=0;i<job.commandBuffers->getCount();++i) {
+        auto *buffer=OSDynamicCast(QcomGPUBuffer,job.commandBuffers->getObject(i));
+        if(!buffer || buffer->address!=root.address || !buffer->bytes() || !root.words || root.words>buffer->length/4)continue;
+        auto *data=OSData::withCapacity(sizeof(GPU::VSCFault::Snapshot));
+        if(!data || !data->appendBytes(nullptr,sizeof(GPU::VSCFault::Snapshot))) {if(data)data->release();return;}
+        auto &snapshot=*static_cast<GPU::VSCFault::Snapshot *>(const_cast<void *>(data->getBytesNoCopy()));
+        __asm__ volatile("dmb oshld" ::: "memory");
+        if(GPU::VSCFault::extract(static_cast<const UInt32 *>(buffer->bytes()),root.words,root.address,
+            static_cast<const UInt8 *>(job.scratch->bytes()),job.scratch->length,job.scratch->address,snapshot)) {
+            snapshot.flags|=GPU::VSCFault::AfterHalt;snapshot.pid=job.diagnosticPID;snapshot.sequence=job.sequence;
+            device.setProperty("GPUFaultVSCStreamsV1",data);
+        }
+        data->release();return;
+    }
+}
 bool QcomGPU::stopHardware()
 {
     if (fInterrupt) fInterrupt->disable();
@@ -1109,6 +1130,11 @@ bool QcomGPU::stopHardware()
     while (fJobCount) {
         unsigned index = fJobHead;
         fJobHead = (fJobHead + 1) % GPU::MaxJobs; --fJobCount;
+        // CP/AXI halt and private-AS retirement were proved above. Capture
+        // bounded visibility bytes from the kernel-only NC scratch before
+        // finishJob can release it. This path never executes another GPU job.
+        if(fState==GPU::Faulted && fJobs[index].sequence && fJobs[index].gmemTiles)
+            captureVSCFaultStreams(*this,fJobs[index]);
         if(!finishJob(fJobs[index], false)) {if(fQuarantined)return false;coherent=false;}
     }
     fActiveJob=GPU::MaxJobs;

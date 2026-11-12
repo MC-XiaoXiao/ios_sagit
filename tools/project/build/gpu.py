@@ -18,7 +18,7 @@ def build_gpu_client():
                                       'IODataQueueDataAvailable', 'IODataQueueDequeue',
                                       'IOConnectSetNotificationPort', 'IODataQueueAllocateNotificationPort'],
                        headers=['gpuctl/GPUConnection.h', 'gpuctl/CPUStatus.h', 'include/IOKitUser.h'],
-                       protocol=['PowerUserProtocol.h', 'ClockControllerProtocol.h', 'GPUUserProtocol.h', 'GPUNativeProtocol.h', 'GPUNativeDependencies.h', 'GPURenderPass.h', 'GPUMetalCapabilities.h', 'GPUNativeCompletion.h', 'GPUNativeMemory.h', 'GPUDiagnostics.h', 'GPUHardwarePhases.h', 'GPUMappingBounds.h', 'GPUJobActivity.h', 'GPUOperationActivity.h', 'GPUShaderCounters.h', 'GPUSurfaceProtocol.h', 'GPUShaderInterface.h', 'GPUShaderProtocol.h', 'GPUPrivateMemory.h', 'GPUAuxConstants.h', 'GPUUniformBuffers.h', 'GPUJITProtocol.h'],
+                       protocol=['PowerUserProtocol.h', 'ClockControllerProtocol.h', 'GPUUserProtocol.h', 'GPUNativeProtocol.h', 'GPUNativeDependencies.h', 'GPURenderPass.h', 'GPUMetalCapabilities.h', 'GPUNativeCompletion.h', 'GPUNativeMemory.h', 'GPUDiagnostics.h', 'GPUHardwarePhases.h', 'GPUMappingBounds.h', 'GPUJobActivity.h', 'GPUOperationActivity.h', 'GPUShaderCounters.h', 'GPUVSCFault.h', 'GPUSurfaceProtocol.h', 'GPUShaderInterface.h', 'GPUShaderProtocol.h', 'GPUPrivateMemory.h', 'GPUAuxConstants.h', 'GPUUniformBuffers.h', 'GPUJITProtocol.h'],
                        adhoc_sign=True,
                        entitlements={'org.darwin.development.gpu-control':True,
                                      'com.apple.security.iokit-user-client-class':

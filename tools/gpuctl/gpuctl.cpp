@@ -8,6 +8,7 @@
 #include <GPUJobActivity.h>
 #include <GPUOperationActivity.h>
 #include <GPUShaderCounters.h>
+#include <GPUVSCFault.h>
 #include <GPUNativeMemory.h>
 #include <stdio.h>
 #include <string.h>
@@ -52,23 +53,24 @@ static int shellInfo()
     if(library)dlclose(library);return bytes==sizeof(info)?0:1;
 }
 
-static void faultSnapshot(CFTypeRef value)
+static void faultSnapshot(CFTypeRef value,const char *label="HLSQ")
 {
+    static_assert(sizeof(GPU::VSCFault::Snapshot)<=8192,"VSC snapshot fits the diagnostic output bound");
     if(CFGetTypeID(value)!=CFDataGetTypeID())return;
     const auto count=CFDataGetLength(static_cast<CFDataRef>(value));
     const auto *bytes=CFDataGetBytePtr(static_cast<CFDataRef>(value));
     if(count<=0 || count>8192 || (count&3))return;
     uint32_t hash=2166136261u;
     for(CFIndex i=0;i<count;++i)hash=(hash^bytes[i])*16777619u;
-    printf("GPU_HLSQ_BEGIN bytes=%ld fnv=%08x\n",static_cast<long>(count),hash);
+    printf("GPU_%s_BEGIN bytes=%ld fnv=%08x\n",label,static_cast<long>(count),hash);
     for(CFIndex i=0;i<count;i+=32) {
-        printf("GPU_HLSQ_DATA offset=%ld words=",static_cast<long>(i/4));
+        printf("GPU_%s_DATA offset=%ld words=",label,static_cast<long>(i/4));
         for(CFIndex j=i;j<count && j<i+32;j+=4) {
             uint32_t word=0;memcpy(&word,bytes+j,sizeof(word));printf("%s%08x",j==i?"":",",word);
         }
         putchar('\n');
     }
-    printf("GPU_HLSQ_END bytes=%ld fnv=%08x\n",static_cast<long>(count),hash);
+    printf("GPU_%s_END bytes=%ld fnv=%08x\n",label,static_cast<long>(count),hash);
 }
 
 static int kernelLog(bool display=false)
@@ -604,7 +606,7 @@ static int registryInfo(bool statisticsOnly=false,bool failuresOnly=false)
         "IOGPUNativeComputePrivateMemoryVersion","IOGPUNativeGraphicsPrivateMemoryVersion","GPUPrivateMemoryLiveBytes","GPUPrivateMemoryJobs","GPUPrivateMemorySubmittedBytes",
         "GPURecoveryAttempts","GPURecoveryCount","GPURecoveryStage","GPURecoveryResult",
         "GPUFaultStatus","GPUFaultIRQs","GPUFaultCPError","GPUFaultRptr","GPUFaultWptr",
-        "GPUFaultSnapshotControl","GPUFaultSnapshotVersion","GPUFaultHLSQSnapshot",
+        "GPUFaultSnapshotControl","GPUFaultSnapshotVersion","GPUFaultHLSQSnapshot","GPUFaultVSCStreamsV1",
         "GPUMapperFaultReason","GPUMapperFaultFSR","GPUMapperFaultFAR","GPUMapperFaultSyndrome",
         "WatchdogEnabled","WatchdogCaptureSeconds","WatchdogCaptureExpired","PanicWatchdogEnabled",
         "MetalPluginName","MetalPluginClassName","SecureFirmwareCapabilities","SecureFirmwareConvention",
@@ -648,6 +650,7 @@ static int registryInfo(bool statisticsOnly=false,bool failuresOnly=false)
                         else if(!strcmp(key,"GPUMemoryStatistics"))memoryStatistics(value);
                         else if(!strcmp(key,"GPUCompletedResponsibleTaskIDs"))responsibleTaskStatistics(value);
                         else if(!strcmp(key,"GPUFaultHLSQSnapshot"))faultSnapshot(value);
+                        else if(!strcmp(key,"GPUFaultVSCStreamsV1"))faultSnapshot(value,"VSC");
                         else {printf("GPU_PROPERTY %s=",key);fflush(stdout);CFShow(value);}CFRelease(value);}
                 }
             }
