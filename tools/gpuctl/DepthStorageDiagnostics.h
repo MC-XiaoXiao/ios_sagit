@@ -5,6 +5,10 @@
 static int depthStorageProbe(id<MTLDevice> device,id<MTLCommandQueue> queue,
     id<MTLRenderPipelineState> pipeline,unsigned width,unsigned height,unsigned samples,bool stencil=false) {
     if(width<8 || height<4 || width>256 || height>256)return 2;
+    bool clearStorage=false;
+    if(const char *value=getenv("QCOM_VISIBILITY_STORAGE_CLEAR")) {
+        if(strcmp(value,"1"))return 2;clearStorage=true;
+    }
     const NSUInteger guard=getpagesize();
     auto descriptor=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:stencil?MTLPixelFormatStencil8:MTLPixelFormatDepth32Float
         width:width height:height mipmapped:NO];
@@ -43,10 +47,12 @@ static int depthStorageProbe(id<MTLDevice> device,id<MTLCommandQueue> queue,
     auto pass=[MTLRenderPassDescriptor renderPassDescriptor];
     pass.colorAttachments[0].texture=color;pass.colorAttachments[0].loadAction=MTLLoadActionDontCare;
     pass.colorAttachments[0].storeAction=MTLStoreActionDontCare;
-    pass.depthAttachment.texture=depth;pass.depthAttachment.loadAction=MTLLoadActionDontCare;
+    pass.depthAttachment.texture=depth;pass.depthAttachment.loadAction=clearStorage && !stencil?MTLLoadActionClear:MTLLoadActionDontCare;
+    pass.depthAttachment.clearDepth=1.0;
     pass.depthAttachment.storeAction=stencil?MTLStoreActionDontCare:MTLStoreActionStore;
     if(stencil) {
-        pass.stencilAttachment.texture=plane;pass.stencilAttachment.loadAction=MTLLoadActionDontCare;
+        pass.stencilAttachment.texture=plane;pass.stencilAttachment.loadAction=clearStorage?MTLLoadActionClear:MTLLoadActionDontCare;
+        pass.stencilAttachment.clearStencil=0;
         pass.stencilAttachment.storeAction=MTLStoreActionStore;
     }
     commands=[queue commandBuffer];auto encoder=[commands renderCommandEncoderWithDescriptor:pass];
@@ -98,10 +104,11 @@ static int depthStorageProbe(id<MTLDevice> device,id<MTLCommandQueue> queue,
         }
     }
     const auto *words=reinterpret_cast<const uint32_t *>(bytes+2*guard);
-    unsigned changed=0;const unsigned unitBytes=stencil?1u:4u;
+    unsigned changed=0,backgroundUnits=0;const unsigned unitBytes=stencil?1u:4u;
     for(NSUInteger i=0;i<allocation.size/unitBytes;++i) {
         const uint32_t value=stencil?bytes[2*guard+i]:words[i];
-        if(value==(stencil?0xa5u:0xa5a5a5a5u))continue;
+        const uint32_t background=clearStorage?(stencil?0u:0x3f800000u):(stencil?0xa5u:0xa5a5a5a5u);
+        if(value==background){++backgroundUnits;continue;}
         bool found=false;
         for(auto &p:points)if(value==p.bits) {
             ++p.hits;found=true;
@@ -119,5 +126,7 @@ static int depthStorageProbe(id<MTLDevice> device,id<MTLCommandQueue> queue,
         samples,width,height,(unsigned long)allocation.size,(unsigned long)points.size(),changed);
     else printf("METAL_DEPTH_STORAGE samples=%u width=%u height=%u allocation=%lu points=%lu changed_words=%u guards=pass aliases=after-retirement\n",
         samples,width,height,(unsigned long)allocation.size,(unsigned long)points.size(),changed);
+    if(clearStorage)printf("METAL_PLANE_CLEAR aspect=%s owned_units=%lu initialized_units=%u point_units=%u guards=pass\n",
+        stencil?"S8":"D32",(unsigned long)(allocation.size/unitBytes),backgroundUnits,changed);
     (void)live;return 0;
 }
