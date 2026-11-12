@@ -57,6 +57,8 @@ def main(argv=None) -> int:
     parser.add_argument('--expected-sha256', help='required identity of the EFI input')
     parser.add_argument('--receipt', type=Path, help='candidate receipt containing packed_efi_sha256')
     parser.add_argument('--kernel', type=Path, help='RAM kernel override; requires the EFI hosted bridge USB service')
+    parser.add_argument('--dt', type=Path, help='RAM Apple DT override with --kernel; requires an expected DT hash')
+    parser.add_argument('--expected-dt-sha256', help='required DT identity, or dt_sha256 in --receipt')
     parser.add_argument('--expected-kernel-sha256', help='required SHA256 of the kernel override')
     parser.add_argument('--timeout', type=float, default=45, help='Fastboot deadline in seconds')
     parser.add_argument('--console-seconds', type=float, default=90, help='total console readiness and command deadline')
@@ -69,13 +71,20 @@ def main(argv=None) -> int:
         parser.error('--command requires console collection')
     if args.expected_kernel_sha256 and not args.kernel:
         parser.error('--expected-kernel-sha256 requires --kernel')
+    if args.dt and not args.kernel:
+        parser.error('--dt requires --kernel to identify the complete RAM boot pair')
+    if args.expected_dt_sha256 and not args.dt:
+        parser.error('--expected-dt-sha256 requires --dt')
     try:
+        expected_dt = args.expected_dt_sha256
         expected = args.expected_sha256
         expected_kernel = args.expected_kernel_sha256
         if args.receipt:
             receipt = json.loads(args.receipt.read_text())
             if not isinstance(receipt, dict):
                 raise ValueError('candidate receipt must be a JSON object')
+            if receipt.get('external_dt_required') and not args.dt:
+                raise ValueError('candidate receipt requires --dt; the bundled DT has different boot arguments')
             if receipt.get('external_kernel_required') and not args.kernel:
                 raise ValueError('candidate receipt requires --kernel; the EFI bundled kernel is a different candidate')
             recorded = receipt['packed_efi_sha256']
@@ -91,7 +100,16 @@ def main(argv=None) -> int:
                 if expected_kernel and expected_kernel.lower() != recorded_kernel.lower():
                     raise ValueError('--receipt and --expected-kernel-sha256 disagree')
                 expected_kernel = recorded_kernel
-        for required in (expected, expected_kernel):
+            if args.dt and 'dt_sha256' in receipt:
+                recorded_dt = receipt['dt_sha256']
+                if not isinstance(recorded_dt, str):
+                    raise ValueError('receipt dt_sha256 must be a string')
+                if expected_dt and expected_dt.lower() != recorded_dt.lower():
+                    raise ValueError('--receipt and --expected-dt-sha256 disagree')
+                expected_dt = recorded_dt
+        if args.dt and not expected_dt:
+            raise ValueError('--dt requires --expected-dt-sha256 or receipt dt_sha256')
+        for required in (expected, expected_kernel, expected_dt):
             if required and not re.fullmatch(r'[a-fA-F0-9]{64}', required):
                 raise ValueError('expected SHA256 must contain exactly 64 hexadecimal digits')
         data = args.efi.read_bytes()
@@ -106,6 +124,19 @@ def main(argv=None) -> int:
             kernel_digest = hashlib.sha256(kernel_data).hexdigest()
             if expected_kernel and kernel_digest != expected_kernel.lower():
                 raise ValueError('kernel SHA256 differs from the expected candidate; no USB operation performed')
+        dt_data = args.dt.read_bytes() if args.dt else None
+        if dt_data is not None:
+            if not 8 <= len(dt_data) <= 4 * 1024 * 1024:
+                raise ValueError('DT override must be an unpacked Apple DT, at most 4 MiB')
+            dt_digest = hashlib.sha256(dt_data).hexdigest()
+            if dt_digest != expected_dt.lower():
+                raise ValueError('DT SHA256 differs from the expected candidate; no USB operation performed')
+            from project.firmware.filesystems import parse_apple_dt
+            tree = parse_apple_dt(dt_data)
+            chosen = [node for node in tree['children'] if node['name'] == 'chosen']
+            command_line = chosen[0]['props'].get('bootargs', b'') if len(chosen) == 1 else b''
+            if not command_line or len(command_line) > 1024 or command_line[-1] != 0 or b'\0' in command_line[:-1]:
+                raise ValueError('DT must contain one chosen node with a terminated bootargs property of at most 1024 bytes')
         args.output.mkdir(parents=True, exist_ok=False)
     except (OSError, ValueError, KeyError, TypeError) as error:
         parser.error(str(error))
@@ -115,6 +146,9 @@ def main(argv=None) -> int:
     kernel_snapshot = args.output / 'kernel.macho'
     if kernel_data is not None:
         kernel_snapshot.write_bytes(kernel_data)
+    dt_snapshot = args.output / 'devicetree.apple-dt'
+    if dt_data is not None:
+        dt_snapshot.write_bytes(dt_data)
     client = Fastboot(timeout=args.timeout)
     report = {'success': False, 'persistent_written': False, 'uart_used': False,
               'input': str(args.efi.resolve()), 'sha256': digest, 'bytes': len(data),
@@ -122,6 +156,8 @@ def main(argv=None) -> int:
     if kernel_data is not None:
         report['kernel'] = {'input': str(args.kernel.resolve()), 'sha256': kernel_digest,
                             'bytes': len(kernel_data)}
+    if dt_data is not None:
+        report['dt'] = {'input': str(args.dt.resolve()), 'sha256': dt_digest, 'bytes': len(dt_data)}
     def save():
         (args.output / 'session.json').write_text(json.dumps(report, indent=2) + '\n')
     save()
@@ -146,6 +182,12 @@ def main(argv=None) -> int:
             report['kernel']['upload'] = bridge.upload(client, serial, 'kernel', kernel_snapshot)
             report['phase'] = 'kernel-verified'
             save()
+            if dt_data is not None:
+                report['phase'] = 'dt-upload-pending'
+                save()
+                report['dt']['upload'] = bridge.upload(client, serial, 'dt', dt_snapshot)
+                report['phase'] = 'dt-verified'
+                save()
             # No fallback to the EFI's bundled kernel after an uncertain upload.
             client.run('continue', serial=serial)
             report['kernel_boot_acknowledged'] = True
