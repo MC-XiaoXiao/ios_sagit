@@ -47,9 +47,19 @@ static int depthStorageProbe(id<MTLDevice> device,id<MTLCommandQueue> queue,
         bool found=false;for(const auto &p:points)found|=p.x==x && p.y==y;
         if(!found)points.push_back({x,y,0,0});
     }
+    // Basis and pairwise bit combinations distinguish bank XOR terms from
+    // a simple Morton tile; edge points keep stride-dependent terms visible.
+    std::vector<unsigned> xs{0,width-1},ys{0,height-1};
+    for(unsigned bit=1;bit<width;bit<<=1)xs.push_back(bit);
+    for(unsigned bit=1;bit<height;bit<<=1)ys.push_back(bit);
+    for(unsigned y:ys)for(unsigned x:xs) {
+        bool found=false;for(const auto &p:points)found|=p.x==x && p.y==y;
+        if(!found)points.push_back({x,y,0,0});
+    }
+    if(points.size()>255){[encoder endEncoding];return 2;}
     NSMutableArray *live=[NSMutableArray new];
     for(unsigned i=0;i<points.size();++i) {
-        auto &p=points[i];const float value=float(i+1)/128.0f;memcpy(&p.bits,&value,4);
+        auto &p=points[i];const float value=float(i+1)/256.0f;memcpy(&p.bits,&value,4);
         auto input=[device newBufferWithBytes:&value length:4 options:MTLResourceStorageModeShared];
         if(!input){[encoder endEncoding];return 1;}[live addObject:input];
         [encoder setVertexBuffer:input offset:0 atIndex:0];
