@@ -127,13 +127,6 @@ kernel void visibility_consume(device const uint *source [[buffer(0)]],device ui
         if(constrained==1)pass.renderTargetWidth=width-1;
         if(constrained==2)pass.renderTargetHeight=height-1;
         auto encoder=[commands renderCommandEncoderWithDescriptor:pass];
-        if(constrained) {
-            if(encoder || !commands.error || ![commands.error.localizedDescription containsString:@"depth-stencil-clear-extent"]) {
-                if(encoder)[encoder endEncoding];fprintf(stderr,"Expected explicit constrained depth/stencil clear rejection\n");return 1;
-            }
-            printf("METAL_VISIBILITY_REJECTED constrained=%s samples=%u width=%u height=%u submitted=0 reason=depth-stencil-clear-extent\n",
-                constrained==1?"width":"height",samples,width,height);return 0;
-        }
         if(!encoder)return 1;
         [encoder setRenderPipelineState:pipeline];[encoder setDepthStencilState:passState];
         for(unsigned query=0;query<queries;++query) {
@@ -174,7 +167,8 @@ kernel void visibility_consume(device const uint *source [[buffer(0)]],device ui
         const auto *c=static_cast<const uint8_t *>(consumers.contents);
         for(NSUInteger i=0;i<consumers.length;++i)if((i<guard || i>=guard+queries*16) && c[i]!=0xa5)return 1;
         auto values=reinterpret_cast<const uint64_t *>(static_cast<const uint8_t *>(results.contents)+guard+8);
-        const uint64_t area=width*height*samples;
+        const unsigned renderWidth=width-(constrained==1),renderHeight=height-(constrained==2);
+        const uint64_t area=uint64_t(renderWidth)*renderHeight*samples;
         const uint64_t expected[]={area,aspects<2?0:area,area*2,1,aspects<2?uint64_t(0):uint64_t(1),0,aspects==0?0:area,area};
         bool matched=true;
         printf("METAL_VISIBILITY_CASE samples=%u borrowed=%u aspects=%u values=",samples,borrowed,aspects);
@@ -187,10 +181,11 @@ kernel void visibility_consume(device const uint *source [[buffer(0)]],device ui
         const auto *r=static_cast<const uint8_t *>(results.contents),*p=static_cast<const uint8_t *>(pixels.contents);
         for(NSUInteger i=0;i<results.length;++i)if((i<guard+8 || i>=guard+8+queries*8) && r[i]!=0xa5)return 1;
         for(NSUInteger i=0;i<pixels.length;++i) {
-            const bool active=i>=guard && i<guard+pitch*height && (i-guard)%pitch<width*4;
+            const bool active=i>=guard && i<guard+pitch*renderHeight && (i-guard)%pitch<renderWidth*4;
             const uint8_t expected=!active?0xa5:((i-guard)%4==0 || (i-guard)%4==3?255:0);
             if(p[i]!=expected)return 1;
         }
+        if(constrained)printf("METAL_VISIBILITY_CONSTRAINED constrained=%s samples=%u width=%u height=%u clear_draw_extent=pass outside_color=preserved\n",constrained==1?"width":"height",samples,width,height);
         (void)liveResources;
         ++cases;if(!matched)++failedCases;
     }}

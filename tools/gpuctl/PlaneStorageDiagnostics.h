@@ -2,7 +2,7 @@
 #pragma once
 // Whole-image RB/blit/TP agreement. CPU expectations come from logical pixel
 // coordinates; this diagnostic never uses the driver's address permutation.
-static int planeStorage(id<MTLDevice> device) {
+static int planeStorage(id<MTLDevice> device,bool constrainedOnly=false) {
     NSError *error=nil;
     NSString *source=@R"MSL(
 #include <metal_stdlib>
@@ -106,6 +106,46 @@ kernel void plane_read_array(depth2d_array<float,access::read> plane [[texture(0
     auto ds=[MTLDepthStencilDescriptor new];ds.depthCompareFunction=MTLCompareFunctionAlways;ds.depthWriteEnabled=YES;
     auto face=[MTLStencilDescriptor new];face.stencilCompareFunction=MTLCompareFunctionAlways;face.depthStencilPassOperation=MTLStencilOperationReplace;
     ds.frontFaceStencil=ds.backFaceStencil=face;auto state=[device newDepthStencilStateWithDescriptor:ds];if(!state)return 1;
+    if(constrainedOnly) {
+        unsigned cases=0;
+        for(unsigned samples:{1u,2u,4u})for(unsigned mode=0;mode<4;++mode) {@autoreleasepool {
+            constexpr unsigned width=33,height=31;
+            const unsigned clearWidth=mode==0?width-1:mode==1?width:mode==2?17u:1u;
+            const unsigned clearHeight=mode==0?height:mode==1?height-1:mode==2?15u:1u;
+            auto td=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float width:width height:height mipmapped:NO];
+            td.storageMode=MTLStorageModePrivate;td.usage=MTLTextureUsageRenderTarget|MTLTextureUsageShaderRead;
+            td.sampleCount=samples;if(samples>1)td.textureType=MTLTextureType2DMultisample;
+            auto depth=[device newTextureWithDescriptor:td];td.pixelFormat=MTLPixelFormatStencil8;td.usage=MTLTextureUsageRenderTarget;
+            auto stencil=[device newTextureWithDescriptor:td];td.sampleCount=1;td.textureType=MTLTextureType2D;
+            auto resolved=[device newTextureWithDescriptor:td];
+            if(!depth || !stencil || !resolved)return 1;
+            NSArray * __attribute__((objc_precise_lifetime)) live=@[depth,stencil,resolved];
+            if(!clearPlanes(depth,stencil))return 1;
+            auto pass=[MTLRenderPassDescriptor renderPassDescriptor];pass.renderTargetWidth=clearWidth;pass.renderTargetHeight=clearHeight;
+            pass.depthAttachment.texture=depth;pass.depthAttachment.loadAction=MTLLoadActionClear;
+            pass.depthAttachment.storeAction=MTLStoreActionStore;pass.depthAttachment.clearDepth=0.25;
+            pass.stencilAttachment.texture=stencil;pass.stencilAttachment.loadAction=MTLLoadActionClear;
+            pass.stencilAttachment.storeAction=MTLStoreActionStore;pass.stencilAttachment.clearStencil=0x53;
+            auto cb=[queue commandBufferWithUnretainedReferences];auto encoder=[cb renderCommandEncoderWithDescriptor:pass];
+            if(!encoder)return 1;[encoder endEncoding];if(!finish(cb))return 1;
+            if(!sampleCheck(depth,width,height,0,0,[&](unsigned x,unsigned y,unsigned){
+                return x<clearWidth && y<clearHeight?0x3e800000u:0x3f800000u;
+            }))return 1;
+            if(samples>1) {
+                auto resolve=[MTLRenderPassDescriptor renderPassDescriptor];resolve.stencilAttachment.texture=stencil;
+                resolve.stencilAttachment.resolveTexture=resolved;resolve.stencilAttachment.loadAction=MTLLoadActionLoad;
+                resolve.stencilAttachment.storeAction=MTLStoreActionStoreAndMultisampleResolve;
+                cb=[queue commandBuffer];encoder=[cb renderCommandEncoderWithDescriptor:resolve];if(!encoder)return 1;
+                [encoder endEncoding];if(!finish(cb))return 1;
+            }
+            if(!linearCheck(samples>1?resolved:stencil,1,[&](unsigned x,unsigned y){
+                return x<clearWidth && y<clearHeight?0x53u:0u;
+            },"constrained-S8"))return 1;
+            printf("METAL_PLANE_CLEAR_REGION samples=%u width=%u height=%u clear_width=%u clear_height=%u outside_pixels=preserved depth_samples=pass stencil_readback=pass unretained=pass\n",samples,width,height,clearWidth,clearHeight);
+            (void)live;++cases;
+        }}
+        printf("METAL_PLANE_CLEAR_DONE cases=%u gpu_temporary=private outside_pixels=preserved guards=pass\n",cases);return 0;
+    }
     unsigned cases=0;
     for(unsigned samples:{1u,2u,4u})for(unsigned filter=0;filter<(samples==1?1u:3u);++filter)
     for(unsigned stencilFilter=0;stencilFilter<(samples==1?1u:2u);++stencilFilter) {@autoreleasepool {
