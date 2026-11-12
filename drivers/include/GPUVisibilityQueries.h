@@ -14,6 +14,9 @@ inline bool layout(uint32_t existing,Layout &out) {
     const auto first=existing<PageBytes?PageBytes:existing;
     const auto aligned=(uint64_t(first)+ScratchAlignment-1)&~uint64_t(ScratchAlignment-1);
     if(aligned>MaxBufferBytes-ScratchBytes)return false;
-    out={uint32_t(aligned),uint32_t(aligned+ScratchBytes)};return true;
+    // QcomGPUBuffer::allocate requires whole private GPU pages. The capture
+    // bank itself stays16-aligned; only owned allocation padding grows.
+    const auto total=(aligned+ScratchBytes+PageBytes-1)&~uint64_t(PageBytes-1);
+    out={uint32_t(aligned),uint32_t(total)};return true;
 }
 } }
