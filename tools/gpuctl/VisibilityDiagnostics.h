@@ -63,9 +63,11 @@ kernel void visibility_consume(device const uint *source [[buffer(0)]],device ui
         pd.colorAttachments[0].pixelFormat=MTLPixelFormatRGBA8Unorm;pd.depthAttachmentPixelFormat=aspects<2?MTLPixelFormatDepth32Float:MTLPixelFormatInvalid;
         pd.stencilAttachmentPixelFormat=aspects==0?MTLPixelFormatStencil8:MTLPixelFormatInvalid;pd.rasterSampleCount=samples;
         auto pipeline=[device newRenderPipelineStateWithDescriptor:pd error:&error];
-        if(const char *probe=getenv("QCOM_VISIBILITY_DEPTH_LAYOUT")) {
-            if(strcmp(probe,"1") || !selectedSamples || aspects!=1 || constrained || drawDepthClear || !pipeline)return 2;
-            return depthStorageProbe(device,queue,pipeline,width,height,samples);
+        const char *depthProbe=getenv("QCOM_VISIBILITY_DEPTH_LAYOUT"),*stencilProbe=getenv("QCOM_VISIBILITY_STENCIL_LAYOUT");
+        if(depthProbe || stencilProbe) {
+            if((depthProbe && stencilProbe) || strcmp(stencilProbe?stencilProbe:depthProbe,"1") || !selectedSamples ||
+                aspects!=(stencilProbe?0u:1u) || constrained || drawDepthClear || !pipeline)return 2;
+            return depthStorageProbe(device,queue,pipeline,width,height,samples,stencilProbe!=nullptr);
         }
         auto depthState=[MTLDepthStencilDescriptor new];depthState.depthCompareFunction=aspects<2?MTLCompareFunctionLess:MTLCompareFunctionAlways;depthState.depthWriteEnabled=NO;
         auto passState=[device newDepthStencilStateWithDescriptor:depthState];

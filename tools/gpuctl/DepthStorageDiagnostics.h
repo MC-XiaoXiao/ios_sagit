@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: MIT
 #pragma once
-// Observe RB's actual D32 addresses inside an owned placement heap. No tile
+// Observe RB's actual D32/S8 addresses inside an owned placement heap. No tile
 // permutation is assumed, and no bytes outside the texture allocation may change.
 static int depthStorageProbe(id<MTLDevice> device,id<MTLCommandQueue> queue,
-    id<MTLRenderPipelineState> pipeline,unsigned width,unsigned height,unsigned samples) {
+    id<MTLRenderPipelineState> pipeline,unsigned width,unsigned height,unsigned samples,bool stencil=false) {
     if(width<8 || height<4 || width>256 || height>256)return 2;
     const NSUInteger guard=getpagesize();
-    auto descriptor=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float
+    auto descriptor=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:stencil?MTLPixelFormatStencil8:MTLPixelFormatDepth32Float
         width:width height:height mipmapped:NO];
     descriptor.storageMode=MTLStorageModePrivate;descriptor.usage=MTLTextureUsageRenderTarget;
     descriptor.sampleCount=samples;if(samples>1)descriptor.textureType=MTLTextureType2DMultisample;
@@ -27,16 +27,28 @@ static int depthStorageProbe(id<MTLDevice> device,id<MTLCommandQueue> queue,
     [blit fillBuffer:initial range:NSMakeRange(0,heapBytes) value:0xa5];[blit endEncoding];
     if(!complete(commands))return 1;
     [initial makeAliasable];
-    auto depth=[heap newTextureWithDescriptor:descriptor offset:guard];
+    auto plane=[heap newTextureWithDescriptor:descriptor offset:guard];
+    descriptor.pixelFormat=MTLPixelFormatDepth32Float;
+    id<MTLTexture> depth=stencil?[device newTextureWithDescriptor:descriptor]:plane;
     descriptor.pixelFormat=MTLPixelFormatRGBA8Unorm;auto color=[device newTextureWithDescriptor:descriptor];
     auto stateDescriptor=[MTLDepthStencilDescriptor new];stateDescriptor.depthCompareFunction=MTLCompareFunctionAlways;
-    stateDescriptor.depthWriteEnabled=YES;auto state=[device newDepthStencilStateWithDescriptor:stateDescriptor];
-    if(!depth || !color || !state)return 1;
+    stateDescriptor.depthWriteEnabled=!stencil;
+    if(stencil) {
+        auto face=[MTLStencilDescriptor new];face.stencilCompareFunction=MTLCompareFunctionAlways;
+        face.depthStencilPassOperation=MTLStencilOperationReplace;
+        stateDescriptor.frontFaceStencil=stateDescriptor.backFaceStencil=face;
+    }
+    auto state=[device newDepthStencilStateWithDescriptor:stateDescriptor];
+    if(!plane || !depth || !color || !state)return 1;
     auto pass=[MTLRenderPassDescriptor renderPassDescriptor];
     pass.colorAttachments[0].texture=color;pass.colorAttachments[0].loadAction=MTLLoadActionDontCare;
     pass.colorAttachments[0].storeAction=MTLStoreActionDontCare;
     pass.depthAttachment.texture=depth;pass.depthAttachment.loadAction=MTLLoadActionDontCare;
-    pass.depthAttachment.storeAction=MTLStoreActionStore;
+    pass.depthAttachment.storeAction=stencil?MTLStoreActionDontCare:MTLStoreActionStore;
+    if(stencil) {
+        pass.stencilAttachment.texture=plane;pass.stencilAttachment.loadAction=MTLLoadActionDontCare;
+        pass.stencilAttachment.storeAction=MTLStoreActionStore;
+    }
     commands=[queue commandBuffer];auto encoder=[commands renderCommandEncoderWithDescriptor:pass];
     if(!encoder)return 1;[encoder setRenderPipelineState:pipeline];[encoder setDepthStencilState:state];
     struct Point {unsigned x,y;uint32_t bits;unsigned hits;};
@@ -59,7 +71,8 @@ static int depthStorageProbe(id<MTLDevice> device,id<MTLCommandQueue> queue,
     if(points.size()>255){[encoder endEncoding];return 2;}
     NSMutableArray *live=[NSMutableArray new];
     for(unsigned i=0;i<points.size();++i) {
-        auto &p=points[i];const float value=float(i+1)/256.0f;memcpy(&p.bits,&value,4);
+        auto &p=points[i];const float value=stencil?0.5f:float(i+1)/256.0f;
+        if(stencil){p.bits=i+1;[encoder setStencilReferenceValue:p.bits];}else memcpy(&p.bits,&value,4);
         auto input=[device newBufferWithBytes:&value length:4 options:MTLResourceStorageModeShared];
         if(!input){[encoder endEncoding];return 1;}[live addObject:input];
         [encoder setVertexBuffer:input offset:0 atIndex:0];
@@ -69,7 +82,7 @@ static int depthStorageProbe(id<MTLDevice> device,id<MTLCommandQueue> queue,
     [encoder endEncoding];if(!complete(commands))return 1;
     // Alias only after real retirement. The final buffer reads the whole owned
     // heap, including both guards; it never overlaps a live GPU texture access.
-    [depth makeAliasable];
+    [plane makeAliasable];
     auto raw=[heap newBufferWithLength:heapBytes options:MTLResourceStorageModePrivate offset:0];
     auto readback=[device newBufferWithLength:heapBytes+2*guard options:MTLResourceStorageModeShared];
     if(!raw || !readback.contents)return 1;memset(readback.contents,0xa5,readback.length);
@@ -80,24 +93,31 @@ static int depthStorageProbe(id<MTLDevice> device,id<MTLCommandQueue> queue,
     for(NSUInteger i=0;i<readback.length;++i) {
         const bool owned=i>=2*guard && i<2*guard+allocation.size;
         if(!owned && bytes[i]!=0xa5) {
-            fprintf(stderr,"METAL_DEPTH_STORAGE_GUARD samples=%u width=%u height=%u byte=%lu allocation=%lu value=%x\n",
+            fprintf(stderr,"METAL_PLANE_STORAGE_GUARD samples=%u width=%u height=%u byte=%lu allocation=%lu value=%x\n",
                 samples,width,height,(unsigned long)i,(unsigned long)allocation.size,bytes[i]);return 1;
         }
     }
     const auto *words=reinterpret_cast<const uint32_t *>(bytes+2*guard);
-    unsigned changed=0;
-    for(NSUInteger i=0;i<allocation.size/4;++i)if(words[i]!=0xa5a5a5a5u) {
+    unsigned changed=0;const unsigned unitBytes=stencil?1u:4u;
+    for(NSUInteger i=0;i<allocation.size/unitBytes;++i) {
+        const uint32_t value=stencil?bytes[2*guard+i]:words[i];
+        if(value==(stencil?0xa5u:0xa5a5a5a5u))continue;
         bool found=false;
-        for(auto &p:points)if(words[i]==p.bits) {
-            ++p.hits;found=true;printf("METAL_DEPTH_ADDRESS x=%u y=%u raw_word=%lu bits=%08x\n",p.x,p.y,(unsigned long)i,p.bits);break;
+        for(auto &p:points)if(value==p.bits) {
+            ++p.hits;found=true;
+            if(stencil)printf("METAL_STENCIL_ADDRESS x=%u y=%u raw_byte=%lu value=%u\n",p.x,p.y,(unsigned long)i,value);
+            else printf("METAL_DEPTH_ADDRESS x=%u y=%u raw_word=%lu bits=%08x\n",p.x,p.y,(unsigned long)i,value);
+            break;
         }
-        if(!found){fprintf(stderr,"Unexpected depth storage word=%lu bits=%08x\n",(unsigned long)i,words[i]);return 1;}
+        if(!found){fprintf(stderr,"Unexpected plane storage unit=%lu bits=%08x\n",(unsigned long)i,value);return 1;}
         ++changed;
     }
     for(const auto &p:points)if(p.hits!=samples) {
         fprintf(stderr,"Depth storage coverage x=%u y=%u hits=%u expected=%u\n",p.x,p.y,p.hits,samples);return 1;
     }
-    printf("METAL_DEPTH_STORAGE samples=%u width=%u height=%u allocation=%lu points=%lu changed_words=%u guards=pass aliases=after-retirement\n",
+    if(stencil)printf("METAL_STENCIL_STORAGE samples=%u width=%u height=%u allocation=%lu points=%lu changed_bytes=%u guards=pass aliases=after-retirement\n",
+        samples,width,height,(unsigned long)allocation.size,(unsigned long)points.size(),changed);
+    else printf("METAL_DEPTH_STORAGE samples=%u width=%u height=%u allocation=%lu points=%lu changed_words=%u guards=pass aliases=after-retirement\n",
         samples,width,height,(unsigned long)allocation.size,(unsigned long)points.size(),changed);
     (void)live;return 0;
 }
