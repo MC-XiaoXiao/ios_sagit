@@ -1,0 +1,66 @@
+--- a/pexpert/pexpert/arm/usb_console.h
++++ b/pexpert/pexpert/arm/usb_console.h
+@@ -8,13 +8,15 @@
+ /*
+  * Bounded console storage, independent of IOKit and USB DMA. A producer never
+  * waits for a consumer, an interrupt, a lock owner or a connected host.
+- * Try-locking also makes nested panic output safe: contention drops bytes.
+- * Every access to ring state is protected by the same acquire/release lock.
++ * TX producers use their own try-lock for nested panic output. The consumer
++ * never takes that lock: acquire/release indices publish bytes and free slots,
++ * so draining USB or accepting RX cannot cause a producer try-lock failure.
++ * The other lock serializes TX consumers and protects RX state.
+  */
+ #define USB_CONSOLE_TX_BYTES (1024u * 1024u)
+ #define USB_CONSOLE_RX_BYTES 4096u
+ struct usb_console_buffer {
+-	unsigned char lock;
++	unsigned char lock, tx_lock;
+ 	bool selected, online;
+ 	uint32_t generation, rx_generation;
+ 	uint32_t tx_read, tx_write, rx_read, rx_write;
+@@ -57,15 +59,22 @@
+ static inline void
+ usb_console_putc(struct usb_console_buffer *b, uint8_t c)
+ {
+-	if (!b->selected || !usb_console_lock(b)) {
++	if (!b->selected) {
+ 		return;
+ 	}
+-	if ((uint32_t)(b->tx_write - b->tx_read) < USB_CONSOLE_TX_BYTES) {
+-		b->tx[b->tx_write++ & (USB_CONSOLE_TX_BYTES - 1)] = c;
++	if (__atomic_test_and_set(&b->tx_lock, __ATOMIC_ACQUIRE)) {
++		__atomic_add_fetch(&b->tx_dropped, 1u, __ATOMIC_RELAXED);
++		return;
++	}
++	uint32_t write = __atomic_load_n(&b->tx_write, __ATOMIC_RELAXED);
++	uint32_t read = __atomic_load_n(&b->tx_read, __ATOMIC_ACQUIRE);
++	if ((uint32_t)(write - read) < USB_CONSOLE_TX_BYTES) {
++		b->tx[write & (USB_CONSOLE_TX_BYTES - 1)] = c;
++		__atomic_store_n(&b->tx_write, write + 1, __ATOMIC_RELEASE);
+ 	} else {
+-		b->tx_dropped++;
++		__atomic_add_fetch(&b->tx_dropped, 1u, __ATOMIC_RELAXED);
+ 	}
+-	usb_console_unlock(b);
++	__atomic_clear(&b->tx_lock, __ATOMIC_RELEASE);
+ }
+ 
+ static inline unsigned
+@@ -76,10 +85,14 @@
+ 		return 0;
+ 	}
+ 	uint8_t *out = (uint8_t *)bytes;
++	uint32_t read = __atomic_load_n(&b->tx_read, __ATOMIC_RELAXED);
++	uint32_t write = __atomic_load_n(&b->tx_write, __ATOMIC_ACQUIRE);
+ 	unsigned done = 0;
+-	while (done < count && b->tx_read != b->tx_write) {
+-		out[done++] = b->tx[b->tx_read++ & (USB_CONSOLE_TX_BYTES - 1)];
++	while (done < count && read != write) {
++		out[done++] = b->tx[read++ & (USB_CONSOLE_TX_BYTES - 1)];
+ 	}
++	/* Release slots only after copying; a producer may immediately reuse them. */
++	__atomic_store_n(&b->tx_read, read, __ATOMIC_RELEASE);
+ 	usb_console_unlock(b);
+ 	return done;
+ }
