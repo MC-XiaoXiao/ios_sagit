@@ -24,18 +24,18 @@ kernel void visibility_consume(device const uint *source [[buffer(0)]],device ui
     auto back=[device newBufferWithBytes:&hidden length:4 options:MTLResourceStorageModeShared];
     if(!library || !queue || !consume || !front || !back){fprintf(stderr,"Visibility setup: %s\n",error.localizedDescription.UTF8String);return 1;}
     constexpr unsigned width=32,height=32,pitch=width*4,queries=8;
-    const unsigned guard=getpagesize();unsigned cases=0;
-    for(unsigned samples:{1u,2u,4u})for(unsigned borrowed:{0u,1u}) {@autoreleasepool {
+    const unsigned guard=getpagesize();unsigned cases=0,failedCases=0;
+    for(unsigned samples:{1u,2u,4u})for(unsigned borrowed:{0u,1u})for(unsigned aspects=0;aspects<3;++aspects) {@autoreleasepool {
         if(![device supportsTextureSampleCount:samples])return 1;
         auto pd=[MTLRenderPipelineDescriptor new];pd.vertexFunction=[library newFunctionWithName:@"visibility_vertex"];
         pd.fragmentFunction=[library newFunctionWithName:@"visibility_fragment"];
-        pd.colorAttachments[0].pixelFormat=MTLPixelFormatRGBA8Unorm;pd.depthAttachmentPixelFormat=MTLPixelFormatDepth32Float;
-        pd.stencilAttachmentPixelFormat=MTLPixelFormatStencil8;pd.rasterSampleCount=samples;
+        pd.colorAttachments[0].pixelFormat=MTLPixelFormatRGBA8Unorm;pd.depthAttachmentPixelFormat=aspects<2?MTLPixelFormatDepth32Float:MTLPixelFormatInvalid;
+        pd.stencilAttachmentPixelFormat=aspects==0?MTLPixelFormatStencil8:MTLPixelFormatInvalid;pd.rasterSampleCount=samples;
         auto pipeline=[device newRenderPipelineStateWithDescriptor:pd error:&error];
-        auto depthState=[MTLDepthStencilDescriptor new];depthState.depthCompareFunction=MTLCompareFunctionLess;depthState.depthWriteEnabled=NO;
+        auto depthState=[MTLDepthStencilDescriptor new];depthState.depthCompareFunction=aspects<2?MTLCompareFunctionLess:MTLCompareFunctionAlways;depthState.depthWriteEnabled=NO;
         auto passState=[device newDepthStencilStateWithDescriptor:depthState];
-        depthState.frontFaceStencil=[MTLStencilDescriptor new];depthState.backFaceStencil=[MTLStencilDescriptor new];
-        depthState.frontFaceStencil.stencilCompareFunction=depthState.backFaceStencil.stencilCompareFunction=MTLCompareFunctionNever;
+        if(aspects==0) {depthState.frontFaceStencil=[MTLStencilDescriptor new];depthState.backFaceStencil=[MTLStencilDescriptor new];
+        depthState.frontFaceStencil.stencilCompareFunction=depthState.backFaceStencil.stencilCompareFunction=MTLCompareFunctionNever;}
         auto rejectStencil=[device newDepthStencilStateWithDescriptor:depthState];
         auto td=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:width height:height mipmapped:NO];
         td.storageMode=MTLStorageModeShared;td.usage=MTLTextureUsageRenderTarget;
@@ -61,9 +61,9 @@ kernel void visibility_consume(device const uint *source [[buffer(0)]],device ui
         pass.colorAttachments[0].clearColor=MTLClearColorMake(0,0,1,1);
         pass.colorAttachments[0].storeAction=samples>1?MTLStoreActionMultisampleResolve:MTLStoreActionStore;
         if(samples>1)pass.colorAttachments[0].resolveTexture=target;
-        pass.depthAttachment.texture=depth;pass.depthAttachment.loadAction=MTLLoadActionClear;
+        pass.depthAttachment.texture=aspects<2?depth:nil;pass.depthAttachment.loadAction=MTLLoadActionClear;
         pass.depthAttachment.storeAction=MTLStoreActionDontCare;pass.depthAttachment.clearDepth=0.5;
-        pass.stencilAttachment.texture=stencil;pass.stencilAttachment.loadAction=MTLLoadActionClear;
+        pass.stencilAttachment.texture=aspects==0?stencil:nil;pass.stencilAttachment.loadAction=MTLLoadActionClear;
         pass.stencilAttachment.storeAction=MTLStoreActionDontCare;pass.stencilAttachment.clearStencil=0;
         auto commands=borrowed?[queue commandBufferWithUnretainedReferences]:[queue commandBuffer];
         auto encoder=[commands renderCommandEncoderWithDescriptor:pass];if(!encoder)return 1;
@@ -106,10 +106,14 @@ kernel void visibility_consume(device const uint *source [[buffer(0)]],device ui
         for(NSUInteger i=0;i<consumers.length;++i)if((i<guard || i>=guard+queries*16) && c[i]!=0xa5)return 1;
         auto values=reinterpret_cast<const uint64_t *>(static_cast<const uint8_t *>(results.contents)+guard+8);
         const uint64_t area=width*height*samples;
-        const uint64_t expected[]={area,0,area*2,1,0,0,0,area};
+        const uint64_t expected[]={area,aspects<2?0:area,area*2,1,aspects<2?uint64_t(0):uint64_t(1),0,aspects==0?0:area,area};
+        bool matched=true;
+        printf("METAL_VISIBILITY_CASE samples=%u borrowed=%u aspects=%u values=",samples,borrowed,aspects);
+        for(unsigned i=0;i<queries;++i)printf("%s%llu",i?",":"",(unsigned long long)values[i]);
+        printf(" expected_area=%llu\n",(unsigned long long)area);
         for(unsigned query=0;query<queries;++query) {
-            const bool match=query==3?values[query]!=0:values[query]==expected[query];
-            if(!match){fprintf(stderr,"Visibility mismatch samples=%u borrowed=%u query=%u actual=%llu expected=%llu\n",samples,borrowed,query,(unsigned long long)values[query],(unsigned long long)expected[query]);return 1;}
+            const bool match=query==3 || (query==4 && aspects==2)?bool(values[query])==bool(expected[query]):values[query]==expected[query];
+            if(!match){matched=false;fprintf(stderr,"Visibility mismatch samples=%u borrowed=%u aspects=%u query=%u actual=%llu expected=%llu\n",samples,borrowed,aspects,query,(unsigned long long)values[query],(unsigned long long)expected[query]);}
         }
         const auto *r=static_cast<const uint8_t *>(results.contents),*p=static_cast<const uint8_t *>(pixels.contents);
         for(NSUInteger i=0;i<results.length;++i)if((i<guard+8 || i>=guard+8+queries*8) && r[i]!=0xa5)return 1;
@@ -118,8 +122,9 @@ kernel void visibility_consume(device const uint *source [[buffer(0)]],device ui
             if(p[i]!=expected)return 1;
         }
         (void)liveResources;
-        ++cases;
+        ++cases;if(!matched)++failedCases;
     }}
-    printf("METAL_VISIBILITY cases=%u samples=1,2,4 queries_per_case=%u depth_stencil=pass multi_draw=pass no_draw=pass disabled=pass unretained_live=pass result_color_guards=pass gpu_consumers=same-and-next-command-buffer consumer_guards=pass\n",cases,queries);
+    if(failedCases){fprintf(stderr,"METAL_VISIBILITY_FAILED cases=%u failed_cases=%u guards=pass gpu_consumers=pass\n",cases,failedCases);return 1;}
+    printf("METAL_VISIBILITY cases=%u samples=1,2,4 queries_per_case=%u aspect_isolation=both,depth,none depth_stencil=pass multi_draw=pass no_draw=pass disabled=pass unretained_live=pass result_color_guards=pass gpu_consumers=same-and-next-command-buffer consumer_guards=pass\n",cases,queries);
     return 0;
 }
