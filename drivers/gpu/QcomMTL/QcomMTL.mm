@@ -6565,8 +6565,10 @@ void resourceBarrier(QcomMTLCommandBuffer *buffer,const id<MTLResource> resource
     auto parameters=[_buffer newInlineSnapshot:&p length:sizeof(p)];
     if(!parameters) {[_buffer fail:failure(@"Plane copy parameters allocation failed",MTLCommandBufferErrorOutOfMemory)];return NO;}
     GPU::Shader::Dispatch dispatch{};dispatch.registry=GPUPrograms::Registry;dispatch.version=GPU::Shader::Version;dispatch.program=program->id;
-    dispatch.groups[0]=(p.threads+63)/64;dispatch.groups[1]=dispatch.groups[2]=1;
-    dispatch.local[0]=64;dispatch.local[1]=dispatch.local[2]=1;
+    if(!GPU::Plane::copyLaunch(p.threads,dispatch.groups[0],dispatch.local[0])) {
+        [_buffer fail:failure(@"Invalid physical plane launch geometry",MTLCommandBufferErrorInvalidResource)];return NO;
+    }
+    dispatch.groups[1]=dispatch.groups[2]=dispatch.local[1]=dispatch.local[2]=1;
     dispatch.buffers[0]=plan->source.binding;dispatch.buffers[1]=plan->destination.binding;
     dispatch.buffers[2]={parameters->_resource.id,uint32_t(parameters->_nativeOffset),sizeof(p),0};
     uint64_t elements=0;unsigned dimensions=0;

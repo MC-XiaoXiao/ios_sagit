@@ -18,6 +18,14 @@ struct CopyPlan {
     Endpoint source{},destination{};
     bool snapshot=false;
 };
+// A full16MiB binding contains4,194,304 words.64-thread groups would
+// require65,536 groups, one beyond the admitted A5xx one-dimensional count.
+inline bool copyLaunch(uint32_t threads,uint32_t &groups,uint32_t &local) {
+    groups=local=0;
+    if(!threads || threads>MaxBufferBytes/4)return false;
+    local=threads>64u*Shader::MaxComputeGroups?128u:64u;
+    groups=(threads+local-1)/local;return groups<=Shader::MaxComputeGroups;
+}
 inline bool textureEndpoint(const Shader::Texture &t,uint64_t x,uint64_t y,
     uint64_t width,uint64_t height,Endpoint &out) {
     out={};uint64_t owned=0;uint32_t bytes=0;
