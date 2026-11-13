@@ -626,6 +626,7 @@ static int registryInfo(bool statisticsOnly=false,bool failuresOnly=false)
         "FrequencyObservation","CPUVoltageOwner",
         "GPUGMEMProgramReuseVersion","GPUGMEMLastEncodedProgramReuseHits",
         "GPUPrivateRingPrivileged","GPUPreemptionProbeEnabled","GPUPreemptionProbeResult","GPUPreemptionProbePhase","GPUPreemptionProbeSwitches","GPUPreemptionProbePrimaryPending","GPUPreemptionProbeReportV1",
+        "GPUPreemptionProbeSwitchStateV1","GPUPreemptionProbeRingStateV1",
             "GPUIndexSnapshotReuseVersion","GPUIndexLastEncodedSnapshotReuseHits","GPUIndexLastEncodedSnapshotAvoidedBytes",
         "IOGPUNativeComputePrivateMemoryVersion","IOGPUNativeGraphicsPrivateMemoryVersion","GPUPrivateMemoryLiveBytes","GPUPrivateMemoryJobs","GPUPrivateMemorySubmittedBytes",
         "GPURecoveryAttempts","GPURecoveryCount","GPURecoveryStage","GPURecoveryResult",
