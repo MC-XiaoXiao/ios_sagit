@@ -23,6 +23,7 @@ constexpr uint32_t Counter0=Control+64,Counter1=Control+128;
 constexpr uint32_t Read0=Control,Read1=Control+4,Marker0=Control+16,Marker1=Control+20,SecondaryFence=Control+24;
 constexpr uint32_t Writes=512,SwitchIRQ=1u<<8;
 constexpr uint32_t RestoreAddress=0x83c*4,SaveAddress=0x83e*4,SMMUInfo=0x840*4;
+constexpr uint32_t ReadPointerAddress=0x0804*4;
 constexpr uint32_t MaxPolls=10000,PollUS=10;
 constexpr uint64_t TimeoutNS=100000000;
 static_assert(!(Bytes&4095) && Counter1+64<=Control+4096,"bounded NC probe banks");
@@ -54,7 +55,7 @@ template<class Registers> GPU::Result Engine<Registers>::probePreemption(
     if(!ready())return GPU::Result::Offline;
     if(!memory.cpu || (reinterpret_cast<uintptr_t>(memory.cpu)&7) || memory.bytes!=Bytes ||
         (memory.address&4095) || !deviceRange(memory.address,Bytes))return GPU::Result::Invalid;
-    const auto primaryBase=read64(RBBase);
+    const auto primaryBase=read64(RBBase),primaryReadAddress=read64(ReadPointerAddress);
     auto overlap=[](uint64_t a,uint64_t n,uint64_t b,uint64_t m){return a<b+m && b<a+n;};
     if(overlap(memory.address,Bytes,primaryBase,RingDwords*4) || overlap(memory.address,Bytes,fenceVA,4096))return GPU::Result::Invalid;
     if(!refreshRead())return GPU::Result::Fault;
@@ -74,8 +75,11 @@ template<class Registers> GPU::Result Engine<Registers>::probePreemption(
         const auto offset=which?Record1:Record0;
         for(unsigned i=0;i<RecordBytes/4;++i)cpu[offset/4+i]=0;
         auto *header=reinterpret_cast<PreemptionRecord *>(cpu+offset/4);
+        // rptr_addr is CP-saved hardware context (Linux a5xx_gpu.h), not
+        // immutable CPU seed data. Preserve the outgoing ring's actual value,
+        // even with NO_UPDATE; only the new ring receives our private shadow.
         *header={Magic,0,0,RingControl,which?0:read,which?0:write,
-            memory.address+(which?Read1:Read0),which?secondaryBase:primaryBase,memory.address+(which?Counter1:Counter0)};
+            which?memory.address+Read1:primaryReadAddress,which?secondaryBase:primaryBase,memory.address+(which?Counter1:Counter0)};
     }
     for(unsigned i=0;i<8;++i)cpu[Control/4+i]=0;
     for(unsigned i=0;i<32;++i)cpu[Counter0/4+i]=0;
@@ -92,7 +96,7 @@ template<class Registers> GPU::Result Engine<Registers>::probePreemption(
             const unsigned at=(which?Record1:Record0)/4;
             auto pair=[&](unsigned n){return cells[at+n]|(uint64_t(cells[at+n+1])<<32);};
             if(cells[at]!=Magic || cells[at+3]!=RingControl || cells[at+4]>=RingDwords || cells[at+5]>=RingDwords ||
-                pair(6)!=memory.address+(which?Read1:Read0) || pair(8)!=(which?secondaryBase:primaryBase) ||
+                pair(6)!=(which?memory.address+Read1:primaryReadAddress) || pair(8)!=(which?secondaryBase:primaryBase) ||
                 pair(10)!=memory.address+(which?Counter1:Counter0))return false;
         }
         return true;
@@ -201,7 +205,8 @@ template<class Registers> GPU::Result Engine<Registers>::probePreemption(
         if(status!=GPU::Result::Success || !healthy())return fail(status==GPU::Result::Success?GPU::Result::Fault:status);
         if(observed==report.sequence && read==write && !(r.read(Status)&~1u)) {
             if(report.switches!=2 || cells[Marker0/4]!=Writes+1 || cells[Marker1/4]!=2 || cells[SecondaryFence/4]!=1 ||
-                r.read(ContextSwitch) || read64(SaveAddress) || read64(RBBase)!=primaryBase)return fail(GPU::Result::Fault);
+                r.read(ContextSwitch) || read64(SaveAddress) || read64(RBBase)!=primaryBase ||
+                read64(ReadPointerAddress)!=primaryReadAddress)return fail(GPU::Result::Fault);
             r.write(RestoreAddress,0);r.write(RestoreAddress+4,0);r.write(InterruptMask,savedMask);
             report.phase=PreemptionProbeReport::Restored;return GPU::Result::Success;
         }
