@@ -6,7 +6,7 @@
 #include "AdrenoStartup.h"
 #include "AdrenoAddressSpace.h"
 #include "AdrenoMappedPages.h"
-#include "AdrenoPreemptionProbe.h"
+#include "AdrenoPriorityRings.h"
 #include "QcomGPUBuffer.h"
 #include "../../bus/QcomSMMU/ContextTLB.h"
 #include "../../bus/QcomSMMU/MappingLedger.h"
@@ -467,7 +467,7 @@ bool QcomGPUMapper::trimRetiredContextRoots(unsigned budget,unsigned &roots,unsi
 }
 QcomGPUAddressSpace *QcomGPUMapper::createAddressSpace(const QcomGPUBuffer *ring,const QcomGPUBuffer *ib,
     const QcomGPUBuffer *indices,const QcomGPUBuffer *scratch,QcomGPUBuffer *const *buffers,unsigned count,OSArray *commands,bool compositor,
-    const GPU::MappingBounds::Plan *bounds,const void *contextOwner,QcomGPUAddressSpace *retired,const QcomGPUBuffer *preemptionState) {
+    const GPU::MappingBounds::Plan *bounds,const void *contextOwner,QcomGPUAddressSpace *retired,const QcomGPUBuffer *preemptionState,const QcomGPUBuffer *priorityState) {
     using namespace QcomPower;
     namespace AS=GPU::Diagnostics::AddressSpaces;
     if(!fState || !ring || !ib || !buffers || count>GPU::Native::Memory::ResourcesPerJob ||
@@ -560,6 +560,12 @@ QcomGPUAddressSpace *QcomGPUMapper::createAddressSpace(const QcomGPUBuffer *ring
                 status=Adreno::PreemptionProbe::mapPrivate(p.tables,preemptionState->address,source);
             }
         }
+        if(status==OK && priorityState) {
+            if(priorityState->backing()!=priorityState || !priorityState->mappedBy(this) ||
+                priorityState->length!=Adreno::PriorityRings::Bytes || !priorityState->gpuWritable())status=Invalid;
+            else {Adreno::PinnedBufferPages<QcomGPUBuffer> source{priorityState,0};
+                status=Adreno::PriorityRings::mapPrivate(p.tables,priorityState->address,source);}
+        }
         for(unsigned i=0;i<count;++i)if(!buffers[i]){status=Invalid;break;}
         for(unsigned i=0;i<count && status==OK;++i) {
             // Separate IOSurface imports retain separate views of the same
@@ -621,6 +627,10 @@ QcomGPUAddressSpace *QcomGPUMapper::createAddressSpace(const QcomGPUBuffer *ring
     bool fault=s.fault;IOLockUnlock(s.lock);
     if(status!=OK){space->release();space=nullptr;}
     if(fault)s.owner->mapperFault();return space;
+}
+uint64_t QcomGPUMapper::kernelContext() const {
+    if(!fState || !fState->lock)return 0;auto &s=*fState;IOLockLock(s.lock);
+    const auto root=s.ready && !s.fault?s.contract.ttbr:0;IOLockUnlock(s.lock);return root;
 }
 bool QcomGPUMapper::kernelContextSelected() const {
     if(!fState || !fState->lock)return false;auto &s=*fState;IOLockLock(s.lock);

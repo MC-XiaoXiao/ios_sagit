@@ -1,0 +1,233 @@
+// SPDX-License-Identifier: BSD-2-Clause
+#pragma once
+#include "AdrenoPreemptionProbe.h"
+
+namespace Adreno {
+namespace PriorityRings {
+constexpr unsigned Count=4,Page=4096,RecordPages=17;
+constexpr unsigned Roots=68*Page,MMU=69*Page,Control=70*Page;
+constexpr unsigned Fence=98*Page,Bytes=102*Page;
+constexpr uint32_t Guard=0x7b19a3d5;
+constexpr unsigned record(unsigned i){return i*RecordPages*Page;}
+constexpr unsigned ring(unsigned i){return (71+(i-1)*9)*Page;}
+constexpr unsigned cursor(unsigned i){return Roots+i*16;}
+constexpr unsigned counter(unsigned i){return Control+i*64;}
+constexpr unsigned readPointer(unsigned i){return Control+256+i*8;}
+constexpr unsigned fence(unsigned i){return Fence+(i-1)*Page;}
+static_assert(record(3)+65536<Roots && ring(3)+RingDwords*4<Fence && fence(3)+Page<Bytes,"disjoint priority banks and guards");
+// KGSL d152ec623891d141ad5231ef5033c068e82ba1b1: separate privileged
+// pagetable_desc, written by CP after TABLE_UPDATE, not CPU submission state.
+template<class Tables,class Pages> MMUStatus mapPrivate(Tables &tables,uint64_t address,Pages &pages) {
+    struct Slice {Pages &source;unsigned first;MMUStatus page(unsigned i,uint64_t &pa){return source.page(first+i,pa);}};
+    MMUStatus status=OK;
+    auto map=[&](unsigned at,unsigned bytes,unsigned role) {
+        if(status!=OK)return;Slice source{pages,at/Page};
+        status=role==0?tables.mapCPReadWrite(address+at,bytes/Page,source):
+            role==1?tables.mapCPReadOnly(address+at,bytes/Page,source):
+            tables.map(address+at,bytes/Page,source,role==2?1:3);
+    };
+    for(unsigned i=0;i<Count;++i)map(record(i),65536,0);
+    map(Roots,Page,0);map(MMU,Page,1);map(Control,Page,3);
+    for(unsigned i=1;i<Count;++i)map(ring(i),RingDwords*4,2);
+    return status; // fences and all guard pages stay absent from private roots
+}
+}
+
+// One hardware CP, four independently owned submission/completion channels.
+// The GPU gate serializes this object. No user PM4 or user address chooses a
+// context bank. Checkpoints currently follow complete jobs, after kernel return
+// and real CACHE_FLUSH_TS; shader/GMEM fine-grain checkpoints are not enabled.
+template<class Registers> class PriorityEngine {
+    Registers &r;
+    uint32_t *arena=nullptr;uint64_t arenaVA=0,kernelRoot=0,primaryVA=0,primaryReadVA=0;
+    unsigned current=0,target=0;bool configured=false,pending=false,broken=false;
+    uint64_t requestedAt=0;uint32_t outgoingWrite=0;
+    uint32_t desired[PriorityRings::Count]{},heldRead[PriorityRings::Count]{};
+    struct View {
+        PriorityEngine &owner;unsigned id;
+        uint32_t read(uint32_t reg){return owner.read(id,reg);}
+        void write(uint32_t reg,uint32_t value){owner.write(id,reg,value);}
+        void publish(){owner.r.publish();}void acquire(){owner.r.acquire();}
+        void delay(unsigned us){owner.r.delay(us);}
+        uint64_t nanoseconds(){return owner.r.nanoseconds();}
+    };
+    struct Channel {
+        View io;Engine<View> engine;
+        Channel(PriorityEngine &owner,unsigned id):io{owner,id},engine(io){}
+    } channels[PriorityRings::Count]={{*this,0},{*this,1},{*this,2},{*this,3}};
+    uint64_t pair(uint32_t reg){return r.read(reg)|(uint64_t(r.read(reg+4))<<32);}
+    PreemptionRecord &record(unsigned id){return *reinterpret_cast<PreemptionRecord *>(arena+PriorityRings::record(id)/4);}
+    uint64_t base(unsigned id) const{return id?arenaVA+PriorityRings::ring(id):primaryVA;}
+    uint32_t read(unsigned id,uint32_t reg) {
+        if(configured && reg==RBRead && (pending || id!=current))return pending?heldRead[id]:record(id).read;
+        if(configured && reg==RBWrite)return desired[id];
+        return r.read(reg);
+    }
+    void write(unsigned id,uint32_t reg,uint32_t value) {
+        if(reg==RBWrite) {
+            desired[id]=value;
+            if(configured && (pending || id!=current))return;
+        }
+        r.write(reg,value);
+    }
+    unsigned owner(const ExecutionToken &token) const {
+        for(unsigned i=0;i<PriorityRings::Count;++i)if(token.owner==&channels[i].engine)return i;
+        return PriorityRings::Count;
+    }
+    GPU::Result failed(bool timeout=false) {broken=true;if(timeout)++timeouts;return timeout?GPU::Result::Timeout:GPU::Result::Fault;}
+    bool intact() {
+        using namespace PriorityRings;
+        for(unsigned i=0;i<Count;++i) {
+            const auto &p=record(i);
+            if(p.magic!=PreemptionProbe::Magic || p.control!=RingControl || p.base!=base(i) ||
+                p.counter!=arenaVA+counter(i) || p.readAddress!=(i?arenaVA+readPointer(i):primaryReadVA) ||
+                p.read>=RingDwords || p.write>=RingDwords || arena[(cursor(i)+12)/4]!=Guard)return false;
+            for(unsigned n=PriorityRings::record(i)+65536;n<PriorityRings::record(i)+RecordPages*Page;n+=4)if(arena[n/4]!=Guard)return false;
+        }
+        for(unsigned i=1;i<Count;++i)for(unsigned n=ring(i)+RingDwords*4;n<ring(i)+RingDwords*4+Page;n+=4)
+            if(arena[n/4]!=Guard)return false;
+        for(unsigned n=Bytes-Page;n<Bytes;n+=4)if(arena[n/4]!=Guard)return false;
+        return true;
+    }
+    GPU::Result switchesPoll() {
+        using namespace PreemptionProbe;
+        if(!configured)return GPU::Result::Success;
+        r.acquire();const auto irq=r.read(InterruptStatus);
+        if((irq&ErrorIRQs) || (r.read(CPInterruptStatus)&0x3f) || !intact())return failed();
+        if(irq&SwitchIRQ) {
+            if(!pending || r.read(ContextSwitch) || pair(RBBase)!=base(target) || r.read(RBControl)!=RingControl)return failed();
+            // Only the real completion IRQ transfers MMIO ownership. New posts
+            // during the switch remained software cursors, as in KGSL's WPTR
+            // update after preemption. Never write the outgoing hardware ring.
+            const auto &incoming=record(target);const auto restoredRead=r.read(RBRead);
+            if(r.read(RBWrite)!=incoming.write || pair(ReadPointerAddress)!=incoming.readAddress ||
+                restoredRead>=RingDwords || ((restoredRead-incoming.read)&(RingDwords-1))>
+                ((incoming.write-incoming.read)&(RingDwords-1)))return failed();
+            const auto &saved=record(current);
+            if(saved.write!=outgoingWrite || ((saved.read-heldRead[current])&(RingDwords-1))>
+                ((outgoingWrite-heldRead[current])&(RingDwords-1)))return failed();
+            r.write(InterruptClear,SwitchIRQ);current=target;pending=false;++switches;
+            r.write(RBWrite,desired[current]);
+        }
+        if(pending) {
+            const auto now=r.nanoseconds();if(now<requestedAt || now-requestedAt>=TimeoutNS)return failed(true);
+        }
+        return GPU::Result::Success;
+    }
+    GPU::Result schedule() {
+        using namespace PreemptionProbe;
+        if(!configured || pending)return GPU::Result::Success;
+        unsigned next=PriorityRings::Count;
+        for(unsigned i=0;i<PriorityRings::Count;++i) {
+            const auto readPointer=i==current?r.read(RBRead):record(i).read;
+            if(readPointer>=RingDwords)return failed();
+            heldRead[i]=readPointer;
+            if(next==PriorityRings::Count && readPointer!=desired[i])next=i;
+        }
+        if(next==PriorityRings::Count || next==current)return GPU::Result::Success;
+        if(r.read(ContextSwitch) || (r.read(InterruptStatus)&SwitchIRQ))return failed();
+        const auto *root=arena+PriorityRings::cursor(next)/4;
+        const uint64_t ttbr=root[0]|(uint64_t(root[1])<<32);
+        const PageTableContext context{ttbr,kernelRoot};
+        if((ttbr!=kernelRoot && !context.valid()) || root[2] || root[3]!=PriorityRings::Guard)return failed();
+        auto *mmu=arena+PriorityRings::MMU/4;
+        mmu[2]=uint32_t(ttbr);mmu[3]=uint32_t(ttbr>>32);mmu[5]=root[2];
+        record(next).write=desired[next];r.publish();
+        const uint64_t address=arenaVA+PriorityRings::record(next);
+        r.write(RestoreAddress,uint32_t(address));r.write(RestoreAddress+4,uint32_t(address>>32));
+        target=next;outgoingWrite=desired[current];requestedAt=r.nanoseconds();pending=true;++requests;
+        r.write(ContextSwitch,1);return GPU::Result::Success;
+    }
+public:
+    uint64_t requests=0,switches=0,timeouts=0;
+    explicit PriorityEngine(Registers &registers):r(registers){}
+    PriorityEngine(const PriorityEngine &)=delete;PriorityEngine &operator=(const PriorityEngine &)=delete;
+    bool ready() const{return !broken && channels[0].engine.ready();}
+    bool ownsHardware() const{return channels[0].engine.ownsHardware();}
+    bool enabled() const{return configured;}
+    void copyTimelines(uint64_t (&out)[PriorityRings::Count][4]) const {
+        for(unsigned i=0;i<PriorityRings::Count;++i) {
+            out[i][0]=i;out[i][1]=channels[i].engine.epoch();
+            out[i][2]=channels[i].engine.lastIssued();out[i][3]=channels[i].engine.lastCompleted();
+        }
+    }
+    bool switching() const{return pending;}
+    unsigned activeRing() const{return current;}
+    unsigned ringForPriority(uint32_t priority) const{return configured?4-priorityRank(priority):0;}
+    bool sameRing(const ExecutionToken &a,const ExecutionToken &b) const{return owner(a)<PriorityRings::Count && owner(a)==owner(b);}
+    bool belongsTo(const ExecutionToken &a,unsigned id) const{return id<PriorityRings::Count && owner(a)==id;}
+    uint32_t lastIssued(unsigned id=0) const{return id<PriorityRings::Count?channels[id].engine.lastIssued():0;}
+    uint32_t lastCompleted(unsigned id=0) const{return id<PriorityRings::Count?channels[id].engine.lastCompleted():0;}
+    bool executionSubmitted(const ExecutionToken &t) const{const auto i=owner(t);return ready() && i<PriorityRings::Count && channels[i].engine.executionSubmitted(t);}
+    bool executionDone(const ExecutionToken &t) const{const auto i=owner(t);return executionSubmitted(t) && t.sequence<=lastCompleted(i);}
+    GPU::Result start(const PlatformContract &p,volatile uint32_t *ring,uint64_t ringVA,volatile uint32_t *fence,uint64_t fenceVA,EngineStartOptions o={}) {
+        if(configured)return GPU::Result::Invalid;broken=false;current=target=0;pending=false;primaryVA=ringVA;
+        return channels[0].engine.start(p,ring,ringVA,fence,fenceVA,o);
+    }
+    GPU::Result enable(uint32_t *cpu,uint64_t address,uint64_t root) {
+        using namespace PriorityRings;
+        if(!ready() || configured || !cpu || (reinterpret_cast<uintptr_t>(cpu)&7) || (address&4095) || !deviceRange(address,Bytes) || !root ||
+            lastIssued()!=lastCompleted() || r.read(RBRead)!=r.read(RBWrite) || pair(PreemptionProbe::SMMUInfo) ||
+            r.read(ContextSwitch) || (r.read(InterruptStatus)&PreemptionProbe::SwitchIRQ))return GPU::Result::Invalid;
+        arena=cpu;arenaVA=address;kernelRoot=root;primaryReadVA=pair(PreemptionProbe::ReadPointerAddress);
+        for(unsigned n=0;n<Bytes/4;++n)arena[n]=Guard;
+        for(unsigned i=0;i<Count;++i) {
+            for(unsigned n=PriorityRings::record(i)/4;n<(PriorityRings::record(i)+65536)/4;++n)arena[n]=0;
+            auto &p=record(i);p={PreemptionProbe::Magic,0,0,RingControl,i?0:r.read(RBRead),i?0:r.read(RBWrite),
+                i?address+readPointer(i):primaryReadVA,base(i),address+counter(i)};
+            for(unsigned n=0;n<64/4;++n)arena[counter(i)/4+n]=0;
+            auto *cursor=arena+PriorityRings::cursor(i)/4;cursor[0]=uint32_t(root);cursor[1]=uint32_t(root>>32);cursor[2]=0;
+            desired[i]=p.write;heldRead[i]=p.read;
+        }
+        auto *mmu=arena+MMU/4;mmu[0]=0x3618cda3;mmu[1]=0;mmu[2]=uint32_t(root);mmu[3]=uint32_t(root>>32);mmu[4]=0xdecafbad;mmu[5]=0;
+        configured=true;
+        for(unsigned i=1;i<Count;++i) {
+            const auto attached=channels[i].engine.attachParked(arena+ring(i)/4,address+ring(i),arena+fence(i)/4,address+fence(i));
+            if(attached!=GPU::Result::Success)return failed();
+            if(channels[i].engine.armPreemption(address+PriorityRings::record(i),address+PriorityRings::cursor(i))!=GPU::Result::Success)return failed();
+        }
+        r.publish();r.write(PreemptionProbe::SMMUInfo,uint32_t(address+MMU));r.write(PreemptionProbe::SMMUInfo+4,uint32_t((address+MMU)>>32));
+        const auto primed=channels[0].engine.armPreemption(address+PriorityRings::record(0),address+PriorityRings::cursor(0),true);
+        if(primed!=GPU::Result::Success){broken=true;return primed;}
+        r.write(InterruptMask,r.read(InterruptMask)|PreemptionProbe::SwitchIRQ);
+        return intact()?GPU::Result::Success:failed();
+    }
+    GPU::Result kick(){if(!ready())return GPU::Result::Offline;const auto status=switchesPoll();return status==GPU::Result::Success?schedule():status;}
+    GPU::Result poll(uint32_t &done) {
+        if(!ready())return GPU::Result::Offline;
+        auto result=switchesPoll();if(result!=GPU::Result::Success)return result;
+        for(unsigned i=0;i<(configured?PriorityRings::Count:1);++i) {
+            uint32_t observed=0;result=channels[i].engine.poll(observed);if(result!=GPU::Result::Success){broken=true;return result;}
+            if(!i)done=observed;
+        }
+        return schedule();
+    }
+    bool submissionSpace(uint32_t n,bool profile,unsigned id=0){return ready() && id<(configured?PriorityRings::Count:1) && channels[id].engine.submissionSpace(n,profile);}
+    GPU::Result postBatch(const IndirectBuffer *b,uint32_t n,uint32_t &s,const PageTableContext *c=nullptr,ExecutionToken *t=nullptr,uint64_t phase=0,
+        const ExecutionToken *deps=nullptr,uint32_t depCount=0,unsigned id=0) {
+        if(!ready())return GPU::Result::Offline;
+        if(id>=(configured?PriorityRings::Count:1) || (configured && !t))return GPU::Result::Invalid;
+        const auto result=channels[id].engine.postBatch(b,n,s,c,t,phase,deps,depCount);
+        // Posting owns the receipt even if scheduling subsequently faults. The
+        // driver records this post before poll/stop drains the entire graph.
+        return result;
+    }
+    GPU::Result post(uint64_t a,uint32_t n,uint32_t &s,const PageTableContext *c=nullptr,ExecutionToken *t=nullptr,uint64_t phase=0,
+        const ExecutionToken *deps=nullptr,uint32_t depCount=0,unsigned id=0) {
+        const IndirectBuffer ib{a,n,0};return postBatch(&ib,1,s,c,t,phase,deps,depCount,id);
+    }
+    bool executionInterval(const ExecutionToken &t,uint64_t &a,uint64_t &b){const auto i=owner(t);return ready() && i<PriorityRings::Count && channels[i].engine.executionInterval(t,a,b);}
+    bool executionCoreInterval(const ExecutionToken &t,uint64_t &a,uint64_t &b){const auto i=owner(t);return ready() && i<PriorityRings::Count && channels[i].engine.executionCoreInterval(t,a,b);}
+    bool executionBusyInterval(const ExecutionToken &t,uint64_t &a,uint64_t &b){const auto i=owner(t);return ready() && i<PriorityRings::Count && channels[i].engine.executionBusyInterval(t,a,b);}
+    bool retireExecution(const ExecutionToken &t){const auto i=owner(t);return ready() && i<PriorityRings::Count && channels[i].engine.retireExecution(t);}
+    GPU::Result probeEvents(EventProbeReport &p){return configured?GPU::Result::Busy:channels[0].engine.probeEvents(p);}
+    GPU::Result probePreemption(const PreemptionProbeMemory &m,PreemptionProbeReport &p){return configured?GPU::Result::Busy:channels[0].engine.probePreemption(m,p);}
+    template<class F> GPU::Result idlePowerTransition(F f){return configured?GPU::Result::Busy:channels[0].engine.idlePowerTransition(f);}
+    bool stop() {
+        const bool stopped=channels[0].engine.stop();if(!stopped)return false;
+        for(unsigned i=1;i<PriorityRings::Count;++i)if(!channels[i].engine.stop())return false;
+        if(configured){r.write(PreemptionProbe::SMMUInfo,0);r.write(PreemptionProbe::SMMUInfo+4,0);}
+        configured=pending=false;return true;
+    }
+};
+}

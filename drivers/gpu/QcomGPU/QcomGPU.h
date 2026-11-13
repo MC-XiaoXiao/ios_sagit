@@ -8,7 +8,7 @@
 #include <IOKit/IOTimerEventSource.h>
 #include <libkern/c++/OSArray.h>
 #include <libkern/c++/OSData.h>
-#include "AdrenoSubmit.h"
+#include "AdrenoPriorityRings.h"
 #include "AdrenoStartup.h"
 #include "QcomGPUBuffer.h"
 #include "GPUCacheMaintenance.h"
@@ -51,7 +51,7 @@ class QcomGPU : public IOGPU {
         void delay(unsigned);
         uint64_t nanoseconds();
     } fRegisters;
-    Adreno::Engine<Registers> fEngine{fRegisters};
+    Adreno::PriorityEngine<Registers> fEngine{fRegisters};
     IOMapper *fMapper = nullptr;
     QcomGPUPlatform *fPlatform = nullptr;
     QcomGPUNoC *fNoC = nullptr;
@@ -60,6 +60,7 @@ class QcomGPU : public IOGPU {
     QcomGPUBuffer *fRing = nullptr, *fFence = nullptr;
     QcomGPUBuffer *fFaultSnapshot = nullptr;
     QcomGPUBuffer *fPreemptionProbe = nullptr;
+    QcomGPUBuffer *fPriorityArena = nullptr;
     QcomGPUAddressSpace *fPreemptionProbeSpace = nullptr;
     bool fPreemptionPrivateProbe = false;
     bool fFaultSnapshotAttempted = false;
@@ -78,7 +79,7 @@ class QcomGPU : public IOGPU {
         Adreno::ExecutionToken execution;
         uint32_t shaderOperations=0;
         uint32_t admissionDepth=0;
-        uint32_t ringDepth=0;
+        uint32_t ringDepth=0,hardwareRing=0;
         uint64_t copiedFramebufferBytes=0,framebufferPrimitives=0,copiedFramebuffer2DBytes=0,uncroppedFramebufferBytes=0,inplaceFramebufferPrimitives=0;
         bool hardwareDone=false,accessFailed=false,hardwarePhases=false;
         uint64_t fence = 0, submitted = 0;

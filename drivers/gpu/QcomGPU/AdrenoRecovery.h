@@ -8,9 +8,9 @@ struct RecoveryResult {GPU::Result result;RecoveryStage stage;bool dmaStopped;};
 // The caller closes admission, retires failed jobs without replay, and drains
 // old Family callbacks before entering. Guard checks real resource leases,
 // pinned firmware PTEs and the exact SMMU identity after every reset stage.
-template<class Registers,class Guard>
+template<class Registers,class Guard,class EngineType>
 RecoveryResult recover(const PlatformContract &cp,const FirmwareHandoff &firmware,
-    Registers &r,Guard &guard,Engine<Registers> &engine,volatile uint32_t *ring,uint64_t ringVA,
+    Registers &r,Guard &guard,EngineType &engine,volatile uint32_t *ring,uint64_t ringVA,
     volatile uint32_t *fence,uint64_t fenceVA) {
     Startup<Registers> startup(r);
     auto failed=[&](GPU::Result result,RecoveryStage stage) {

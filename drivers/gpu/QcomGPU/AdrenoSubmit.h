@@ -158,14 +158,29 @@ public:
         count+=n*6;
         return GPU::Result::Success;
     }
-    GPU::Result pageTable(uint64_t ttbr) {
+    GPU::Result preemption(uint64_t record,bool enabled) {
+        const uint32_t zero=0,one=1,address[]={uint32_t(record),uint32_t(record>>32)},mode[5]={};
+        const uint32_t allow=enabled?1:0;
+        if(packet(0x69,&zero,1)!=GPU::Result::Success || packet(0x5f,&zero,1)!=GPU::Result::Success ||
+            regs(0x83e,address,2)!=GPU::Result::Success || packet(0x5f,&one,1)!=GPU::Result::Success ||
+            packet(0x6a,&zero,1)!=GPU::Result::Success || packet(0x6c,mode,5)!=GPU::Result::Success ||
+            packet(0x1c,&allow,1)!=GPU::Result::Success)return GPU::Result::NoResources;
+        return GPU::Result::Success;
+    }
+    GPU::Result yield() {
+        const uint32_t data[]={0,0,1,1};return packet(0x6b,data,4);
+    }
+    GPU::Result pageTable(uint64_t ttbr,uint64_t cursor=0) {
+        if(cursor && ((cursor&15) || !deviceRange(cursor,16)))return GPU::Result::Invalid;
         // Kernel-only A5xx SMMU transition, never exposed as a vendor opcode.
         // Idle/ME ordering and APRIV follow the Qualcomm A5xx MMU model.
         uint32_t zero=0,one=1,table[]={uint32_t(ttbr),uint32_t(ttbr>>32),0};
         uint32_t invalidate[]={0x40000,1,0};
+        const uint32_t root[]={uint32_t(cursor),uint32_t(cursor>>32),uint32_t(ttbr),uint32_t(ttbr>>32),0};
         if (barrier()!=GPU::Result::Success || packet(0x5f,&zero,1)!=GPU::Result::Success ||
             reg(0x831,1)!=GPU::Result::Success || packet(0x13,nullptr,0)!=GPU::Result::Success ||
-            packet(0x53,table,3)!=GPU::Result::Success || packet(0x43,invalidate,3)!=GPU::Result::Success ||
+            packet(0x53,table,3)!=GPU::Result::Success ||
+            (cursor && packet(0x3d,root,5)!=GPU::Result::Success) || packet(0x43,invalidate,3)!=GPU::Result::Success ||
             reg(0x831,0)!=GPU::Result::Success || packet(0x5f,&one,1)!=GPU::Result::Success ||
             packet(0x13,nullptr,0)!=GPU::Result::Success) return GPU::Result::NoResources;
         return GPU::Result::Success;
@@ -290,7 +305,7 @@ struct PreemptionProbeReport;
 template <class Registers> class Engine {
     Registers &r;
     volatile uint32_t *ring = nullptr, *fence = nullptr;
-    uint64_t fenceVA = 0;
+    uint64_t fenceVA = 0,saveVA=0,rootCursorVA=0;
     uint32_t read = 0, write = 0, issued = 0, completed = 0;
     uint64_t executionEpoch=0;
     struct ExecutionRecord {uint32_t sequence=0;bool core=false,busy=false;} executions[ExecutionSlots]{};
@@ -342,9 +357,38 @@ public:
     bool ownsHardware() const { return owned; }
     uint32_t lastIssued() const { return issued; }
     uint32_t lastCompleted() const { return completed; }
+    uint64_t epoch() const{return executionEpoch;}
     bool executionSubmitted(const ExecutionToken &token) const {
         return ready() && token.owner==this && token.epoch && token.epoch==executionEpoch && token.sequence &&
             token.sequence<=issued && token.slot<ExecutionSlots && executions[token.slot].sequence==token.sequence;
+    }
+    // A parked ring has its own fence/epoch but does not own global MMIO.
+    GPU::Result attachParked(volatile uint32_t *ringCPU,uint64_t ringVA,
+        volatile uint32_t *fenceCPU,uint64_t completionVA) {
+        if(owned || online || executionEpoch==UINT64_MAX || !ringCPU || !fenceCPU ||
+            ((ringVA|completionVA)&4095) || !deviceRange(ringVA,RingDwords*4) ||
+            !deviceRange(completionVA,4096))return GPU::Result::Invalid;
+        ring=ringCPU;fence=fenceCPU;fenceVA=completionVA;read=write=issued=completed=0;
+        saveVA=rootCursorVA=0;++executionEpoch;for(auto &record:executions)record={};
+        *fence=0;broken=false;online=true;return GPU::Result::Success;
+    }
+    GPU::Result armPreemption(uint64_t record,uint64_t cursor,bool prime=false) {
+        if(!ready() || saveVA || rootCursorVA || ((record&4095) || (cursor&15)) ||
+            !deviceRange(record,65536) || !deviceRange(cursor,16) || issued!=completed || !refreshRead() || read!=write)
+            return GPU::Result::Invalid;
+        saveVA=record;rootCursorVA=cursor;
+        if(!prime)return GPU::Result::Success;
+        uint32_t words[32]{};Encoder e(words,32);
+        if(e.preemption(record,true)!=GPU::Result::Success || issued==UINT32_MAX)return GPU::Result::Invalid;
+        for(unsigned i=0;i<e.size();++i)put(words[i]);
+        timestamp(++issued);e=Encoder(words,32);if(e.yield()!=GPU::Result::Success)return GPU::Result::Invalid;
+        for(unsigned i=0;i<e.size();++i)put(words[i]);r.publish();r.write(RBWrite,write);
+        for(unsigned us=0;us<100000;us+=10) {
+            uint32_t done=0;const auto status=poll(done);if(status!=GPU::Result::Success)return status;
+            if(done==issued && read==write && read64(0x83e*4)==record)return GPU::Result::Success;
+            r.delay(10);
+        }
+        broken=true;return GPU::Result::Timeout;
     }
     GPU::Result probePreemption(const PreemptionProbeMemory &,PreemptionProbeReport &);
     // Optional startup proof, under the GPU gate and kernel page table. All
@@ -436,7 +480,7 @@ public:
         read = r.read(RBRead);
         if (read >= RingDwords || read != r.read(RBWrite)) return GPU::Result::Busy;
         ring = ringCPU; fence = fenceCPU; fenceVA = completionVA; write = read;
-        issued = completed = 0;++executionEpoch;
+        issued = completed = 0;saveVA=rootCursorVA=0;++executionEpoch;
         for(auto &record:executions)record={};
         broken = false; owned = true;
         r.write(InterruptMask, 0);
@@ -480,7 +524,7 @@ public:
         }
         // Includes the maximum context switch, timestamps, counter packets and
         // one coalesced dependency wait. The caller reserves this until post.
-        return ((read-write-1)&(RingDwords-1))>=4*count+128;
+        return ((read-write-1)&(RingDwords-1))>=4*count+(saveVA?192:128);
     }
     GPU::Result postBatch(const IndirectBuffer *buffers,uint32_t count,uint32_t &sequence,const PageTableContext *context=nullptr,ExecutionToken *profile=nullptr,uint64_t phaseVA=0,
         const ExecutionToken *dependencies=nullptr,uint32_t dependencyCount=0) {
@@ -502,9 +546,10 @@ public:
             const auto &b=buffers[i];
             if(b.reserved || !b.words || b.words>IBDwords || (b.address&3) || !deviceRange(b.address,uint64_t(b.words)*4))return GPU::Result::Invalid;
         }
-        uint32_t before[32]={},after[32]={};Encoder enter(before,32),leave(after,32);
-        if (context && (!context->valid() || enter.pageTable(context->job)!=GPU::Result::Success ||
-            leave.pageTable(context->kernel)!=GPU::Result::Success)) return GPU::Result::Invalid;
+        uint32_t before[32]={},after[32]={},preemptWords[32]={};Encoder enter(before,32),leave(after,32),preempt(preemptWords,32);
+        if(saveVA && preempt.preemption(saveVA,false)!=GPU::Result::Success)return GPU::Result::Invalid;
+        if (context && (!context->valid() || enter.pageTable(context->job,rootCursorVA)!=GPU::Result::Success ||
+            leave.pageTable(context->kernel,rootCursorVA)!=GPU::Result::Success)) return GPU::Result::Invalid;
         // Reuse the existing leave barrier; do not add an extra idle/drain to
         // obtain a phase timestamp. Keep this guard coupled to pageTable().
         if(phaseVA && (leave.size()<2 || after[0]!=packet7(0x12,0) || after[1]!=packet7(0x26,0)))return GPU::Result::Invalid;
@@ -522,13 +567,14 @@ public:
         const bool core=profile && r.read(0x0bb0*4)==0 && (r.read(0x0464*4)&1);
         const bool busy=profile && r.read(0x046b*4)==6 && (r.read(0x0464*4)&1);
         if(issued==UINT32_MAX)return GPU::Result::NoResources;
-        if (((read - write - 1) & (RingDwords - 1)) < 4*count+5+enter.size()+leave.size()+waiting.size()+(profile?21:0)+(core?8:0)+(busy?8:0)+(phaseVA?8:0))
+        if (((read - write - 1) & (RingDwords - 1)) < 4*count+5+enter.size()+leave.size()+waiting.size()+preempt.size()+(profile?21:0)+(core?8:0)+(busy?8:0)+(phaseVA?8:0)+(saveVA?13:0))
             return GPU::Result::Busy;
         const uint32_t next=issued+1,offset=ExecutionBase+slot*ExecutionStride;
         // Every preceding job exits to the kernel tree before signaling its
         // global timestamp. Poll that protected backing BEFORE selecting the
         // consumer's private tree, which never maps the global fence page.
         for(unsigned i=0;i<waiting.size();++i)put(waitWords[i]);
+        for(unsigned i=0;i<preempt.size();++i)put(preemptWords[i]);
         if(profile) {
             for(unsigned i=0;i<ExecutionStride/4;++i)fence[offset/4+i]=0;
             put(packet7(0x26,0));put(packet7(0x13,0));
@@ -562,6 +608,14 @@ public:
         sequence = ++issued;
         if(profile){executions[slot]={sequence,core,busy};*profile={executionEpoch,sequence,slot,this};}
         timestamp(sequence);
+        if(saveVA) {
+            // Native raster/GMEM IBs set a non-NULL render mode. After their
+            // real fence, mark the job finished before the ring checkpoint,
+            // matching KGSL a5xx_preemption_yield_enable/post_ibsubmit.
+            put(packet7(0x6c,5));for(unsigned i=0;i<5;++i)put(0);
+            put(packet7(0x1c,1));put(1);
+            const uint32_t data[]={0,0,1,1};put(packet7(0x6b,4));for(auto word:data)put(word);
+        }
         r.publish(); r.write(RBWrite, write); return GPU::Result::Success;
     }
     bool executionInterval(const ExecutionToken &token,uint64_t &begin,uint64_t &end) {

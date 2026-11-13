@@ -2717,7 +2717,7 @@ IOReturn QcomGPU::submitNative(QcomGPUCommandQueue *queue, IOGPUDevice *device,
         if(result==kIOReturnSuccess) {
             auto *retired=queue->takeRetiredAddressSpace();
             job.addressSpace=mapper?mapper->createAddressSpace(fRing,job.ib,job.indices,job.scratch,job.buffers,job.bufferCount,
-                job.commandBuffers,ticket->compositor,mappingPlan,queue,retired):nullptr;
+                job.commandBuffers,ticket->compositor,mappingPlan,queue,retired,nullptr,fPriorityArena):nullptr;
             if(retired)retired->release();
             if(!job.addressSpace)result=kIOReturnNoResources;
         }

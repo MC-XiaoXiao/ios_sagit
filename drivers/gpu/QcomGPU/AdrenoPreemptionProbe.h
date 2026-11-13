@@ -50,18 +50,10 @@ template<class Tables,class Pages> MMUStatus mapPrivate(Tables &tables,uint64_t 
     return status;
 }
 inline GPU::Result prefix(Encoder &e,uint64_t record,bool enabled) {
-    const uint32_t zero=0,one=1,address[]={uint32_t(record),uint32_t(record>>32)};
-    // Ring-level only. No fine-grain/IB checkpoint, GMEM or MMU restore claim.
-    if(e.packet(0x69,&zero,1)!=GPU::Result::Success || e.packet(0x5f,&zero,1)!=GPU::Result::Success ||
-        e.regs(SaveAddress/4,address,2)!=GPU::Result::Success || e.packet(0x5f,&one,1)!=GPU::Result::Success ||
-        e.packet(0x6a,&zero,1)!=GPU::Result::Success)return GPU::Result::NoResources;
-    const uint32_t mode[5]={};const uint32_t yield=enabled?1:0;
-    if(e.packet(0x6c,mode,5)!=GPU::Result::Success || e.packet(0x1c,&yield,1)!=GPU::Result::Success)return GPU::Result::NoResources;
-    return GPU::Result::Success;
+    return e.preemption(record,enabled);
 }
 inline GPU::Result yield(Encoder &e) {
-    // NULL destination suppresses a data write; request the real CP_SW IRQ.
-    const uint32_t values[]={0,0,1,1};return e.packet(0x6b,values,4);
+    return e.yield();
 }
 }
 struct PreemptionProbeMemory {

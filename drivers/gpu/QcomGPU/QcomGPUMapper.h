@@ -46,8 +46,9 @@ public:
     QcomGPUAddressSpace *createAddressSpace(const QcomGPUBuffer *,const QcomGPUBuffer *,
         const QcomGPUBuffer *,const QcomGPUBuffer *,QcomGPUBuffer *const *,unsigned,OSArray *commands=nullptr,bool compositor=false,
         const GPU::MappingBounds::Plan *bounds=nullptr,const void *contextOwner=nullptr,
-        QcomGPUAddressSpace *retired=nullptr,const QcomGPUBuffer *preemptionState=nullptr); // borrowed; kernel-owned CP banks only
+        QcomGPUAddressSpace *retired=nullptr,const QcomGPUBuffer *preemptionState=nullptr,const QcomGPUBuffer *priorityState=nullptr); // borrowed; kernel-owned CP banks only
     bool restoreKernelContext(); // real ME/PFP halt and AXI drain required
+    uint64_t kernelContext() const;
     bool kernelContextSelected() const; // read-only check; permits a recorded non-stalled fault
     bool probeContextSelected(uint64_t ttbr) const; // read-only registered-root observation
     bool retainsMemory(IOMemoryDescriptor *) const;

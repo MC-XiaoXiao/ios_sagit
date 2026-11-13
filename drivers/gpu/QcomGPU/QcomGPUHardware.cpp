@@ -183,6 +183,12 @@ IOReturn QcomGPU::startEngineAction(OSObject *object,void *handoff,void *,void *
     }
     const auto verified=gpu->verifyAddressSpaces();
     kprintf("QcomGPU: private address-space self-test result=%x passed=%u\n",verified,gpu->fPrivateAddressSpacesVerified);
+    if(verified==kIOReturnSuccess && gpu->fPriorityArena) {
+        if(!mapper || !mapper->kernelContextSelected())return kIOReturnIOError;
+        const auto enabled=gpu->fEngine.enable(static_cast<UInt32 *>(gpu->fPriorityArena->bytes()),
+            gpu->fPriorityArena->address,mapper->kernelContext());
+        if(enabled!=GPU::Result::Success){if(!gpu->fEngine.stop())gpu->quarantineHardware();return kIOReturnIOError;}
+    }
     return verified;
 }
 IOReturn QcomGPU::mapperFaultAction(OSObject *object,void *,void *,void *,void *) {
@@ -404,6 +410,13 @@ void QcomGPU::publishStatistics()
 {
     setProperty("GPUDeviceDependencyJobs",fDeviceDependencyJobs,64);
     setProperty("GPUDeviceDependencySources",fDeviceDependencySources,64);
+    uint64_t priorityTimelines[Adreno::PriorityRings::Count][4]{};fEngine.copyTimelines(priorityTimelines);
+    setProperty("GPUPriorityRingTimelinesV1",priorityTimelines,sizeof(priorityTimelines));
+    setProperty("GPUPriorityRingVersion",fEngine.enabled()?1:0,32);
+    setProperty("GPUPriorityRingRequests",fEngine.requests,64);
+    setProperty("GPUPriorityRingSwitches",fEngine.switches,64);
+    setProperty("GPUPriorityRingTimeouts",fEngine.timeouts,64);
+    setProperty("GPUPriorityRingActive",fEngine.activeRing(),32);
     setProperty("GPUFenceDependencyBarriers",fFenceDependencyBarriers,64);
     setProperty("GPUFenceDependencyGPUWaits",fFenceDependencyGPUWaits,64);
     setProperty("GPUPrivateMemoryLiveBytes",fPrivateMemoryBytes,64);
@@ -695,6 +708,12 @@ IOReturn QcomGPU::configureHardware(IOService *provider)
     fRing = QcomGPUBuffer::allocate(Adreno::RingDwords * 4, fMapper);
     fFence = QcomGPUBuffer::allocate(GPU::PageBytes, fMapper);
     if (!fRing || !fFence) return kIOReturnIOError;
+    UInt32 priorityRings=0;PE_parse_boot_argn("gpu-priority-rings",&priorityRings,sizeof(priorityRings));
+    if(priorityRings==1) {
+        if(!fRingPipeline || fDomainResumeEnabled)return kIOReturnBadArgument; // domain-resume integration remains separate
+        fPriorityArena=QcomGPUBuffer::allocate(Adreno::PriorityRings::Bytes,fMapper);
+        if(!fPriorityArena)return kIOReturnNoMemory;
+    }
     UInt32 preemptionProbe=0;PE_parse_boot_argn("gpu-preemption-probe",&preemptionProbe,sizeof(preemptionProbe));
     fPreemptionPrivateProbe=preemptionProbe==2;
     setProperty("GPUPreemptionProbeEnabled",preemptionProbe==1 || fPreemptionPrivateProbe);
@@ -739,7 +758,7 @@ IOReturn QcomGPU::verifyAddressSpaces()
     if(encoder.fill(probe->address,4,pattern)!=GPU::Result::Success || encoder.barrier()!=GPU::Result::Success) {
         finishJob(job,false);return kIOReturnNoResources;
     }
-    job.addressSpace=mapper->createAddressSpace(fRing,job.ib,nullptr,nullptr,job.buffers,job.bufferCount);
+    job.addressSpace=mapper->createAddressSpace(fRing,job.ib,nullptr,nullptr,job.buffers,job.bufferCount,nullptr,false,nullptr,nullptr,nullptr,nullptr,fPriorityArena);
     if(!job.addressSpace){finishJob(job,false);return kIOReturnNoResources;}
     const auto context=job.addressSpace->context();
     auto status=fEngine.post(job.ib->address,encoder.size(),job.sequence,&context);
@@ -1281,6 +1300,7 @@ void QcomGPU::releaseHardware()
     OSSafeReleaseNULL(fRing); OSSafeReleaseNULL(fFence); OSSafeReleaseNULL(fFaultSnapshot);
     OSSafeReleaseNULL(fPreemptionProbeSpace);
     OSSafeReleaseNULL(fPreemptionProbe);
+    OSSafeReleaseNULL(fPriorityArena);
     OSSafeReleaseNULL(fOperationActivity);
     OSSafeReleaseNULL(fJobHistory);
     OSSafeReleaseNULL(fMetalTiming);
@@ -1336,6 +1356,10 @@ IOReturn QcomGPU::recoverHardware() {
     }
     const auto privateTest=verifyAddressSpaces();
     if(privateTest!=kIOReturnSuccess){fRecoveryFailed=true;faultHardware();return privateTest;}
+    if(fPriorityArena) {
+        const auto enabled=fEngine.enable(static_cast<UInt32 *>(fPriorityArena->bytes()),fPriorityArena->address,mapper->kernelContext());
+        if(enabled!=GPU::Result::Success){fRecoveryFailed=true;faultHardware();return kIOReturnIOError;}
+    }
     ++fRecoveryCount;fState=GPU::FrameworkReady;
     if(fInterrupt)fInterrupt->enable();
     IOLog("QcomGPU: CP/GPMU restored after reset, fresh non-secure timestamp verified (recovery %u)\n",fRecoveryCount);
@@ -1488,14 +1512,19 @@ bool QcomGPU::deviceDependenciesBlocked(unsigned candidate,Adreno::ExecutionToke
     if(candidate>=fJobCount)return true;
     Adreno::ExecutionToken unique[Adreno::ExecutionSlots]{};
     auto append=[&](const Adreno::ExecutionToken &receipt) {
-        if(!fEngine.executionSubmitted(receipt))return false;
-        for(unsigned i=0;i<count;++i)if(unique[i].epoch==receipt.epoch && unique[i].sequence==receipt.sequence)return true;
+        if(!fEngine.executionSubmitted(receipt) || !fEngine.belongsTo(receipt,fJobs[(fJobHead+candidate)%GPU::MaxJobs].hardwareRing))return false;
+        for(unsigned i=0;i<count;++i)if(unique[i].owner==receipt.owner && unique[i].epoch==receipt.epoch && unique[i].sequence==receipt.sequence)return true;
         if(count==Adreno::ExecutionSlots)return false;
         unique[count++]=receipt;return true;
     };
     auto jobAt=[&](unsigned i)->const Job &{return fJobs[(fJobHead+i)%GPU::MaxJobs];};
     auto view=[&](unsigned i){Adreno::AdmissionCandidate c;c.issued=jobAt(i).sequence!=0;c.cancelled=jobAt(i).accessFailed;return c;};
     const auto &consumer=jobAt(candidate);
+    if(consumer.native)for(unsigned i=0;i<candidate;++i) {
+        const auto &prior=jobAt(i);
+        if(prior.native && prior.native->queue==consumer.native->queue && !prior.hardwareDone &&
+            prior.sequence && !fEngine.belongsTo(prior.execution,consumer.hardwareRing))return true;
+    }
     if(consumer.native)for(unsigned i=0;i<consumer.native->dependencyCount;++i) {
         auto *source=consumer.native->dependencies[i];if(!source)return true;
         if(source->done){if(source->result!=kIOReturnSuccess)return true;continue;}
@@ -1530,7 +1559,7 @@ bool QcomGPU::deviceDependenciesBlocked(unsigned candidate,Adreno::ExecutionToke
         // A later NC user retains its own buffer/PTE references. Retiring an
         // earlier timestamp needs no CPU invalidation of their shared backing.
         // The reverse direction still waits for the producer's real retirement.
-        if(device && left.sequence && right.sequence>left.sequence &&
+        if(device && left.sequence && fEngine.sameRing(left.execution,right.execution) && right.sequence>left.sequence &&
             fEngine.executionSubmitted(left.execution) && fEngine.executionSubmitted(right.execution))return Conflict::None;
         // A consumer cannot retire before an earlier producer. Only admission
         // of an unsubmitted consumer can replace that CPU wait with a CP wait.
@@ -1608,10 +1637,11 @@ IOReturn QcomGPU::scheduledAction(OSObject *owner,void *object,void *operation,v
         if(offset==gpu->fJobCount)return kIOReturnNoMemory;
         auto &job=gpu->fJobs[(gpu->fJobHead+offset)%GPU::MaxJobs];
         if(job.accessFailed)return kIOReturnNoMemory;
+        job.hardwareRing=gpu->fEngine.ringForPriority(ticket->queue->priority());
         if((!gpu->fRingPipeline && gpu->fActiveJob<GPU::MaxJobs) || gpu->dispatchBlocked(offset) ||
             ticket->surfaceAccess().state!=GPU::Native::SurfaceAccessState::Ready)return kIOReturnNotReady;
         const auto count=job.commandList?job.commandList->getLength()/sizeof(Adreno::IndirectBuffer):1;
-        if(!gpu->fEngine.submissionSpace(count,gpu->fExecutionProfile || gpu->fRingPipeline))return kIOReturnNotReady;
+        if(!gpu->fEngine.submissionSpace(count,gpu->fExecutionProfile || gpu->fRingPipeline,job.hardwareRing))return kIOReturnNotReady;
         gpu->fPreparedSubmission=ticket;
         return kIOReturnSuccess;
     }
@@ -1685,14 +1715,14 @@ bool QcomGPU::dispatchNextJob(QcomGPUNativeSubmission *selected)
             if(!prepared){faultHardware();return false;}
             sampleNative(GPU::Diagnostics::CachePrepare,cacheBegin,cacheEnd,job.native->compositor);
         }
-        const auto depth=fEngine.lastIssued()-fEngine.lastCompleted()+1;
+        const auto depth=fEngine.lastIssued(job.hardwareRing)-fEngine.lastCompleted(job.hardwareRing)+1;
         const bool profile=fExecutionProfile || fRingPipeline;
         const uint64_t phaseVA=fExecutionProfile && job.native && job.addressSpace && job.scratch &&
             job.scratch->bytes() && job.scratch->length>=128 ? job.scratch->address+GPU::HardwarePhases::ScratchOffset:0;
         const auto postBegin=mach_absolute_time();
         auto status=job.commandList?fEngine.postBatch(static_cast<const Adreno::IndirectBuffer *>(job.commandList->getBytesNoCopy()),
-            job.commandList->getLength()/sizeof(Adreno::IndirectBuffer),job.sequence,addressSpace,profile?&job.execution:nullptr,phaseVA,dependencies,dependencyCount):
-            fEngine.post(job.ib->address,job.commandWords,job.sequence,addressSpace,profile?&job.execution:nullptr,phaseVA,dependencies,dependencyCount);
+            job.commandList->getLength()/sizeof(Adreno::IndirectBuffer),job.sequence,addressSpace,profile?&job.execution:nullptr,phaseVA,dependencies,dependencyCount,job.hardwareRing):
+            fEngine.post(job.ib->address,job.commandWords,job.sequence,addressSpace,profile?&job.execution:nullptr,phaseVA,dependencies,dependencyCount,job.hardwareRing);
         // Include Busy attempts as CPU work without reposting anything here.
         GPU::Diagnostics::add(job.cpuPhases.postTicks,mach_absolute_time()-postBegin);
         if(status==GPU::Result::Busy && !selected && fRingPipeline && fActiveJob<GPU::MaxJobs)return true;
@@ -1737,6 +1767,7 @@ bool QcomGPU::dispatchNextJob(QcomGPUNativeSubmission *selected)
         job.ringDepth=depth;
         if(job.native)sampleNative(GPU::Diagnostics::Kick,kickBegin,job.submitted,job.native->compositor);
         if(fActiveJob==GPU::MaxJobs)fActiveJob=index;
+        if(fEngine.kick()!=GPU::Result::Success){faultHardware(true);return false;}
         if(selected)return true;
         if(!fRingPipeline)return true;
     }
@@ -1768,7 +1799,7 @@ void QcomGPU::retireJobs()
     const auto observed=sampledPoll();
     for(unsigned i=0;i<fJobCount;++i) {
         auto &job=fJobs[(fJobHead+i)%GPU::MaxJobs];
-        if(!job.sequence || job.hardwareDone || job.sequence>completed)continue;
+        if(!job.sequence || job.hardwareDone || (fEngine.enabled()?!fEngine.executionDone(job.execution):job.sequence>completed))continue;
         const bool jobNative=job.native!=nullptr,jobCompositor=jobNative && job.native->compositor;
         if(!fExecutionProfile && job.execution.sequence && jobNative)captureNativeTiming(job,fEngine);
         if(fExecutionProfile && jobNative) {
@@ -1843,7 +1874,10 @@ void QcomGPU::retireJobs()
     }
     // Compaction changes indices; the watchdog follows actual execution.
     for(unsigned i=0;i<fJobCount;++i) {
-        const auto index=(fJobHead+i)%GPU::MaxJobs;const auto &job=fJobs[index];
+        const auto index=(fJobHead+i)%GPU::MaxJobs;auto &job=fJobs[index];
+        if(fEngine.enabled() && (fEngine.switching() || !fEngine.belongsTo(job.execution,fEngine.activeRing()))) {
+            job.progress.armed=false;continue;
+        }
         if(job.sequence && !job.hardwareDone && (fActiveJob==GPU::MaxJobs || job.sequence<fJobs[fActiveJob].sequence))fActiveJob=index;
     }
     reapPurgeable();if(fQuarantined)return;
@@ -1927,7 +1961,7 @@ IOReturn QcomGPU::submit(QcomGPUUserClient *client, IOExternalMethodArguments *a
         auto *target = client->fMemory[i]; target->retain(); target->beginGPUUse();
         job.buffers[job.bufferCount++] = target;
     }
-    job.client = client; client->retain(); job.queue = queue->handle;
+    job.client = client; client->retain(); job.queue = queue->handle;job.hardwareRing=fEngine.ringForPriority(1);
     job.fence = queue->issued + 1;job.commandWords=encoder.size();
     if(!platformReady()){finishJob(job,false);faultHardware();return kIOReturnIOError;}
     ++fJobCount; ++queue->pending; queue->issued = job.fence;
