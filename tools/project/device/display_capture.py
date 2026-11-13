@@ -19,6 +19,7 @@ from project.device.usb_console import open_port, ports, run_command
 MAX_BYTES = 4 * 1024 * 1024
 CHUNK_BYTES = 768
 READ_BYTES = 64 * CHUNK_BYTES
+MAX_STREAM_WIRE_BYTES = 12 * 1024 * 1024
 
 
 class SnapshotChanged(ValueError):
@@ -50,9 +51,10 @@ def snapshot_info(text: str) -> Snapshot:
     return info
 
 
-def range_rows(text: str, info: Snapshot, offset: int, count: int) -> dict[int, bytes]:
-    if not (0 < info.bytes <= MAX_BYTES and 0 <= offset < info.bytes
-            and 0 < count <= min(READ_BYTES, info.bytes - offset)):
+def range_rows(text: str, info: Snapshot, offset: int, count: int, *, stream: bool = False) -> dict[int, bytes]:
+    bounded = (offset == 0 and count == info.bytes) if stream else (
+        0 <= offset < info.bytes and 0 < count <= min(READ_BYTES, info.bytes - offset))
+    if not (0 < info.bytes <= MAX_BYTES and bounded):
         raise ValueError('Read range exceeds copied image bounds')
     if snapshot_info(text) != info:
         raise SnapshotChanged('Snapshot generation, image checksum or metadata changed')
@@ -79,13 +81,23 @@ def range_rows(text: str, info: Snapshot, offset: int, count: int) -> dict[int, 
 
 
 def collect(info: Snapshot, read_range: Callable[[int, int], str], retries: int = 3,
-            report_error: Callable[[dict], None] = lambda _: None) -> bytes:
+            report_error: Callable[[dict], None] = lambda _: None,
+            initial_rows: dict[int, bytes] | None = None) -> bytes:
     """Retry only missing/corrupt copied bytes, never the arm/input operation."""
     if not 1 <= retries <= 5:
         raise ValueError('Read attempts must be in 1..5')
     if not 0 < info.bytes <= MAX_BYTES:
         raise ValueError('Copied image exceeds bounds')
-    rows: dict[int, bytes] = {}
+    rows: dict[int, bytes] = dict(initial_rows) if initial_rows is not None else {}
+    if initial_rows is not None:
+        expected = {at: min(CHUNK_BYTES, info.bytes - at) for at in range(0, info.bytes, CHUNK_BYTES)}
+        if any(at not in expected or not isinstance(part, bytes) or len(part) != expected[at]
+               for at, part in rows.items()):
+            raise ValueError('Invalid initial copied rows')
+        # Keep a damaged full-stream response from producing thousands of
+        # single-row commands. The copied snapshot remains available.
+        if len(expected) - len(rows) > 64:
+            raise ValueError('Copied stream exceeds bounded row-repair budget')
 
     def read(offset, count):
         for attempt in range(retries):
@@ -99,7 +111,8 @@ def collect(info: Snapshot, read_range: Callable[[int, int], str], retries: int 
 
     for offset in range(0, info.bytes, READ_BYTES):
         count = min(READ_BYTES, info.bytes - offset)
-        rows.update(read(offset, count))
+        if initial_rows is None:
+            rows.update(read(offset, count))
         for at in range(offset, offset + count, CHUNK_BYTES):
             for attempt in range(retries):
                 if at in rows:
@@ -169,6 +182,7 @@ def main(argv=None) -> int:
     parser.add_argument('--serial', default='14DB4B75-26C9-57EB-BDFC-0EC03EB84BA5')
     parser.add_argument('--expected-boot-uuid', required=True)
     parser.add_argument('--output', type=Path, required=True, help='new host output directory')
+    parser.add_argument('--stream', action='store_true', help='encode the immutable PNG once; CRC-check all rows and repair only missing rows')
     parser.add_argument('--arm', action='store_true', help='arm exactly once before reading; requires a subsequent real display completion')
     parser.add_argument('--expected-generation', type=int, help='require this existing copied snapshot')
     parser.add_argument('--poll-seconds', type=float, default=5)
@@ -186,7 +200,7 @@ def main(argv=None) -> int:
     args.output.mkdir(parents=True, exist_ok=False)
     fd = open_port(devices[0][0])
     result = {'success': False, 'transport': 'usb', 'uart_used': False, 'persistent_written': False,
-              'expected_boot_uuid': args.expected_boot_uuid, 'arm_requested': args.arm,
+              'expected_boot_uuid': args.expected_boot_uuid, 'arm_requested': args.arm, 'stream_requested': args.stream,
               'arm_attempts': 0, 'arm_acknowledged': False, 'commands': [], 'read_errors': [],
               'scope': 'Immutable driver snapshot; copied read-lease boundary reported separately. Host PNG only, no optical presentation or performance claim'}
     guard = secrets.token_hex(16)
@@ -196,6 +210,7 @@ def main(argv=None) -> int:
 
     with (args.output / 'console.log').open('xb', buffering=0) as log:
         received = bytearray()
+        command_start = 0
 
         def receive(port, timeout):
             if not select.select([port], [], [], timeout)[0]:
@@ -203,19 +218,23 @@ def main(argv=None) -> int:
             data = os.read(port, 65536)
             if not data:
                 raise OSError('USB console disconnected')
+            if args.stream and len(received) - command_start + len(data) > MAX_STREAM_WIRE_BYTES:
+                raise ValueError('Copied stream exceeds bounded wire bytes; command not repeated')
             log.write(data)
             received.extend(data)
             return data
 
-        def command(text, allow_unavailable=False):
-            start = len(received)
+        def command(text, allow_unavailable=False, timeout=60):
+            nonlocal command_start
+            start = command_start = len(received)
+            started = time.monotonic()
             result['pending_command'] = text
             save()
-            status = run_command(fd, text, receive, 60, .015)
+            status = run_command(fd, text, receive, timeout, .015)
             result.pop('pending_command')
             output = bytes(received[start:])
             result['commands'].append({'command': text, 'status': status, 'response_bytes': len(output),
-                                       'response_sha256': hashlib.sha256(output).hexdigest()})
+                                       'response_sha256': hashlib.sha256(output).hexdigest(), 'elapsed_seconds': time.monotonic() - started})
             save()
             text = re.sub(r'\x1b\[[0-?]*[ -/]*[@-~]', '', output.decode(errors='replace')).replace('\r', '')
             if status and not (allow_unavailable and status == 1 and re.search(r'^SCANOUT_EXPORT unavailable=1$', text, re.M)):
@@ -249,7 +268,7 @@ def main(argv=None) -> int:
                 save()
             deadline = time.monotonic() + args.poll_seconds
             while True:
-                text = guarded('/System/Library/Extensions/displayctl scanout-export', allow_unavailable=True)
+                text = guarded('/System/Library/Extensions/displayctl scanout-export' + ('-stream' if args.stream else ''), allow_unavailable=True, timeout=600 if args.stream else 60)
                 if text is not None:
                     info = snapshot_info(text)
                     break
@@ -259,6 +278,10 @@ def main(argv=None) -> int:
             if args.expected_generation is not None and info.generation != args.expected_generation:
                 raise SnapshotChanged('Existing generation differs from requested generation')
             result['snapshot'] = info.__dict__
+            initial_rows = range_rows(text, info, 0, info.bytes, stream=True) if args.stream else None
+            if args.stream:
+                result['stream_valid_rows'] = len(initial_rows)
+                result['stream_missing_rows'] = (info.bytes + CHUNK_BYTES - 1) // CHUNK_BYTES - len(initial_rows)
             save()
 
             def read_range(offset, count):
@@ -269,7 +292,7 @@ def main(argv=None) -> int:
                 result['read_errors'].append(error)
                 save()
 
-            data = collect(info, read_range, args.read_attempts, record_error)
+            data = collect(info, read_range, args.read_attempts, record_error, initial_rows=initial_rows)
             validate_png(data, info)
             identity()
             destination = args.output / 'scanout.png'

@@ -1498,7 +1498,7 @@ static int streamScanoutPNG(NSData *pixels,size_t width,size_t height,size_t str
 }
 // Re-read only the driver's immutable CPU copy. This does not arm another
 // capture, touch a live IOSurface, or retain its retired display read fence.
-static int exportCachedScanout(uint64_t expected=0,uint64_t offset=0,uint64_t count=0) {
+static int exportCachedScanout(uint64_t expected=0,uint64_t offset=0,uint64_t count=0,bool stream=false) {
     mach_port_t iterator=0;
     auto status=IOServiceGetMatchingServices(0,IOServiceMatching("QcomDisplay"),&iterator);
     if(status)return 1;
@@ -1522,17 +1522,22 @@ static int exportCachedScanout(uint64_t expected=0,uint64_t offset=0,uint64_t co
        [snapshot[@"SourceAddress"] unsignedIntValue]!=[snapshot[@"SourceAddressAfter"] unsignedIntValue] ||
        (expected && expected!=generation)) {puts("SCANOUT_EXPORT invalid_or_changed=1");return 1;}
     NSData *png=encodeScanoutPNG(pixels,width,height,stride);if(!png)return 1;
-    if(expected && !ScanoutExport::range(png.length,offset,count))return 2;
+    // Stream retains this exact copied PNG for the whole bounded response.
+    // Small repair reads keep their existing independent range limit.
+    if(stream){offset=0;count=png.length;}
+    else if(expected && !ScanoutExport::range(png.length,offset,count))return 2;
     printf("SCANOUT_EXPORT version=1 generation=%u timestamp=%llu width=%lu height=%lu bytes=%lu crc32=%08x copied_read_lease=%u optical_verified=0\n",
         generation,timestamp,(unsigned long)width,(unsigned long)height,(unsigned long)png.length,ScanoutExport::crc32(png.bytes,png.length),lease);
-    if(!expected)return 0;
+    if(!expected && !stream)return 0;
     auto *bytes=static_cast<const uint8_t *>(png.bytes);
     const auto end=offset+count;
     for(auto at=offset;at<end;at+=ScanoutExport::ChunkBytes) {
+      @autoreleasepool {
         const auto n=std::min(uint64_t(ScanoutExport::ChunkBytes),end-at);
         NSData *part=[NSData dataWithBytes:bytes+at length:n];NSString *base64=[part base64EncodedStringWithOptions:0];
         printf("SCANOUT_EXPORT_DATA generation=%u offset=%llu bytes=%llu crc32=%08x data=%s\n",
             generation,(unsigned long long)at,(unsigned long long)n,ScanoutExport::crc32(part.bytes,part.length),base64.UTF8String);
+      }
     }
     printf("SCANOUT_EXPORT_END generation=%u offset=%llu bytes=%llu\n",generation,(unsigned long long)offset,(unsigned long long)count);
     return 0;
@@ -2623,7 +2628,7 @@ static int setupCycles(unsigned count,const char *prefix) {
     }
     printf("SETUP_CYCLES_END count=%u absolute=%llu\n",count,mach_absolute_time());return 0;
 }
-static const char displayUsage[] = "displayctl launch-app BUNDLE_ID | scanout-arm | scanout-export [GENERATION OFFSET BYTES] | timeline-binary | timeline | sample-display-state SECONDS | hold-display-on SECONDS | lease-history | frame-stats [raw] | wake-ui | display-on | display-off | backlight | brightness 0..4095 | native-brightness [NITS] | brightness-path | edr-state | gpu-state | setup-cycles COUNT driver [setup-NAME] | setup-button home|power | logical-image /private/var/tmp/setup-NAME.png | scanout-image /private/var/tmp/setup-NAME.png | diagnostic-file /private/var/tmp/setup-NAME.txt | diagnostic-image /private/var/tmp/setup-NAME.png | scanout|validate-scanout|validate-window|validate-retirement /private/var/tmp/PREFIX | stacks-pid PID | scanout-live | scanout-samples COUNT INTERVAL_MS | native-exception-window | registry | framebuffer | swap-test | swap-gpu | displays | displays-system | display-link | progress-ui | layer-test | layer-animation | identity | display-identities | display-apis | render-info | display-state | prepare-executable | bootstrap | screen-info | device-identity | invalidate-device-identity-cache | ui-scene | enter-desktop | keybag-state | invalidate-gestalt-cache | tasks | stacks | stacks-all | jobs | containers | initialize-persona | reboot\n";
+static const char displayUsage[] = "displayctl launch-app BUNDLE_ID | scanout-arm | scanout-export [GENERATION OFFSET BYTES] | scanout-export-stream | timeline-binary | timeline | sample-display-state SECONDS | hold-display-on SECONDS | lease-history | frame-stats [raw] | wake-ui | display-on | display-off | backlight | brightness 0..4095 | native-brightness [NITS] | brightness-path | edr-state | gpu-state | setup-cycles COUNT driver [setup-NAME] | setup-button home|power | logical-image /private/var/tmp/setup-NAME.png | scanout-image /private/var/tmp/setup-NAME.png | diagnostic-file /private/var/tmp/setup-NAME.txt | diagnostic-image /private/var/tmp/setup-NAME.png | scanout|validate-scanout|validate-window|validate-retirement /private/var/tmp/PREFIX | stacks-pid PID | scanout-live | scanout-samples COUNT INTERVAL_MS | native-exception-window | registry | framebuffer | swap-test | swap-gpu | displays | displays-system | display-link | progress-ui | layer-test | layer-animation | identity | display-identities | display-apis | render-info | display-state | prepare-executable | bootstrap | screen-info | device-identity | invalidate-device-identity-cache | ui-scene | enter-desktop | keybag-state | invalidate-gestalt-cache | tasks | stacks | stacks-all | jobs | containers | initialize-persona | reboot\n";
 
 int main(int argc, char **argv) {
     setbuf(stdout, nullptr);
@@ -2631,6 +2636,7 @@ int main(int argc, char **argv) {
         if(argc==3 && !strcmp(argv[1],"launch-app"))return launchApplication(argv[2]);
         if(argc==2 && !strcmp(argv[1],"scanout-arm"))return armScanoutCapture();
         if(argc==2 && !strcmp(argv[1],"scanout-export"))return exportCachedScanout();
+        if(argc==2 && !strcmp(argv[1],"scanout-export-stream"))return exportCachedScanout(0,0,0,true);
         if(argc==5 && !strcmp(argv[1],"scanout-export")) {
             uint64_t generation=0,offset=0,count=0;
             if(!ScanoutExport::decimal(argv[2],generation) || !generation || generation>UINT32_MAX ||
