@@ -2426,7 +2426,7 @@ IOReturn QcomGPU::submitNative(QcomGPUCommandQueue *queue, IOGPUDevice *device,
                 additionalTargets[i-1]=resolveTexture(d.colorTargets[i-1],true);if(!additionalTargets[i-1])colorTargetsValid=false;
             }
             auto &sampled=encodingBindings.sampled;sampled={};
-            UInt64 depth=d.depth.resource?resolvePlane(d.depth,GPU::Shader::Depth32):0;
+            UInt64 depth=d.depth.resource && GPU::Shader::depthFormat(d.depth.format)?resolvePlane(d.depth,d.depth.format):0;
             UInt64 stencil=d.stencil.resource?resolvePlane(d.stencil,GPU::Shader::Stencil8):0;
             if (d.registry != GPUPrograms::Registry || d.version != GPU::Shader::Version || !vertex || !fragment ||
                 vertex->stage != GPU::Shader::Vertex || fragment->stage != GPU::Shader::Fragment ||

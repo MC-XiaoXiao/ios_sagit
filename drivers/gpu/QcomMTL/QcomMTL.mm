@@ -185,7 +185,8 @@ uint32_t nativeColorFormat(MTLPixelFormat format) {
 bool colorFormat(MTLPixelFormat format) { return nativeColorFormat(format)!=0; }
 bool renderableColorFormat(MTLPixelFormat format) { return GPU::Shader::renderableColorFormat(nativeColorFormat(format)); }
 uint32_t nativeSwizzle(MTLTextureSwizzleChannels s) {return GPU::Shader::packSwizzle(s.red,s.green,s.blue,s.alpha);}
-bool depthFormat(MTLPixelFormat format) { return format==MTLPixelFormatDepth32Float || format==MTLPixelFormatDepth32Float_Stencil8; }
+bool depthFormat(MTLPixelFormat format) { return format==MTLPixelFormatDepth16Unorm || format==MTLPixelFormatDepth32Float || format==MTLPixelFormatDepth32Float_Stencil8; }
+uint32_t nativeDepthFormat(MTLPixelFormat format) {return format==MTLPixelFormatDepth16Unorm?GPU::Shader::Depth16:GPU::Shader::Depth32;}
 bool stencilFormat(MTLPixelFormat format) { return format==MTLPixelFormatStencil8 || format==MTLPixelFormatDepth32Float_Stencil8; }
 bool cubeTextureType(MTLTextureType type) {return type==MTLTextureTypeCube || type==MTLTextureTypeCubeArray;}
 bool arrayTextureType(MTLTextureType type) {return type==MTLTextureType2DArray || type==MTLTextureTypeCubeArray || type==MTLTextureType2DMultisampleArray;}
@@ -291,6 +292,7 @@ __attribute__((visibility("default")))
     BOOL _featureQueriesInitialized;
     BOOL _metalDiagnosticsEnabled;
     BOOL _renderClearEnabled;
+    BOOL _depth16Enabled;
     BOOL _emptyDiscardElisionEnabled;
     uint64_t _emptyDiscardPasses,_emptyDiscardClearOperations;
     BOOL _metalTimingEnabled;
@@ -316,6 +318,7 @@ __attribute__((visibility("default")))
 - (void)drainMemoryPressure:(uint64_t)generation serial:(uint64_t)serial remaining:(unsigned)remaining;
 - (BOOL)qcomRenderClearEnabled;
 - (BOOL)qcomSetRenderClearEnabled:(BOOL)enabled;
+- (BOOL)qcomSetDepth16Enabled:(BOOL)enabled;
 - (BOOL)qcomSetEmptyDiscardElisionEnabled:(BOOL)enabled;
 - (NSDictionary *)qcomEmptyDiscardStatistics;
 - (void)reportMetalTiming:(const GPU::MetalTiming::Record &)record;
@@ -1678,6 +1681,10 @@ QcomMTLLibrary *compileLibrary(QcomMTLDevice *device, NSData *data, BOOL msl, NS
     if(!_metalDiagnosticsEnabled)return NO;
     __atomic_store_n(&_renderClearEnabled,enabled,__ATOMIC_RELAXED);return YES;
 }
+- (BOOL)qcomSetDepth16Enabled:(BOOL)enabled {
+    if(!_metalDiagnosticsEnabled)return NO;
+    __atomic_store_n(&_depth16Enabled,enabled,__ATOMIC_RELAXED);return YES;
+}
 - (BOOL)qcomSetEmptyDiscardElisionEnabled:(BOOL)enabled {
     if(!_metalDiagnosticsEnabled)return NO;
     __atomic_store_n(&_emptyDiscardElisionEnabled,enabled,__ATOMIC_RELAXED);return YES;
@@ -2435,6 +2442,7 @@ static void reportUnsupportedMetalCall(id object,SEL selector) {
 - (id<MTLTexture>)textureWithDescriptor:(MTLTextureDescriptor *)d offset:(NSUInteger)offset placement:(BOOL)placement {
     if(placement!=(_type==MTLHeapTypePlacement))return nil;MTLResourceOptions effective=0;
     if(!d || ![self options:d.resourceOptions effective:&effective])return nil;
+    if(d.pixelFormat==MTLPixelFormatDepth16Unorm && !__atomic_load_n(&((QcomMTLDevice *)self.device)->_depth16Enabled,__ATOMIC_RELAXED))return nil;
     auto texture=[[QcomMTLTexture alloc] initLayoutWithDescriptor:d];uint64_t bytes=0;
     if(!texture || !GPU::MetalHeap::bufferSize(texture->_storageBytes,bytes))return nil;
     auto allocation=[self allocationWithBytes:NSUInteger(bytes) offset:offset];if(!allocation)return nil;
@@ -2858,12 +2866,13 @@ static void reportUnsupportedMetalCall(id object,SEL selector) {
     if (!color && (d.storageMode!=MTLStorageModePrivate ||
         (d.usage&~(MTLTextureUsageRenderTarget|MTLTextureUsagePixelFormatView|(depthFormat(d.pixelFormat)?MTLTextureUsageShaderRead:0))))) return nil;
     _width = d.width; _height = d.height; _depth=d.textureType==MTLTextureType3D?d.depth:0; _levels=d.mipmapLevelCount;
-    _bytesPerPixel=color?GPU::Shader::formatBytes(nativeColorFormat(d.pixelFormat)):d.pixelFormat==MTLPixelFormatStencil8?1:4;
+    _bytesPerPixel=color?GPU::Shader::formatBytes(nativeColorFormat(d.pixelFormat)):d.pixelFormat==MTLPixelFormatStencil8?1:d.pixelFormat==MTLPixelFormatDepth16Unorm?2:4;
     _type=d.textureType;_layers=d.arrayLength;_samples=d.sampleCount;_bytesPerPixel*=_samples;
     const auto nativeFormat=nativeColorFormat(d.pixelFormat);
     const bool tiled=tiledBacking && _samples==1 && nativeFormat==GPU::Shader::RG32Float;
     _minSliceStride=tiled?3:0;
     NSUInteger alignment=(tiled || !color || _depth || _samples>1 || _levels>1 || GPU::Shader::compressedFormat(nativeFormat))?64*_bytesPerPixel:64;
+    if(d.pixelFormat==MTLPixelFormatDepth16Unorm && _samples==1)alignment*=2;
     _pitch = (GPU::Shader::formatBlockColumns(uint32_t(_width),nativeFormat) * _bytesPerPixel + alignment-1) & ~(alignment-1);
     _stencilPitch = combined ? (_width*_samples+64*_samples-1)&~NSUInteger(64*_samples-1) : d.pixelFormat==MTLPixelFormatStencil8 ? _pitch : 0;
     _stencilOffset = combined ? _pitch*_height : 0;
@@ -2876,7 +2885,7 @@ static void reportUnsupportedMetalCall(id object,SEL selector) {
         if(_depth)_minSliceStride=_layout.level[_layout.levels-1].sliceStride;
     } else {
         GPU::Shader::Texture plane{1,0,uint32_t(_width),uint32_t(_height),uint32_t(_pitch),
-            _format==MTLPixelFormatStencil8?GPU::Shader::Stencil8:GPU::Shader::Depth32,uint32_t(_levels>1?_levels:0),0,
+            _format==MTLPixelFormatStencil8?GPU::Shader::Stencil8:nativeDepthFormat(_format),uint32_t(_levels>1?_levels:0),0,
             uint32_t(arrayTextureType(_type)?_layers:0),0,0,uint32_t(_samples>1?_samples:0)};
         if(!GPU::Shader::planeLayout(plane,plane.format,_layout))return nil;
         bytes=_layout.bytes;_layerStride=_layout.layerStride;
@@ -2892,6 +2901,7 @@ static void reportUnsupportedMetalCall(id object,SEL selector) {
     return [self initWithDevice:device descriptor:d tiledMemorylessBacking:NO];
 }
 - (instancetype)initWithDevice:(QcomMTLDevice *)device descriptor:(MTLTextureDescriptor *)d tiledMemorylessBacking:(BOOL)tiled {
+    if(d.pixelFormat==MTLPixelFormatDepth16Unorm && !__atomic_load_n(&device->_depth16Enabled,__ATOMIC_RELAXED))return nil;
     if(!(self=[self initLayoutWithDescriptor:d tiledMemorylessBacking:tiled]) || _storageBytes>device.maxBufferLength)return nil;
     if(_memoryless) {
         _memorylessDevice=device;_passBackingLock=[NSLock new];
@@ -2987,7 +2997,7 @@ static void reportUnsupportedMetalCall(id object,SEL selector) {
         const bool stencilOnly=stencilFormat(format) && !depthFormat(format);
         GPU::Shader::Texture view;
         if(!GPU::Shader::textureView([parent nativeAspect:stencilOnly],uint32_t(levels.location),uint32_t(levels.length),
-            uint32_t(slices.location),uint32_t(slices.length),arrayTextureType(type),stencilOnly?GPU::Shader::Stencil8:GPU::Shader::Depth32,view) ||
+            uint32_t(slices.location),uint32_t(slices.length),arrayTextureType(type),stencilOnly?GPU::Shader::Stencil8:nativeDepthFormat(format),view) ||
             !GPU::Shader::textureStorageLayout(view,_layout,false))return nil;
         _offset=view.offset;_width=view.width;_height=view.height;_pitch=view.pitch;_layerStride=view.layerStride;_bytesPerPixel=parent->_bytesPerPixel;
         if(format==MTLPixelFormatDepth32Float_Stencil8) {
@@ -3034,7 +3044,7 @@ static void reportUnsupportedMetalCall(id object,SEL selector) {
     if(_memoryless)return {};
     if(stencil?!stencilFormat(_format):!depthFormat(_format))return {};
     return {_backing->_resource.id,uint32_t(_offset+(stencil?_stencilOffset:0)),uint32_t(_width),uint32_t(_height),
-        uint32_t(stencil?_stencilPitch:_pitch),stencil?GPU::Shader::Stencil8:GPU::Shader::Depth32,uint32_t(_levels>1?_levels:0),0,
+        uint32_t(stencil?_stencilPitch:_pitch),stencil?GPU::Shader::Stencil8:nativeDepthFormat(_format),uint32_t(_levels>1?_levels:0),0,
         uint32_t(arrayTextureType(_type)?_layers:0),uint32_t(arrayTextureType(_type)?(stencil?_stencilLayerStride:_layerStride):0),0,uint32_t(_samples>1?_samples:0)};
 }
 - (id<MTLDevice>)device { return _memoryless?_memorylessDevice:_backing.device; }
@@ -5811,9 +5821,9 @@ void resourceBarrier(QcomMTLCommandBuffer *buffer,const id<MTLResource> resource
         if(!GPU::Shader::depthStencilResolvePlan(_attachments[slot],_resolvePlanes[slot],_depth.get()?&_attachments[QGPU_COLOR_TARGET_COUNT]:nullptr,
             uint32_t(d.depthAttachment.depthResolveFilter),i?uint32_t(d.stencilAttachment.stencilResolveFilter):0,plan))return reject(@"depth-stencil-plan");
         plan.parameters.width=uint32_t(_width);plan.parameters.height=uint32_t(_height);
-        plan.width=i?(uint32_t(_width)+1)/2:uint32_t(_width);
+        plan.width=i || _attachments[slot].format==GPU::Shader::Depth16?(uint32_t(_width)+1)/2:uint32_t(_width);
         plan.height=i?(uint32_t(_height)+1)/2:uint32_t(_height);
-        for(const auto &program:GPUPrograms::Programs)if(!strcmp(program.name,i?"resolve_stencil":"resolve_depth")){_planeResolvePrograms[i]=&program;break;}
+        for(const auto &program:GPUPrograms::Programs)if(!strcmp(program.name,i?"resolve_stencil":_attachments[slot].format==GPU::Shader::Depth16?"resolve_depth16":"resolve_depth")){_planeResolvePrograms[i]=&program;break;}
         if(!_planeResolvePrograms[i])return reject(@"resolve-program");
         _resolveParameters[i]=(QcomMTLBuffer *)[self.device newBufferWithBytes:&plan.parameters length:sizeof(plan.parameters) options:MTLResourceStorageModeShared];
         if(!_resolveParameters[i])return reject(@"resolve-parameters");[_buffer retainInternalResource:_resolveParameters[i]];
@@ -5846,7 +5856,10 @@ void resourceBarrier(QcomMTLCommandBuffer *buffer,const id<MTLResource> resource
     }
     if(_depth.get() && d.depthAttachment.loadAction==MTLLoadActionClear) {
         double value=d.depthAttachment.clearDepth;if(!__builtin_isfinite(value))return reject(@"depth-clear");
-        float depth=value<=0?0:value>=1?1:float(value);memcpy(&clearValues[QGPU_COLOR_TARGET_COUNT],&depth,4);
+        if(_depth.get().pixelFormat==MTLPixelFormatDepth16Unorm) {
+            const double depth=value<=0?0:value>=1?1:value;
+            const uint32_t packed=uint32_t(depth*65535.0+0.5);clearValues[QGPU_COLOR_TARGET_COUNT]=packed|(packed<<16);
+        } else {float depth=value<=0?0:value>=1?1:float(value);memcpy(&clearValues[QGPU_COLOR_TARGET_COUNT],&depth,4);}
     }
     clearValues[QGPU_COLOR_TARGET_COUNT+1]=(d.stencilAttachment.clearStencil&255)*0x01010101u;
     _renderPass.registry=GPUPrograms::Registry;_renderPass.width=uint32_t(_width);_renderPass.height=uint32_t(_height);
@@ -6701,7 +6714,7 @@ void resourceBarrier(QcomMTLCommandBuffer *buffer,const id<MTLResource> resource
     }
     if (!row || !copy.rows || !copy.planes) return;
     auto *destinationBuffer=(QcomMTLBuffer *)destination;
-    if(plane.format==GPU::Shader::Depth32 || plane.format==GPU::Shader::Stencil8) {
+    if(GPU::Shader::planeFormat(plane.format)) {
         GPU::Plane::CopyPlan plan;
         if(copy.planes!=1 || !GPU::Plane::toBuffer(plane,origin.x,origin.y,size.width,size.height,
             destinationBuffer->_resource.id,destinationBuffer->_nativeOffset+offset,destinationBuffer->_resource.bytes,pitch,plan)) {
@@ -6749,7 +6762,7 @@ void resourceBarrier(QcomMTLCommandBuffer *buffer,const id<MTLResource> resource
     }
     if (!row || !copy.rows || !copy.planes) return;
     auto *sourceBuffer=(QcomMTLBuffer *)source;
-    if(plane.format==GPU::Shader::Depth32 || plane.format==GPU::Shader::Stencil8) {
+    if(GPU::Shader::planeFormat(plane.format)) {
         GPU::Plane::CopyPlan plan;
         if(copy.planes!=1 || !GPU::Plane::fromBuffer(sourceBuffer->_resource.id,sourceBuffer->_nativeOffset+offset,
             sourceBuffer->_resource.bytes,pitch,plane,origin.x,origin.y,size.width,size.height,plan)) {
@@ -6797,7 +6810,7 @@ void resourceBarrier(QcomMTLCommandBuffer *buffer,const id<MTLResource> resource
             [_buffer fail:failure(@"Invalid compressed texture copy region",MTLCommandBufferErrorInvalidResource)];return;
         }
         if(!read.rowBytes || !read.rows || !read.planes)continue;
-        if(from.format==GPU::Shader::Depth32 || from.format==GPU::Shader::Stencil8) {
+        if(GPU::Shader::planeFormat(from.format)) {
             GPU::Plane::CopyPlan plan;
             if(read.planes!=1 || !GPU::Plane::between(from,sourceOrigin.x,sourceOrigin.y,to,destinationOrigin.x,destinationOrigin.y,
                 size.width,size.height,plan)) {

@@ -31,7 +31,7 @@ inline bool textureEndpoint(const Shader::Texture &t,uint64_t x,uint64_t y,
     out={};uint64_t owned=0;uint32_t bytes=0;
     const auto cpp=Shader::formatBytes(t.format)*Shader::textureSamples(t);
     if(!width || !height || x>t.width || width>t.width-x || y>t.height || height>t.height-y ||
-        (t.format!=Shader::Depth32 && t.format!=Shader::Stencil8) || t.layers || t.cube || t.depth || t.mipLevels>1 ||
+        !Shader::planeFormat(t.format) || t.layers || t.cube || t.depth || t.mipLevels>1 ||
         !Shader::planeSize(t,t.format,owned) || !layout(t.width,t.height,cpp,t.pitch,bytes) || owned!=bytes ||
         !range(MaxBufferBytes,t.offset,owned))return false;
     out={{t.resource,t.offset,bytes,0},t.pitch,uint32_t(x),uint32_t(y),cpp,0,true};return true;

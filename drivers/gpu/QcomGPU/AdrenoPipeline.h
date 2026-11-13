@@ -713,15 +713,16 @@ class PipelineEncoder {
         };
         // Pinned Mesa fd5_format.c / a5xx.xml: TFMT5_8_UNORM and
         // TFMT5_16_16_16_16_FLOAT. No CPU conversion or normalized repacking.
-        uint32_t format=GPU::Shader::compressedFormat(texture.format)?compressedTextureFormat(texture.format):texture.format==GPU::Shader::Depth32?0x4a:texture.format==GPU::Shader::RGBA16Float?0x62:texture.format==GPU::Shader::RGBA16Unorm?0x60:texture.format==GPU::Shader::RG32Float?0x67:
+        uint32_t format=GPU::Shader::compressedFormat(texture.format)?compressedTextureFormat(texture.format):texture.format==GPU::Shader::Depth32?0x4a:texture.format==GPU::Shader::Depth16?0x15:texture.format==GPU::Shader::RGBA16Float?0x62:texture.format==GPU::Shader::RGBA16Unorm?0x60:texture.format==GPU::Shader::RG32Float?0x67:
             texture.format==GPU::Shader::R8 || texture.format==GPU::Shader::A8?0x03:texture.format==GPU::Shader::RG8?0x0f:0x30;
-        const bool depthPlane=texture.format==GPU::Shader::Depth32;
+        const bool depthPlane=GPU::Shader::depthFormat(texture.format);
         values[3] = A5XX_TEX_CONST_0_FMT(format) | A5XX_TEX_CONST_0_TILE_MODE(tile?2:depthPlane?3:GPU::Shader::textureTileMode(texture)) | A5XX_TEX_CONST_0_MIPLVLS(layout.levels-1) | A5XX_TEX_CONST_0_SWIZ_X(channel(0)) |
             A5XX_TEX_CONST_0_SWIZ_Y(channel(1)) | A5XX_TEX_CONST_0_SWIZ_Z(channel(2)) | A5XX_TEX_CONST_0_SWIZ_W(channel(3)) |
             (GPU::Shader::srgbFormat(texture.format) ? A5XX_TEX_CONST_0_SRGB : 0)|
             A5XX_TEX_CONST_0_SAMPLES(texture.samples==4?2:texture.samples==2?1:0);
         values[4] = A5XX_TEX_CONST_1_WIDTH(texture.width) | A5XX_TEX_CONST_1_HEIGHT(texture.height);
         uint32_t pitchAlign=tile || depthPlane || GPU::Shader::textureTileMode(texture) || texture.depth || texture.samples || layout.levels>1 || GPU::Shader::compressedFormat(texture.format)?uint32_t(__builtin_ctz(GPU::Shader::formatBytes(texture.format)*GPU::Shader::textureSamples(texture))):0;
+        if(texture.format==GPU::Shader::Depth16 && GPU::Shader::textureSamples(texture)==1)++pitchAlign;
         values[5] = A5XX_TEX_CONST_2_PITCH(texture.pitch) | A5XX_TEX_CONST_2_PITCHALIGN(pitchAlign) | A5XX_TEX_CONST_2_TYPE(texture.depth?3:texture.cube && !fetch?2:1);
         // Views preserve the owner's layer stride even when mip/slice ranges
         // are rebased. Native range checks cover only their actual access span.
@@ -819,8 +820,9 @@ class PipelineEncoder {
             if (state.write) control|=A5XX_RB_DEPTH_CNTL_Z_WRITE_ENABLE;
         }
         r(REG_A5XX_RB_DEPTH_CNTL,control);r(REG_A5XX_GRAS_LRZ_CNTL,0);r(REG_A5XX_RB_ALPHA_CONTROL,0);
-        r(REG_A5XX_RB_DEPTH_BUFFER_INFO,depth?A5XX_RB_DEPTH_BUFFER_INFO_DEPTH_FORMAT(4):0);
-        r(REG_A5XX_GRAS_SU_DEPTH_BUFFER_INFO,depth?A5XX_GRAS_SU_DEPTH_BUFFER_INFO_DEPTH_FORMAT(4):0);
+        const uint32_t depthFormat=d.depth.format==GPU::Shader::Depth16?1:4;
+        r(REG_A5XX_RB_DEPTH_BUFFER_INFO,depth?A5XX_RB_DEPTH_BUFFER_INFO_DEPTH_FORMAT(depthFormat):0);
+        r(REG_A5XX_GRAS_SU_DEPTH_BUFFER_INFO,depth?A5XX_GRAS_SU_DEPTH_BUFFER_INFO_DEPTH_FORMAT(depthFormat):0);
         r(REG_A5XX_RB_DEPTH_BUFFER_BASE_LO,uint32_t(depth));r(REG_A5XX_RB_DEPTH_BUFFER_BASE_HI,uint32_t(depth>>32));
         r(REG_A5XX_RB_DEPTH_BUFFER_PITCH,depth?A5XX_RB_DEPTH_BUFFER_PITCH(d.depth.pitch):0);
         // Wire49's rebased views own complete physical plane granules. Match

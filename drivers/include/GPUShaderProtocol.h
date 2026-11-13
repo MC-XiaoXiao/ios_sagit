@@ -24,7 +24,9 @@ enum Format : uint32_t { RGBA8 = 1, BGRA8 = 2, Depth32 = 3, Stencil8 = 4, RGBA8S
     ASTC8x6=32,ASTC8x6SRGB=33,ASTC10x5=34,ASTC10x5SRGB=35,ASTC10x6=36,ASTC10x6SRGB=37,
     ASTC10x8=38,ASTC10x8SRGB=39,ASTC12x10=40,ASTC12x10SRGB=41,
     ETC2RGB8=42,ETC2RGB8SRGB=43,ETC2RGB8A1=44,ETC2RGB8A1SRGB=45,
-    EACRGBA8=46,EACRGBA8SRGB=47,EACR11Unorm=48,EACR11Snorm=49,EACRG11Unorm=50,EACRG11Snorm=51 };
+    EACRGBA8=46,EACRGBA8SRGB=47,EACR11Unorm=48,EACR11Snorm=49,EACRG11Unorm=50,EACRG11Snorm=51,Depth16=52 };
+inline bool depthFormat(uint32_t format) {return format==Depth32 || format==Depth16;}
+inline bool planeFormat(uint32_t format) {return depthFormat(format) || format==Stencil8;}
 inline bool unsignedIntegerFormat(uint32_t format) {return format==R32Uint;}
 inline bool etcFormat(uint32_t format) {return format>=ETC2RGB8 && format<=EACRG11Snorm;}
 inline bool compressedFormat(uint32_t format) {return format==ASTC4x4 || format==ASTC4x4SRGB || (format>=ASTC5x5 && format<=ASTC12x10SRGB) || etcFormat(format);}
@@ -32,7 +34,7 @@ inline bool sampledOnlyFormat(uint32_t format) { return format==A8 || format==RG
 inline bool renderableColorFormat(uint32_t format) { return format==RGBA8 || format==BGRA8 || format==RGBA8SRGB || format==BGRA8SRGB || format==R8 || format==RG8 || format==RGBA16Float || format==RG32Float; }
 inline bool colorFormat(uint32_t format) { return renderableColorFormat(format) || sampledOnlyFormat(format) || unsignedIntegerFormat(format); }
 // Storage bytes per block. Uncompressed formats have a one-texel block.
-inline uint32_t formatBytes(uint32_t format) { return etcFormat(format)?(format<=ETC2RGB8A1SRGB || format==EACR11Unorm || format==EACR11Snorm?8u:16u):compressedFormat(format)?16u:format==RGBA16Float || format==RGBA16Unorm || format==RG32Float?8u:format==R8 || format==A8 || format==Stencil8?1u:format==RG8?2u:colorFormat(format) || format==Depth32?4u:0u; }
+inline uint32_t formatBytes(uint32_t format) { return etcFormat(format)?(format<=ETC2RGB8A1SRGB || format==EACR11Unorm || format==EACR11Snorm?8u:16u):compressedFormat(format)?16u:format==RGBA16Float || format==RGBA16Unorm || format==RG32Float?8u:format==R8 || format==A8 || format==Stencil8?1u:format==RG8 || format==Depth16?2u:colorFormat(format) || format==Depth32?4u:0u; }
 struct BlockDimensions {uint32_t width,height;};
 inline BlockDimensions formatBlockDimensions(uint32_t format) {
     if(format==ASTC4x4 || format==ASTC4x4SRGB || etcFormat(format))return {4,4};
@@ -684,8 +686,8 @@ inline uint32_t mipLevelCount(uint32_t width,uint32_t height) {
 // Copyright (c) 2018 Rob Clark; Copyright (c) 2018-2019 Google, Inc. (MIT).
 inline bool linearTextureLayout(const Texture &t,TextureLayout &out,bool allocate=true) {
     out={};uint32_t levels=t.mipLevels?t.mipLevels:1;
-    const bool plane=t.format==Depth32 || t.format==Stencil8;
-    const uint32_t cpp=formatBytes(t.format),alignment=64u*cpp;
+    const bool plane=planeFormat(t.format);
+    const uint32_t cpp=formatBytes(t.format),alignment=64u*cpp*(t.format==Depth16 && !t.samples?2u:1u);
     if(t.depth) {
         if(!t.resource || !t.width || !t.height || t.width>MaxTextureDimension || t.height>MaxTextureDimension ||
             t.depth>2048 || !colorFormat(t.format) || compressedFormat(t.format) || t.layers || t.cube || t.samples ||
@@ -762,7 +764,7 @@ inline bool textureLayout(const Texture &t,TextureLayout &out,bool allocate=true
     if(!colorFormat(t.format)){out={};return false;}return linearTextureLayout(t,out,allocate);
 }
 inline bool planeLayout(const Texture &t,uint32_t format,TextureLayout &out,bool allocate=true) {
-    if((format!=Depth32 && format!=Stencil8) || t.format!=format){out={};return false;}
+    if(!planeFormat(format) || t.format!=format){out={};return false;}
     return linearTextureLayout(t,out,allocate);
 }
 inline bool textureStorageLayout(const Texture &t,TextureLayout &out,bool allocate=true) {
@@ -851,8 +853,8 @@ inline bool shaderTextureSize(const Program &p,unsigned slot,const Texture &t,ui
     if(bool(p.imageUintMask&(1u<<slot))!=unsignedIntegerFormat(t.format) ||
         (unsignedIntegerFormat(t.format) && (p.stage!=Compute || t.samples ||
             !(p.imageMask&(1u<<slot)) || (p.sampleMask&(1u<<slot)))))return false;
-    if(bool(p.volumeMask&(1u<<slot))!=bool(t.depth) || bool(p.depthTextureMask&(1u<<slot))!=(t.format==Depth32))return false;
-    if(t.format==Depth32){TextureLayout layout;if(!planeLayout(t,Depth32,layout,false))return false;bytes=layout.accessBytes;return true;}
+    if(bool(p.volumeMask&(1u<<slot))!=bool(t.depth) || bool(p.depthTextureMask&(1u<<slot))!=depthFormat(t.format))return false;
+    if(depthFormat(t.format)){TextureLayout layout;if(!planeLayout(t,t.format,layout,false))return false;bytes=layout.accessBytes;return true;}
     return textureSize(t,bytes);
 }
 template<class P> inline bool tileImageSlot(const P &p,unsigned slot) {
@@ -954,11 +956,12 @@ inline bool overlap(const Texture &a,const Texture &b) {
     return false;
 }
 // Internal resolve uniforms use the ordinary bounded buffer ABI. Pixel data
-// remains D32/S8; it is never re-labelled as a public color image descriptor.
+// remains D16/D32/S8; it is never re-labelled as a public color image descriptor.
 struct DepthStencilResolveParameters {
     uint32_t width,height,sourcePitch,destinationPitch,samples,depthFilter,depthPitch,stencilFilter;
+    uint32_t depthFormat=Depth32;
 };
-static_assert(sizeof(DepthStencilResolveParameters)==32,"resolve constant layout");
+static_assert(sizeof(DepthStencilResolveParameters)==36,"resolve constant layout");
 struct DepthStencilResolvePlan {
     DepthStencilResolveParameters parameters{};
     Binding buffers[3]{};
@@ -968,6 +971,7 @@ inline bool depthStencilResolvePlan(const Texture &source,const Texture &destina
     uint32_t depthFilter,uint32_t stencilFilter,DepthStencilResolvePlan &out) {
     out={};uint64_t sourceBytes=0,destinationBytes=0,depthBytes=0;
     bool stencil=source.format==Stencil8;
+    if(!stencil && !depthFormat(source.format))return false;
     if (depthFilter>2 || stencilFilter>1 || (!stencil && stencilFilter) ||
         (source.samples!=2 && source.samples!=4) || destination.samples || source.layers || destination.layers ||
         source.mipLevels>1 || destination.mipLevels>1 || source.format!=destination.format ||
@@ -975,6 +979,7 @@ inline bool depthStencilResolvePlan(const Texture &source,const Texture &destina
         !planeSize(source,source.format,sourceBytes) || !planeSize(destination,destination.format,destinationBytes) ||
         overlap(source,destination)) return false;
     out.parameters={source.width,source.height,source.pitch,destination.pitch,source.samples,depthFilter,0,stencilFilter};
+    out.parameters.depthFormat=stencil?Depth32:source.format;
     out.buffers[0]={source.resource,source.offset,uint32_t(sourceBytes),0};
     out.buffers[1]={destination.resource,destination.offset,uint32_t(destinationBytes),0};
     if (stencil) {
@@ -982,13 +987,13 @@ inline bool depthStencilResolvePlan(const Texture &source,const Texture &destina
         // read-only depth slot. Reuse its source as an inactive read binding.
         out.buffers[2]=out.buffers[0];
         if (stencilFilter) {
-            if (!depth || depth->layers || depth->mipLevels>1 || !planeSize(*depth,Depth32,depthBytes) || depth->samples!=source.samples ||
+            if (!depth || depth->layers || depth->mipLevels>1 || (!depthFormat(depth->format) || !planeSize(*depth,depth->format,depthBytes)) || depth->samples!=source.samples ||
                 depth->width!=source.width || depth->height!=source.height || overlap(*depth,destination)) return false;
-            out.parameters.depthPitch=depth->pitch;
+            out.parameters.depthPitch=depth->pitch;out.parameters.depthFormat=depth->format;
             out.buffers[2]={depth->resource,depth->offset,uint32_t(depthBytes),0};
         }
     }
-    out.width=stencil?(source.width+1)/2:source.width;
+    out.width=stencil || source.format==Depth16?(source.width+1)/2:source.width;
     out.height=stencil?(source.height+1)/2:source.height;return true;
 }
 inline bool validAttachments(const Draw &d,uint32_t &width,uint32_t &height) {
@@ -1000,7 +1005,7 @@ inline bool validAttachments(const Draw &d,uint32_t &width,uint32_t &height) {
         const auto &t=colorTarget(d,i);
         if(t.resource ? (!renderableColorFormat(t.format) || t.layers || t.layerStride || t.cube || t.mipLevels>1 || !textureSize(t,bytes)) : !emptyTexture(t))return false;
     }
-    if (d.depth.resource ? (d.depth.layers || d.depth.mipLevels>1 || !planeSize(d.depth,Depth32,bytes)) : !emptyTexture(d.depth)) return false;
+    if (d.depth.resource ? (d.depth.layers || d.depth.mipLevels>1 || (!depthFormat(d.depth.format) || !planeSize(d.depth,d.depth.format,bytes))) : !emptyTexture(d.depth)) return false;
     if (d.stencil.resource ? (d.stencil.layers || d.stencil.mipLevels>1 || !planeSize(d.stencil,Stencil8,bytes)) : !emptyTexture(d.stencil)) return false;
     Texture planes[QGPU_COLOR_TARGET_COUNT+2];
     for(unsigned i=0;i<QGPU_COLOR_TARGET_COUNT;++i)planes[i]=colorTarget(d,i);
