@@ -4,6 +4,16 @@
 #include "GPUPlaneTiling.h"
 
 namespace GPU { namespace Plane {
+// GPU blits need logical row geometry even when the bytes are tiled. Keep
+// the ordinary CPU textureTransfer entry strict; callers of this helper must
+// route tagged storage through textureEndpoint and the GPU copy kernels.
+inline bool transferGeometry(const Shader::Texture &t,uint64_t x,uint64_t y,uint64_t z,
+    uint64_t width,uint64_t height,uint64_t depth,uint64_t pitch,uint64_t imagePitch,Shader::TextureTransfer &out) {
+    Shader::TextureLayout layout;out={};
+    if(!Shader::textureStorageLayout(t,layout,false))return false;
+    auto logical=t;if(!logical.depth)logical.minSliceStride=0;
+    return Shader::textureTransfer(logical,x,y,z,width,height,depth,pitch,imagePitch,out);
+}
 enum CopyFlag : uint32_t { SourceTiled=1,DestinationTiled=2 };
 using uint=uint32_t;
 #include "GPUPlaneCopyParameters.inc"

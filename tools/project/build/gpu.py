@@ -832,7 +832,7 @@ def build_gpu_metal():
                                 '../drivers/gpu/QcomMTL/Info.plist', build_state.ABI_ROOT / 'metal-plugin-abi.json', build_state.ABI_ROOT / 'ui-presentation-abi.json', build_state.ABI_ROOT / 'coreanimation-library-abi.json', build_state.ABI_ROOT / 'function-constants-abi.json', build_state.FIRMWARE_DIR / 'models/gpu-fragment.json', build_state.ABI_ROOT / 'framebuffer-fetch-abi.json', build_state.ABI_ROOT / 'mask-formats-abi.json', build_state.ABI_ROOT / 'draw-batches-abi.json', build_state.ABI_ROOT / 'native-pipelines-abi.json', build_state.FIRMWARE_DIR / 'models/gpu-service-access.json',
                                 build_state.BUILD / 'obj/drivers/generated/GPU/GPUPrograms.h'],
                        protocol=['GPUUserProtocol.h', 'GPUNativeProtocol.h', 'GPUNativeDependencies.h', 'GPURenderPass.h', 'GPUMetalCapabilities.h', 'GPUNativeCompletion.h', 'GPUNativeMemory.h', 'GPUSurfaceProtocol.h', 'GPUBlit.h',
-                                 'GPUPlaneTiling.h','GPUPlaneTransfer.h','GPUPlaneOffset.inc','GPUPlaneCopyParameters.inc',
+                                 'GPUPlaneTiling.h','GPUPlaneTransfer.h','GPUColorStaging.h','GPUPlaneOffset.inc','GPUPlaneCopyParameters.inc',
                                  'GPUMemoryRanges.h', 'GPUShaderInterface.h', 'GPUShaderProtocol.h', 'GPUPrivateMemory.h', 'GPUAuxConstants.h', 'GPUUniformBuffers.h', 'GPUJITProtocol.h', 'GPUDiagnostics.h'],
                        bundle=bundle, frameworks=['Foundation', 'Metal', 'IOSurface'],
                        include_dirs=[build_state.TOOLS / 'gpuctl', build_state.TOOLS/'gpu-compiler', headers, generated],

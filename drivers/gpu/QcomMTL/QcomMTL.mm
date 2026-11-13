@@ -21,6 +21,7 @@
 #include <GPUSurfaceProtocol.h>
 #include <GPUBlit.h>
 #include <GPUPlaneTransfer.h>
+#include <GPUColorStaging.h>
 #include <GPUMemoryRanges.h>
 #include <GPUNativeMemory.h>
 #include <GPUNativeDependencies.h>
@@ -44,6 +45,7 @@
 #include <set>
 #include <vector>
 #include <new>
+#include <memory>
 #include "MetalExecutionTiming.h"
 
 namespace {
@@ -193,6 +195,14 @@ bool arrayTextureType(MTLTextureType type) {return type==MTLTextureType2DArray |
 bool multisampleTextureType(MTLTextureType type) {return type==MTLTextureType2DMultisample || type==MTLTextureType2DMultisampleArray;}
 bool colorTextureType(MTLTextureType type) {return type==MTLTextureType3D || type==MTLTextureType2D || multisampleTextureType(type) || arrayTextureType(type) || type==MTLTextureTypeCube;}
 NSUInteger textureSliceCount(id<MTLTexture> texture) {return texture.arrayLength*(cubeTextureType(texture.textureType)?6:1);}
+bool colorTilingEligible(MTLTextureDescriptor *d) {
+    const auto format=d?nativeColorFormat(d.pixelFormat):0;
+    return d && d.storageMode==MTLStorageModePrivate && d.sampleCount==1 && d.textureType!=MTLTextureType3D &&
+        colorFormat(d.pixelFormat) && !GPU::Shader::compressedFormat(format) && format!=GPU::Shader::RG32Float &&
+        GPU::ColorStaging::boundedSubresources(uint32_t(d.mipmapLevelCount),uint32_t(d.arrayLength)*(cubeTextureType(d.textureType)?6u:1u)) &&
+        d.allowGPUOptimizedContents && (![d respondsToSelector:@selector(isDrawable)] || !d.isDrawable) &&
+        (![d respondsToSelector:@selector(framebufferOnly)] || !d.framebufferOnly);
+}
 bool textureDescriptor(MTLTextureDescriptor *d) {
     return d && [d respondsToSelector:@selector(protectionOptions)] && !d.protectionOptions &&
         colorTextureType(d.textureType) && d.width && d.height &&
@@ -292,7 +302,7 @@ __attribute__((visibility("default")))
     BOOL _featureQueriesInitialized;
     BOOL _metalDiagnosticsEnabled;
     BOOL _renderClearEnabled;
-    BOOL _depth16Enabled;
+    BOOL _depth16Enabled,_colorTilingEnabled;
     BOOL _emptyDiscardElisionEnabled;
     uint64_t _emptyDiscardPasses,_emptyDiscardClearOperations;
     BOOL _metalTimingEnabled;
@@ -319,6 +329,7 @@ __attribute__((visibility("default")))
 - (BOOL)qcomRenderClearEnabled;
 - (BOOL)qcomSetRenderClearEnabled:(BOOL)enabled;
 - (BOOL)qcomSetDepth16Enabled:(BOOL)enabled;
+- (BOOL)qcomSetColorTilingEnabled:(BOOL)enabled;
 - (BOOL)qcomSetEmptyDiscardElisionEnabled:(BOOL)enabled;
 - (NSDictionary *)qcomEmptyDiscardStatistics;
 - (void)reportMetalTiming:(const GPU::MetalTiming::Record &)record;
@@ -735,7 +746,9 @@ public:
 - (instancetype)initWithDevice:(QcomMTLDevice *)device descriptor:(MTLTextureDescriptor *)descriptor;
 - (instancetype)initLayoutWithDescriptor:(MTLTextureDescriptor *)descriptor;
 - (instancetype)initLayoutWithDescriptor:(MTLTextureDescriptor *)descriptor tiledMemorylessBacking:(BOOL)tiled;
+- (instancetype)initLayoutWithDescriptor:(MTLTextureDescriptor *)descriptor layoutMode:(NSUInteger)mode;
 - (instancetype)initWithDevice:(QcomMTLDevice *)device descriptor:(MTLTextureDescriptor *)descriptor tiledMemorylessBacking:(BOOL)tiled;
+- (instancetype)initWithDevice:(QcomMTLDevice *)device descriptor:(MTLTextureDescriptor *)descriptor layoutMode:(NSUInteger)mode;
 - (QcomMTLTexture *)newPassBackingForQueue:(QcomMTLCommandQueue *)queue;
 - (instancetype)initWithDevice:(QcomMTLDevice *)device descriptor:(MTLTextureDescriptor *)descriptor surface:(IOSurfaceRef)surface plane:(NSUInteger)plane;
 - (instancetype)initWithBuffer:(QcomMTLBuffer *)buffer descriptor:(MTLTextureDescriptor *)descriptor offset:(NSUInteger)offset bytesPerRow:(NSUInteger)bytes;
@@ -952,6 +965,24 @@ static BOOL recordPlaneTransfer(QcomMTLCommandBuffer *buffer,const GPU::Plane::C
     operation.shaderPayload=[NSData dataWithBytes:&dispatch length:sizeof(dispatch)];
     operation.resources=[owners arrayByAddingObjectsFromArray:@[source,destination,parameters]];
     [buffer record:operation];return YES;
+}
+// A staged group retains one real owned allocation through the existing
+// command-buffer retirement path. No CPU readback or early completion is used.
+static BOOL recordColorStaging(QcomMTLCommandBuffer *buffer,const GPU::ColorStaging::Group &group,
+    QcomMTLTexture *owner,QcomMTLBuffer *temporary,BOOL restore) {
+    const auto &source=restore?group.linear:group.source,&destination=restore?group.source:group.linear;
+    auto from=restore?temporary:owner->_backing,to=restore?owner->_backing:temporary;
+    for(uint32_t slice=0;slice<GPU::Shader::textureSlices(source);++slice)
+        for(uint32_t level=0;level<(source.mipLevels?source.mipLevels:1);++level) {
+            GPU::Shader::Texture a,b,x;GPU::Plane::CopyPlan copy;
+            if(!GPU::Shader::textureSlice(source,slice,x) || !GPU::Shader::textureLevel(x,level,a) ||
+                !GPU::Shader::textureSlice(destination,slice,x) || !GPU::Shader::textureLevel(x,level,b) ||
+                !GPU::Plane::between(a,0,0,b,0,0,a.width,a.height,copy) ||
+                !recordPlaneTransfer(buffer,copy,from,to,@[owner,temporary])) {
+                [buffer fail:failure(@"Invalid color linear staging transfer",MTLCommandBufferErrorInvalidResource)];return NO;
+            }
+        }
+    return YES;
 }
 uint64_t retiredStorageBytes(NSArray<QcomMTLOperation *> *operations,NSArray *owned,NSArray<QcomMTLPresentation *> *presentations) {
     // Charge each native backing once, including a heap's whole root, and
@@ -1684,6 +1715,10 @@ QcomMTLLibrary *compileLibrary(QcomMTLDevice *device, NSData *data, BOOL msl, NS
 - (BOOL)qcomSetDepth16Enabled:(BOOL)enabled {
     if(!_metalDiagnosticsEnabled)return NO;
     __atomic_store_n(&_depth16Enabled,enabled,__ATOMIC_RELAXED);return YES;
+}
+- (BOOL)qcomSetColorTilingEnabled:(BOOL)enabled {
+    if(!_metalDiagnosticsEnabled)return NO;
+    __atomic_store_n(&_colorTilingEnabled,enabled,__ATOMIC_RELAXED);return YES;
 }
 - (BOOL)qcomSetEmptyDiscardElisionEnabled:(BOOL)enabled {
     if(!_metalDiagnosticsEnabled)return NO;
@@ -2780,7 +2815,7 @@ static void reportUnsupportedMetalCall(id object,SEL selector) {
     // The adapter has one linear storage interpretation for both flags. Reuse
     // the actual texture allocator's checked layout without allocating a GPU
     // resource. Descriptor mutation after this call cannot change the object.
-    (void)heapOrBufferBacked;
+    if(!heapOrBufferBacked && __atomic_load_n(&device->_colorTilingEnabled,__ATOMIC_RELAXED) && colorTilingEligible(d))return nil;
     auto shape=[[QcomMTLTexture alloc] initLayoutWithDescriptor:d];
     if(!shape || shape->_storageBytes>device.maxBufferLength)return nil;
     GPU::Shader::Texture plane{1,0,uint32_t(shape->_width),uint32_t(shape->_height),uint32_t(shape->_pitch),
@@ -2845,7 +2880,12 @@ static void reportUnsupportedMetalCall(id object,SEL selector) {
     return [self initLayoutWithDescriptor:d tiledMemorylessBacking:NO];
 }
 - (instancetype)initLayoutWithDescriptor:(MTLTextureDescriptor *)d tiledMemorylessBacking:(BOOL)tiledBacking {
+    return [self initLayoutWithDescriptor:d layoutMode:tiledBacking?3:0];
+}
+- (instancetype)initLayoutWithDescriptor:(MTLTextureDescriptor *)d layoutMode:(NSUInteger)mode {
     if (!(self = [super init])) return nil;
+    const bool colorTiled=mode==GPU::Shader::ColorTiledLayout;
+    if((mode && mode!=3 && !colorTiled) || (colorTiled && !colorTilingEligible(d)))return nil;
     if (!textureDescriptor(d) || ([d respondsToSelector:@selector(isDrawable)] && d.isDrawable)) return nil;
     _memoryless=d.storageMode==MTLStorageModeMemoryless;
     if(_memoryless) {
@@ -2869,10 +2909,10 @@ static void reportUnsupportedMetalCall(id object,SEL selector) {
     _bytesPerPixel=color?GPU::Shader::formatBytes(nativeColorFormat(d.pixelFormat)):d.pixelFormat==MTLPixelFormatStencil8?1:d.pixelFormat==MTLPixelFormatDepth16Unorm?2:4;
     _type=d.textureType;_layers=d.arrayLength;_samples=d.sampleCount;_bytesPerPixel*=_samples;
     const auto nativeFormat=nativeColorFormat(d.pixelFormat);
-    const bool tiled=tiledBacking && _samples==1 && nativeFormat==GPU::Shader::RG32Float;
-    _minSliceStride=tiled?3:0;
+    const bool tiled=colorTiled || (mode==3 && _samples==1 && nativeFormat==GPU::Shader::RG32Float);
+    _minSliceStride=colorTiled?GPU::Shader::ColorTiledLayout:tiled?3:0;
     NSUInteger alignment=(tiled || !color || _depth || _samples>1 || _levels>1 || GPU::Shader::compressedFormat(nativeFormat))?64*_bytesPerPixel:64;
-    if(d.pixelFormat==MTLPixelFormatDepth16Unorm && _samples==1)alignment*=2;
+    if((d.pixelFormat==MTLPixelFormatDepth16Unorm && _samples==1) || (colorTiled && _bytesPerPixel<4))alignment*=2;
     _pitch = (GPU::Shader::formatBlockColumns(uint32_t(_width),nativeFormat) * _bytesPerPixel + alignment-1) & ~(alignment-1);
     _stencilPitch = combined ? (_width*_samples+64*_samples-1)&~NSUInteger(64*_samples-1) : d.pixelFormat==MTLPixelFormatStencil8 ? _pitch : 0;
     _stencilOffset = combined ? _pitch*_height : 0;
@@ -2898,11 +2938,15 @@ static void reportUnsupportedMetalCall(id object,SEL selector) {
     if(bytes>GPU::MaxBufferBytes)return nil;_storageBytes=bytes;return self;
 }
 - (instancetype)initWithDevice:(QcomMTLDevice *)device descriptor:(MTLTextureDescriptor *)d {
-    return [self initWithDevice:device descriptor:d tiledMemorylessBacking:NO];
+    const bool tiled=__atomic_load_n(&device->_colorTilingEnabled,__ATOMIC_RELAXED) && colorTilingEligible(d);
+    return [self initWithDevice:device descriptor:d layoutMode:tiled?GPU::Shader::ColorTiledLayout:0];
 }
 - (instancetype)initWithDevice:(QcomMTLDevice *)device descriptor:(MTLTextureDescriptor *)d tiledMemorylessBacking:(BOOL)tiled {
+    return [self initWithDevice:device descriptor:d layoutMode:tiled?3:0];
+}
+- (instancetype)initWithDevice:(QcomMTLDevice *)device descriptor:(MTLTextureDescriptor *)d layoutMode:(NSUInteger)mode {
     if(d.pixelFormat==MTLPixelFormatDepth16Unorm && !__atomic_load_n(&device->_depth16Enabled,__ATOMIC_RELAXED))return nil;
-    if(!(self=[self initLayoutWithDescriptor:d tiledMemorylessBacking:tiled]) || _storageBytes>device.maxBufferLength)return nil;
+    if(!(self=[self initLayoutWithDescriptor:d layoutMode:mode]) || _storageBytes>device.maxBufferLength)return nil;
     if(_memoryless) {
         _memorylessDevice=device;_passBackingLock=[NSLock new];
         _passBackings=[NSMapTable weakToStrongObjectsMapTable];return self;
@@ -3091,7 +3135,7 @@ static void reportUnsupportedMetalCall(id object,SEL selector) {
 - (NSUInteger)firstMipmapInTail { return _levels; }
 - (NSUInteger)tailSizeInBytes { return 0; }
 - (BOOL)isSparse { return NO; }
-- (BOOL)allowGPUOptimizedContents { return NO; }
+- (BOOL)allowGPUOptimizedContents { return !_depth && _minSliceStride==GPU::Shader::ColorTiledLayout; }
 - (MTLTextureCompressionType)compressionType { return MTLTextureCompressionTypeLossless; }
 - (MTLResourceID)gpuResourceID { return {_backing->_resource.uniqueID}; }
 - (MTLTextureSwizzleChannels)swizzle {
@@ -5650,6 +5694,40 @@ void resourceBarrier(QcomMTLCommandBuffer *buffer,const id<MTLResource> resource
         if(!_samplers[i].get()){[_buffer fail:failure(@"Missing compute sampler",MTLCommandBufferErrorInvalidResource)];return;}
         dispatch.samplers[i]=_samplerStates[i];[retained addObject:_samplers[i].get()];
     }
+    std::unique_ptr<GPU::ColorStaging::Plan> staging;
+    QcomMTLBuffer * __strong stagingBuffers[QGPU_COMPUTE_IMAGE_COUNT]={};
+    QcomMTLTexture * __strong groupOwners[QGPU_COMPUTE_IMAGE_COUNT]={};
+    bool needsColorStaging=false;
+    for(unsigned i=0;i<QGPU_COMPUTE_IMAGE_COUNT;++i)
+        needsColorStaging|=bool(program->imageMask&(1u<<i)) && GPU::Shader::colorTiledLayout(dispatch.images[i]);
+    if(needsColorStaging) {
+        GPU::ColorStaging::View stagingViews[QGPU_COMPUTE_IMAGE_COUNT]{};
+        QcomMTLTexture * __strong stagingOwners[QGPU_COMPUTE_IMAGE_COUNT]={};
+        for(unsigned i=0;i<QGPU_COMPUTE_IMAGE_COUNT;++i)if(GPU::Shader::colorTiledLayout(dispatch.images[i])) {
+            auto owner=_textures[i].get();uint64_t level=0,slice=0;
+            for(unsigned depth=0;owner && owner->_parent;++depth) {
+                if(depth>=64){[_buffer fail:failure(@"Color staging view ancestry is too deep")];return;}
+                level+=owner->_parentLevel;slice+=owner->_parentSlice;owner=owner->_parent;
+            }
+            if(!owner || level>UINT32_MAX || slice>UINT32_MAX){[_buffer fail:failure(@"Invalid color staging owner")];return;}
+            stagingViews[i]={[owner nativeTexture],uint32_t(level),uint32_t(slice)};stagingOwners[i]=owner;
+        }
+        staging.reset(new(std::nothrow) GPU::ColorStaging::Plan);
+        if(!staging){[_buffer fail:failure(@"Color staging plan allocation failed",MTLCommandBufferErrorOutOfMemory)];return;}
+        if(!GPU::ColorStaging::prepare(dispatch.images,stagingViews,program->imageMask|program->sampleMask|program->queryMask,
+            program->imageMask,program->imageWriteMask,*staging)) {
+            [_buffer fail:failure(@"Invalid or overlapping color staging ownership",MTLCommandBufferErrorInvalidResource)];return;
+        }
+        for(unsigned g=0;g<staging->count;++g) {
+            for(unsigned i=0;i<QGPU_COMPUTE_IMAGE_COUNT;++i)if(staging->group[i]==g){groupOwners[g]=stagingOwners[i];break;}
+            auto temporary=(QcomMTLBuffer *)[self.device newBufferWithLength:staging->groups[g].bytes options:MTLResourceStorageModePrivate];
+            if(!temporary || !GPU::ColorStaging::bind(*staging,g,{temporary->_resource.id,uint32_t(temporary->_nativeOffset),uint32_t(temporary.length),0})) {
+                [_buffer fail:failure(@"Color staging allocation failed",MTLCommandBufferErrorOutOfMemory)];return;
+            }
+            stagingBuffers[g]=temporary;[_buffer retainInternalResource:temporary];[retained addObject:temporary];
+        }
+        for(unsigned i=0;i<QGPU_COMPUTE_IMAGE_COUNT;++i)dispatch.images[i]=staging->images[i];
+    }
     uint64_t elements=0;unsigned dimensions=0;
     if (!GPU::Shader::dispatchFootprint(dispatch,*program,elements,dimensions)) {
         [_buffer fail:failure(@"Invalid compute grid, shared memory or texture bindings")];return;
@@ -5663,9 +5741,24 @@ void resourceBarrier(QcomMTLCommandBuffer *buffer,const id<MTLResource> resource
         dispatch.buffers[i] = {buffer->_resource.id, (uint32_t)(buffer->_nativeOffset+offset), (uint32_t)(buffer.length-offset), 0};
         [retained addObject:buffer];
     }
+    // A raw buffer alias cannot observe a separately staged image allocation.
+    // Reject it before recording any copy, including read-only buffer aliases
+    // when the image writes, and buffer writes when the image only reads.
+    for(unsigned g=0;staging && g<staging->count;++g)for(unsigned i=0;i<GPU::Shader::MaxBindings;++i)if(program->bufferMask&(1u<<i)) {
+        const auto &binding=dispatch.buffers[i];const auto &root=staging->groups[g].source;
+        uint64_t bytes=0;
+        if(!GPU::Shader::textureBytes(root,bytes) || (binding.resource==root.resource &&
+            uint64_t(binding.offset)<uint64_t(root.offset)+bytes && uint64_t(root.offset)<uint64_t(binding.offset)+binding.bytes)) {
+            [_buffer fail:failure(@"Raw buffer aliases staged color storage",MTLCommandBufferErrorInvalidResource)];return;
+        }
+    }
+    for(unsigned g=0;staging && g<staging->count;++g)
+        if(!recordColorStaging(_buffer,staging->groups[g],groupOwners[g],stagingBuffers[g],NO))return;
     QcomMTLOperation *operation = [QcomMTLOperation new]; operation.shaderOpcode = GPU::ShaderDispatch;
     operation.shaderPayload = [NSData dataWithBytes:&dispatch length:sizeof(dispatch)]; operation.resources = retained;
     [_buffer record:operation];
+    for(unsigned g=0;staging && g<staging->count;++g)if(staging->groups[g].write)
+        if(!recordColorStaging(_buffer,staging->groups[g],groupOwners[g],stagingBuffers[g],YES))return;
 }
 - (void)dispatchThreads:(MTLSize)grid threadsPerThreadgroup:(MTLSize)local {
     checkEncoder(_ended);
@@ -5922,7 +6015,7 @@ void resourceBarrier(QcomMTLCommandBuffer *buffer,const id<MTLResource> resource
             clear.resources=@[planes[i],clearPacket];[_buffer record:clear];continue;
         }
         auto texture=planes[i];auto plane=_attachments[i];
-        if(i>=QGPU_COLOR_TARGET_COUNT && (_width!=plane.width || _height!=plane.height)) {
+        if((i>=QGPU_COLOR_TARGET_COUNT || GPU::Shader::colorTiledLayout(plane)) && (_width!=plane.width || _height!=plane.height)) {
             uint32_t bytes=0;
             if(!GPU::Plane::clearBytes(plane,_width,_height,bytes))return reject(@"plane-clear-layout");
             auto temporary=(QcomMTLBuffer *)[self.device newBufferWithLength:bytes options:MTLResourceStorageModePrivate];
@@ -5930,7 +6023,9 @@ void resourceBarrier(QcomMTLCommandBuffer *buffer,const id<MTLResource> resource
             [_buffer retainInternalResource:temporary];
             GPU::Plane::CopyPlan copy;GPU::Blit::ComputePlan fillPlan;
             if(!GPU::Plane::clearCopy(plane,_width,_height,temporary->_resource.id,temporary->_nativeOffset,temporary->_resource.bytes,copy) ||
-                !GPU::Blit::fillRowsPlan(temporary->_nativeOffset,bytes,bytes,1,clearValues[i],fillPlan))return reject(@"plane-clear-plan");
+                !(GPU::Shader::formatBytes(plane.format)==8?
+                    GPU::Blit::fillPairRowsPlan(temporary->_nativeOffset,bytes,bytes,1,clearValues[i],clearHigh[i],fillPlan):
+                    GPU::Blit::fillRowsPlan(temporary->_nativeOffset,bytes,bytes,1,clearValues[i],fillPlan)))return reject(@"plane-clear-plan");
             GPU::Shader::Dispatch fill{};
             if(!makeBlitDispatch(fillPlan,fill))return reject(@"plane-clear-fill");
             auto parameters=[_buffer newInlineSnapshot:fillPlan.parameters length:sizeof(fillPlan.parameters)];
@@ -5957,7 +6052,10 @@ void resourceBarrier(QcomMTLCommandBuffer *buffer,const id<MTLResource> resource
         // Uniform pixels have the same physical bit pattern in TILE5_3.
         // Fill its padded allocation linearly; logical rows are swizzled.
         // This backing belongs exclusively to the memoryless attachment.
-        if(GPU::Shader::textureTileMode(plane)) {clear.bytes=plane.pitch;clear.rows=(plane.height+15)&~15u;}
+        if(GPU::Shader::textureTileMode(plane)) {
+            const auto alignment=GPU::Shader::planeRowAlignment(plane);
+            clear.bytes=plane.pitch;clear.rows=(plane.height+alignment-1)&~(alignment-1);
+        }
         clear.wordPattern=YES;clear.wordValue=clearValues[i];clear.wordHigh=clearHigh[i];
         clear.pairPattern=plane.format==GPU::Shader::RG32Float || plane.format==GPU::Shader::RGBA16Float;
         // Freeze this CPU-owned layout while encoding, so the existing
@@ -6705,7 +6803,7 @@ void resourceBarrier(QcomMTLCommandBuffer *buffer,const id<MTLResource> resource
         [_buffer fail:failure(@"Invalid texture-to-buffer plane or region",MTLCommandBufferErrorInvalidResource)];return;
     }
     GPU::Shader::TextureTransfer copy;
-    if(!GPU::Shader::textureTransfer(plane,origin.x,origin.y,origin.z,size.width,size.height,size.depth,pitch,imagePitch,copy)) {
+    if(!GPU::Plane::transferGeometry(plane,origin.x,origin.y,origin.z,size.width,size.height,size.depth,pitch,imagePitch,copy)) {
         [_buffer fail:failure(@"Invalid compressed texture-to-buffer region",MTLCommandBufferErrorInvalidResource)];return;
     }
     NSUInteger row=copy.rowBytes;
@@ -6714,7 +6812,7 @@ void resourceBarrier(QcomMTLCommandBuffer *buffer,const id<MTLResource> resource
     }
     if (!row || !copy.rows || !copy.planes) return;
     auto *destinationBuffer=(QcomMTLBuffer *)destination;
-    if(GPU::Shader::planeFormat(plane.format)) {
+    if(GPU::Shader::planeFormat(plane.format) || GPU::Shader::colorTiledLayout(plane) || GPU::Shader::textureTileMode(plane)) {
         GPU::Plane::CopyPlan plan;
         if(copy.planes!=1 || !GPU::Plane::toBuffer(plane,origin.x,origin.y,size.width,size.height,
             destinationBuffer->_resource.id,destinationBuffer->_nativeOffset+offset,destinationBuffer->_resource.bytes,pitch,plan)) {
@@ -6753,7 +6851,7 @@ void resourceBarrier(QcomMTLCommandBuffer *buffer,const id<MTLResource> resource
         [_buffer fail:failure(@"Invalid buffer-to-texture plane or region",MTLCommandBufferErrorInvalidResource)];return;
     }
     GPU::Shader::TextureTransfer copy;
-    if(!GPU::Shader::textureTransfer(plane,origin.x,origin.y,origin.z,size.width,size.height,size.depth,pitch,imagePitch,copy)) {
+    if(!GPU::Plane::transferGeometry(plane,origin.x,origin.y,origin.z,size.width,size.height,size.depth,pitch,imagePitch,copy)) {
         [_buffer fail:failure(@"Invalid compressed buffer-to-texture region",MTLCommandBufferErrorInvalidResource)];return;
     }
     NSUInteger row=copy.rowBytes;
@@ -6762,7 +6860,7 @@ void resourceBarrier(QcomMTLCommandBuffer *buffer,const id<MTLResource> resource
     }
     if (!row || !copy.rows || !copy.planes) return;
     auto *sourceBuffer=(QcomMTLBuffer *)source;
-    if(GPU::Shader::planeFormat(plane.format)) {
+    if(GPU::Shader::planeFormat(plane.format) || GPU::Shader::colorTiledLayout(plane) || GPU::Shader::textureTileMode(plane)) {
         GPU::Plane::CopyPlan plan;
         if(copy.planes!=1 || !GPU::Plane::fromBuffer(sourceBuffer->_resource.id,sourceBuffer->_nativeOffset+offset,
             sourceBuffer->_resource.bytes,pitch,plane,origin.x,origin.y,size.width,size.height,plan)) {
@@ -6804,13 +6902,14 @@ void resourceBarrier(QcomMTLCommandBuffer *buffer,const id<MTLResource> resource
         if (![source blitPlane:option level:sourceLevel slice:sourceSlice descriptor:&from] ||
             ![destination blitPlane:option level:destinationLevel slice:destinationSlice descriptor:&to]) {[_buffer fail:failure(@"Invalid texture mip plane")];return;}
         GPU::Shader::TextureTransfer read,write;
-        if(!GPU::Shader::textureTransfer(from,sourceOrigin.x,sourceOrigin.y,sourceOrigin.z,size.width,size.height,size.depth,from.pitch,uint64_t(from.pitch)*from.height,read) ||
-            !GPU::Shader::textureTransfer(to,destinationOrigin.x,destinationOrigin.y,destinationOrigin.z,size.width,size.height,size.depth,to.pitch,uint64_t(to.pitch)*to.height,write) ||
+        if(!GPU::Plane::transferGeometry(from,sourceOrigin.x,sourceOrigin.y,sourceOrigin.z,size.width,size.height,size.depth,from.pitch,uint64_t(from.pitch)*from.height,read) ||
+            !GPU::Plane::transferGeometry(to,destinationOrigin.x,destinationOrigin.y,destinationOrigin.z,size.width,size.height,size.depth,to.pitch,uint64_t(to.pitch)*to.height,write) ||
             read.rowBytes!=write.rowBytes || read.rows!=write.rows) {
             [_buffer fail:failure(@"Invalid compressed texture copy region",MTLCommandBufferErrorInvalidResource)];return;
         }
         if(!read.rowBytes || !read.rows || !read.planes)continue;
-        if(GPU::Shader::planeFormat(from.format)) {
+        if(GPU::Shader::planeFormat(from.format) || GPU::Shader::colorTiledLayout(from) || GPU::Shader::colorTiledLayout(to) ||
+            GPU::Shader::textureTileMode(from) || GPU::Shader::textureTileMode(to)) {
             GPU::Plane::CopyPlan plan;
             if(read.planes!=1 || !GPU::Plane::between(from,sourceOrigin.x,sourceOrigin.y,to,destinationOrigin.x,destinationOrigin.y,
                 size.width,size.height,plan)) {
@@ -6891,6 +6990,22 @@ void resourceBarrier(QcomMTLCommandBuffer *buffer,const id<MTLResource> resource
         [_buffer fail:failure(@"Invalid mipmap generation texture",MTLCommandBufferErrorInvalidResource)];return;
     }
     if (target.mipmapLevelCount<2) return;
+    if(GPU::Shader::colorTiledLayout([target nativeTexture])) {
+        if(target.pixelFormat==MTLPixelFormatRG32Float){[_buffer fail:failure(@"RG32 mipmap image writes are unsupported")];return;}
+        auto d=[MTLTextureDescriptor new];d.textureType=target.textureType;d.pixelFormat=target.pixelFormat;
+        d.width=target.width;d.height=target.height;d.depth=1;d.arrayLength=target.arrayLength;
+        d.mipmapLevelCount=target.mipmapLevelCount;d.sampleCount=1;d.storageMode=MTLStorageModePrivate;
+        d.usage=MTLTextureUsageShaderRead|MTLTextureUsageShaderWrite;d.allowGPUOptimizedContents=NO;
+        auto linear=[[QcomMTLTexture alloc] initWithDevice:(QcomMTLDevice *)self.device descriptor:d tiledMemorylessBacking:NO];
+        if(!linear){[_buffer fail:failure(@"Mipmap linear staging allocation failed",MTLCommandBufferErrorOutOfMemory)];return;}
+        [_buffer retainInternalResource:linear];
+        GPU::ColorStaging::Group group{};group.source=[target nativeTexture];group.linear=[linear nativeTexture];
+        auto base=group;base.source.mipLevels=base.linear.mipLevels=0;
+        if(!recordColorStaging(_buffer,base,target,linear->_backing,NO))return;
+        [self generateMipmapsForTexture:linear];
+        if(_buffer.error)return;
+        recordColorStaging(_buffer,group,target,linear->_backing,YES);return;
+    }
     const GPU::Shader::Program *program=nullptr;
     for (const auto &p:GPUPrograms::Programs) if (!strcmp(p.name,"mipmap_rgba8")) {program=&p;break;}
     if (!program) {[_buffer fail:failure(@"Missing mipmap compute program")];return;}
