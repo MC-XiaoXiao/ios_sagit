@@ -120,7 +120,16 @@ bool QcomGPU::start(IOService *provider)
         uint64_t interval=0;nanoseconds_to_absolutetime(10000000000ULL,&interval);
         fBootstrapDeadline=mach_absolute_time()+interval;
         const auto status=fGate->runAction(bootstrapAction);
-        if(status!=kIOReturnSuccess && !fBootstrapPending){stop(provider);return false;}
+        if(status!=kIOReturnSuccess && !fBootstrapPending) {
+            // A synchronous bootstrap failure never registers this service.
+            // Keep the existing result on its provider before stop destroys
+            // the probe state, so USB registry diagnostics can read it.
+            const char *keys[]={"GPUStartupResult","GPUInitializationStage","GPUPreemptionProbeEnabled",
+                "GPUPreemptionProbeResult","GPUPreemptionProbePhase","GPUPreemptionProbeSwitches",
+                "GPUPreemptionProbePrimaryPending","GPUPreemptionProbeReportV1"};
+            for(auto key:keys)if(auto *value=getProperty(key))provider->setProperty(key,value);
+            stop(provider);return false;
+        }
     }
     if(!publishHardwareState()){stop(provider);return false;}
     IOPMPowerState states[2] = {};
