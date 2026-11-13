@@ -13,7 +13,12 @@ static int loadedImageInfo() {
     CFArrayRef identifiers=CFArrayCreate(kCFAllocatorDefault,ids,2,&kCFTypeArrayCallBacks);
     CFArrayRef infoKeys=CFArrayCreate(kCFAllocatorDefault,keys,3,&kCFTypeArrayCallBacks);
     if(!identifiers || !infoKeys){if(identifiers)CFRelease(identifiers);if(infoKeys)CFRelease(infoKeys);return 1;}
-    CFDictionaryRef result=query(identifiers,infoKeys);CFRelease(identifiers);CFRelease(infoKeys);
+    CFDictionaryRef result=query(identifiers,infoKeys);CFRelease(infoKeys);
+    const auto count=[](CFDictionaryRef value)->long {
+        return value && CFGetTypeID(value)==CFDictionaryGetTypeID()?long(CFDictionaryGetCount(value)):-1;
+    };
+    CFRelease(identifiers);
+    printf("GPU_LOADED_IMAGE_QUERY loaded_count=%ld\n",count(result));
     if(!result || CFGetTypeID(result)!=CFDictionaryGetTypeID() || CFDictionaryGetCount(result)!=2) {
         if(result)CFRelease(result);puts("GPU_LOADED_IMAGES status=unavailable reason=incomplete_native_result");return 1;
     }
