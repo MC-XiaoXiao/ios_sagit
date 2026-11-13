@@ -22,17 +22,20 @@ enum Format : uint32_t { RGBA8 = 1, BGRA8 = 2, Depth32 = 3, Stencil8 = 4, RGBA8S
     ASTC10x10=22,ASTC10x10SRGB=23,ASTC12x12=24,ASTC12x12SRGB=25,
     ASTC5x4=26,ASTC5x4SRGB=27,ASTC6x5=28,ASTC6x5SRGB=29,ASTC8x5=30,ASTC8x5SRGB=31,
     ASTC8x6=32,ASTC8x6SRGB=33,ASTC10x5=34,ASTC10x5SRGB=35,ASTC10x6=36,ASTC10x6SRGB=37,
-    ASTC10x8=38,ASTC10x8SRGB=39,ASTC12x10=40,ASTC12x10SRGB=41 };
+    ASTC10x8=38,ASTC10x8SRGB=39,ASTC12x10=40,ASTC12x10SRGB=41,
+    ETC2RGB8=42,ETC2RGB8SRGB=43,ETC2RGB8A1=44,ETC2RGB8A1SRGB=45,
+    EACRGBA8=46,EACRGBA8SRGB=47,EACR11Unorm=48,EACR11Snorm=49,EACRG11Unorm=50,EACRG11Snorm=51 };
 inline bool unsignedIntegerFormat(uint32_t format) {return format==R32Uint;}
-inline bool compressedFormat(uint32_t format) {return format==ASTC4x4 || format==ASTC4x4SRGB || (format>=ASTC5x5 && format<=ASTC12x10SRGB);}
+inline bool etcFormat(uint32_t format) {return format>=ETC2RGB8 && format<=EACRG11Snorm;}
+inline bool compressedFormat(uint32_t format) {return format==ASTC4x4 || format==ASTC4x4SRGB || (format>=ASTC5x5 && format<=ASTC12x10SRGB) || etcFormat(format);}
 inline bool sampledOnlyFormat(uint32_t format) { return format==A8 || format==RGBA16Unorm || compressedFormat(format); }
 inline bool renderableColorFormat(uint32_t format) { return format==RGBA8 || format==BGRA8 || format==RGBA8SRGB || format==BGRA8SRGB || format==R8 || format==RG8 || format==RGBA16Float || format==RG32Float; }
 inline bool colorFormat(uint32_t format) { return renderableColorFormat(format) || sampledOnlyFormat(format) || unsignedIntegerFormat(format); }
 // Storage bytes per block. Uncompressed formats have a one-texel block.
-inline uint32_t formatBytes(uint32_t format) { return compressedFormat(format)?16u:format==RGBA16Float || format==RGBA16Unorm || format==RG32Float?8u:format==R8 || format==A8 || format==Stencil8?1u:format==RG8?2u:colorFormat(format) || format==Depth32?4u:0u; }
+inline uint32_t formatBytes(uint32_t format) { return etcFormat(format)?(format<=ETC2RGB8A1SRGB || format==EACR11Unorm || format==EACR11Snorm?8u:16u):compressedFormat(format)?16u:format==RGBA16Float || format==RGBA16Unorm || format==RG32Float?8u:format==R8 || format==A8 || format==Stencil8?1u:format==RG8?2u:colorFormat(format) || format==Depth32?4u:0u; }
 struct BlockDimensions {uint32_t width,height;};
 inline BlockDimensions formatBlockDimensions(uint32_t format) {
-    if(format==ASTC4x4 || format==ASTC4x4SRGB)return {4,4};
+    if(format==ASTC4x4 || format==ASTC4x4SRGB || etcFormat(format))return {4,4};
     if(format>=ASTC5x5 && format<=ASTC12x12SRGB) {
         const uint32_t sizes[]={5,6,8,10,12};auto size=sizes[(format-ASTC5x5)/2];return {size,size};
     }
@@ -44,9 +47,9 @@ inline BlockDimensions formatBlockDimensions(uint32_t format) {
 }
 inline uint32_t formatBlockColumns(uint32_t width,uint32_t format) {auto block=formatBlockDimensions(format).width;return width/block+bool(width%block);}
 inline uint32_t formatBlockRows(uint32_t height,uint32_t format) {auto block=formatBlockDimensions(format).height;return height/block+bool(height%block);}
-inline bool srgbFormat(uint32_t format) { return format==RGBA8SRGB || format==BGRA8SRGB || format==ASTC4x4SRGB || (format>=ASTC5x5 && format<=ASTC12x10SRGB && (format&1)); }
+inline bool srgbFormat(uint32_t format) { return format==RGBA8SRGB || format==BGRA8SRGB || format==ASTC4x4SRGB || (format>=ASTC5x5 && format<=EACRGBA8SRGB && (format&1)); }
 inline bool bgraFormat(uint32_t format) { return format==BGRA8 || format==BGRA8SRGB; }
-inline uint32_t linearFormat(uint32_t format) { return format==RGBA8SRGB?RGBA8:format==BGRA8SRGB?BGRA8:format==ASTC4x4SRGB?ASTC4x4:format>=ASTC5x5 && format<=ASTC12x10SRGB?format&~1u:format; }
+inline uint32_t linearFormat(uint32_t format) { return format==RGBA8SRGB?RGBA8:format==BGRA8SRGB?BGRA8:format==ASTC4x4SRGB?ASTC4x4:format>=ASTC5x5 && format<=EACRGBA8SRGB?format&~1u:format; }
 struct Binding { uint32_t resource, offset, bytes, reserved; };
 constexpr uint32_t MaxMipLevels=15;
 enum TextureChannel : uint32_t { ChannelZero,ChannelOne,ChannelRed,ChannelGreen,ChannelBlue,ChannelAlpha };
@@ -813,7 +816,10 @@ inline bool textureSlice(const Texture &t,uint32_t slice,Texture &out) {
 inline bool textureSubview(const Texture &source,uint32_t first,uint32_t count,uint32_t format,Texture &out,uint32_t swizzle=0) {
     out={};TextureLayout parent;
     const auto fromBlock=formatBlockDimensions(source.format),toBlock=formatBlockDimensions(format);
-    if (fromBlock.width!=toBlock.width || fromBlock.height!=toBlock.height ||
+    // Equal block sizes do not make different codecs or signed channels
+    // compatible. ETC/EAC views only change the same codec's sRGB transfer.
+    if (((etcFormat(source.format) || etcFormat(format)) && linearFormat(source.format)!=linearFormat(format)) ||
+        fromBlock.width!=toBlock.width || fromBlock.height!=toBlock.height ||
         !(colorFormat(source.format)?(colorFormat(format) && formatBytes(source.format)==formatBytes(format)):(format==source.format && !swizzle)) || !count || !textureStorageLayout(source,parent,false) ||
         first>=parent.levels || count>parent.levels-first) return false;
     Texture selected;if (!textureLevel(source,first,selected)) return false;

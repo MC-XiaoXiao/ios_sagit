@@ -709,11 +709,11 @@ class PipelineEncoder {
             if (GPU::Shader::bgraFormat(texture.format) && (c==0 || c==2)) c^=2;
             if ((GPU::Shader::formatBytes(texture.format)<4 && c>=GPU::Shader::formatBytes(texture.format)) ||
                 (texture.format==GPU::Shader::RG32Float && c>=2))return c==3?5u:4u;
-            return c;
+            return textureChannel(texture.format,c);
         };
         // Pinned Mesa fd5_format.c / a5xx.xml: TFMT5_8_UNORM and
         // TFMT5_16_16_16_16_FLOAT. No CPU conversion or normalized repacking.
-        uint32_t format=GPU::Shader::compressedFormat(texture.format)?astcTextureFormat(texture.format):texture.format==GPU::Shader::Depth32?0x4a:texture.format==GPU::Shader::RGBA16Float?0x62:texture.format==GPU::Shader::RGBA16Unorm?0x60:texture.format==GPU::Shader::RG32Float?0x67:
+        uint32_t format=GPU::Shader::compressedFormat(texture.format)?compressedTextureFormat(texture.format):texture.format==GPU::Shader::Depth32?0x4a:texture.format==GPU::Shader::RGBA16Float?0x62:texture.format==GPU::Shader::RGBA16Unorm?0x60:texture.format==GPU::Shader::RG32Float?0x67:
             texture.format==GPU::Shader::R8 || texture.format==GPU::Shader::A8?0x03:texture.format==GPU::Shader::RG8?0x0f:0x30;
         const bool depthPlane=texture.format==GPU::Shader::Depth32;
         values[3] = A5XX_TEX_CONST_0_FMT(format) | A5XX_TEX_CONST_0_TILE_MODE(tile?2:depthPlane?3:GPU::Shader::textureTileMode(texture)) | A5XX_TEX_CONST_0_MIPLVLS(layout.levels-1) | A5XX_TEX_CONST_0_SWIZ_X(channel(0)) |

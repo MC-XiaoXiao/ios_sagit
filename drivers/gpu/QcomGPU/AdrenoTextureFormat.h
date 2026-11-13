@@ -23,4 +23,27 @@ inline uint32_t astcTextureFormat(uint32_t format) {
         default:return 0;
     }
 }
+inline uint32_t compressedTextureFormat(uint32_t format) {
+    using namespace GPU::Shader;
+    switch(linearFormat(format)) {
+        case ETC2RGB8:return 0xb0;
+        case ETC2RGB8A1:return 0xb2;
+        case EACRGBA8:return 0xb1;
+        case EACR11Unorm:return 0xad;
+        case EACR11Snorm:return 0xae;
+        case EACRG11Unorm:return 0xab;
+        case EACRG11Snorm:return 0xac;
+        default:return astcTextureFormat(format);
+    }
+}
+// Missing components are logical sampled channels, independent of bytes per
+// compressed block. Apply this after the caller's view swizzle.
+inline uint32_t textureChannel(uint32_t format,unsigned channel) {
+    using namespace GPU::Shader;
+    const unsigned count=format==EACR11Unorm || format==EACR11Snorm?1:
+        format==EACRG11Unorm || format==EACRG11Snorm || format==RG32Float?2:
+        linearFormat(format)==ETC2RGB8?3:4;
+    if(channel>=count)return channel==3?5:4;
+    return channel;
+}
 }
