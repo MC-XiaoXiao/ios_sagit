@@ -1,0 +1,271 @@
+--- a/pexpert/pexpert/arm/usb_console.h
++++ b/pexpert/pexpert/arm/usb_console.h
+@@ -17,10 +17,10 @@
+ #define USB_CONSOLE_RX_BYTES 4096u
+ struct usb_console_buffer {
+ 	unsigned char lock, tx_lock;
+-	bool selected, online;
++	bool selected, online, tx_stalled;
+ 	uint32_t generation, rx_generation;
+ 	uint32_t tx_read, tx_write, rx_read, rx_write;
+-	uint64_t tx_dropped;
++	uint64_t tx_dropped, tx_full_dropped, tx_busy_dropped, tx_retries, tx_stalls;
+ 	uint8_t tx[USB_CONSOLE_TX_BYTES], rx[USB_CONSOLE_RX_BYTES];
+ };
+ 
+@@ -56,25 +56,51 @@
+ 	}
+ }
+ 
++enum usb_console_tx_result {
++	USB_CONSOLE_TX_DISABLED,
++	USB_CONSOLE_TX_OK,
++	USB_CONSOLE_TX_BUSY,
++	USB_CONSOLE_TX_FULL,
++};
++
++/* All-or-nothing publication also keeps CRLF intact across backpressure. A
++ * failed attempt has not lost data: the thread caller may release its output
++ * lock, restore interrupts and retry. Panic/early callers use putc below. */
++static inline enum usb_console_tx_result
++usb_console_try_write(struct usb_console_buffer *b, const uint8_t *bytes, unsigned count)
++{
++	if (!b->selected) {
++		return USB_CONSOLE_TX_DISABLED;
++	}
++	if (__atomic_test_and_set(&b->tx_lock, __ATOMIC_ACQUIRE)) {
++		return USB_CONSOLE_TX_BUSY;
++	}
++	uint32_t write = __atomic_load_n(&b->tx_write, __ATOMIC_RELAXED);
++	uint32_t read = __atomic_load_n(&b->tx_read, __ATOMIC_ACQUIRE);
++	enum usb_console_tx_result result = USB_CONSOLE_TX_FULL;
++	if (count <= USB_CONSOLE_TX_BYTES - (uint32_t)(write - read)) {
++		for (unsigned i = 0; i < count; ++i) {
++			b->tx[(write + i) & (USB_CONSOLE_TX_BYTES - 1)] = bytes[i];
++		}
++		__atomic_store_n(&b->tx_write, write + count, __ATOMIC_RELEASE);
++		result = USB_CONSOLE_TX_OK;
++	}
++	__atomic_clear(&b->tx_lock, __ATOMIC_RELEASE);
++	return result;
++}
++
+ static inline void
+ usb_console_putc(struct usb_console_buffer *b, uint8_t c)
+ {
+-	if (!b->selected) {
+-		return;
++	enum usb_console_tx_result result = usb_console_try_write(b, &c, 1);
++	if (result == USB_CONSOLE_TX_FULL || result == USB_CONSOLE_TX_BUSY) {
++		__atomic_add_fetch(&b->tx_dropped, 1u, __ATOMIC_RELAXED);
++		if (result == USB_CONSOLE_TX_FULL) {
++			__atomic_add_fetch(&b->tx_full_dropped, 1u, __ATOMIC_RELAXED);
++		} else {
++			__atomic_add_fetch(&b->tx_busy_dropped, 1u, __ATOMIC_RELAXED);
++		}
+ 	}
+-	if (__atomic_test_and_set(&b->tx_lock, __ATOMIC_ACQUIRE)) {
+-		__atomic_add_fetch(&b->tx_dropped, 1u, __ATOMIC_RELAXED);
+-		return;
+-	}
+-	uint32_t write = __atomic_load_n(&b->tx_write, __ATOMIC_RELAXED);
+-	uint32_t read = __atomic_load_n(&b->tx_read, __ATOMIC_ACQUIRE);
+-	if ((uint32_t)(write - read) < USB_CONSOLE_TX_BYTES) {
+-		b->tx[write & (USB_CONSOLE_TX_BYTES - 1)] = c;
+-		__atomic_store_n(&b->tx_write, write + 1, __ATOMIC_RELEASE);
+-	} else {
+-		__atomic_add_fetch(&b->tx_dropped, 1u, __ATOMIC_RELAXED);
+-	}
+-	__atomic_clear(&b->tx_lock, __ATOMIC_RELEASE);
+ }
+ 
+ static inline unsigned
+@@ -93,6 +119,9 @@
+ 	}
+ 	/* Release slots only after copying; a producer may immediately reuse them. */
+ 	__atomic_store_n(&b->tx_read, read, __ATOMIC_RELEASE);
++	if (done) {
++		__atomic_store_n(&b->tx_stalled, false, __ATOMIC_RELEASE);
++	}
+ 	usb_console_unlock(b);
+ 	return done;
+ }
+--- a/pexpert/arm/pe_serial.c
++++ b/pexpert/arm/pe_serial.c
+@@ -30,6 +30,9 @@
+ #include <kern/sched_prim.h>
+ #include <pexpert/arm/usb_console.h>
+ #include <pexpert/arm/bridge_boot_log.h>
++#if defined(ARM64_BOARD_CONFIG_SDM835)
++#include <sys/sysctl.h>
++#endif
+ #ifdef PL011_UART
+ #include <pexpert/arm/pl011.h>
+ #endif /* PL011_UART */
+@@ -126,6 +129,81 @@
+ /* USB is a late, optional transport. Early output stays in bounded RAM until
+  * the resource-owning CDC driver has enumerated and a host opens the port. */
+ static struct usb_console_buffer usb_console;
++static bool usb_uart_mirror;
++
++#if defined(ARM64_BOARD_CONFIG_SDM835)
++/* Read-only, atomic observations; no output lock or USB work-loop dependency.
++ * Values may advance while sampled. Drops count bytes omitted from USB, even
++ * when the synchronous UART fallback successfully transmits those bytes. */
++static int
++usb_console_stats(__unused struct sysctl_oid *oidp, __unused void *arg1,
++    __unused int arg2, struct sysctl_req *req)
++{
++	/* Version 1: thirteen native-endian uint64_t values, in this field order.
++	 * The final read/write indices are observations, not a locked snapshot. */
++	uint64_t stats[] = {
++		1, usb_console.selected,
++		__atomic_load_n(&usb_console.online, __ATOMIC_ACQUIRE), usb_uart_mirror,
++		__atomic_load_n(&usb_console.tx_stalled, __ATOMIC_ACQUIRE),
++		USB_CONSOLE_TX_BYTES,
++		__atomic_load_n(&usb_console.tx_dropped, __ATOMIC_RELAXED),
++		__atomic_load_n(&usb_console.tx_full_dropped, __ATOMIC_RELAXED),
++		__atomic_load_n(&usb_console.tx_busy_dropped, __ATOMIC_RELAXED),
++		__atomic_load_n(&usb_console.tx_retries, __ATOMIC_RELAXED),
++		__atomic_load_n(&usb_console.tx_stalls, __ATOMIC_RELAXED),
++		__atomic_load_n(&usb_console.tx_read, __ATOMIC_ACQUIRE),
++		__atomic_load_n(&usb_console.tx_write, __ATOMIC_ACQUIRE),
++	};
++	return SYSCTL_OUT(req, stats, sizeof(stats));
++}
++SYSCTL_PROC(_machdep, OID_AUTO, usb_console_stats,
++    CTLTYPE_STRUCT | CTLFLAG_RD | CTLFLAG_LOCKED,
++    NULL, 0, usb_console_stats, "S,usb_console_stats", "USB console TX counters");
++
++static int
++usb_console_dropped(__unused struct sysctl_oid *oidp, __unused void *arg1,
++    __unused int arg2, struct sysctl_req *req)
++{
++	uint64_t dropped = __atomic_load_n(&usb_console.tx_dropped, __ATOMIC_RELAXED);
++	return SYSCTL_OUT(req, &dropped, sizeof(dropped));
++}
++SYSCTL_PROC(_machdep, OID_AUTO, usb_console_dropped,
++    CTLTYPE_QUAD | CTLFLAG_RD | CTLFLAG_LOCKED,
++    NULL, 0, usb_console_dropped, "Q", "Bytes omitted from USB capture");
++#endif
++
++int pe_serial_usb_putc(char c);
++void pe_serial_usb_stall(void);
++
++/* Called only by the sleepable console drain, under the shared output lock.
++ * 1 consumes one input character (including its CR); 0 requests a retry with
++ * locks dropped and interrupts restored; -1 retains the existing UART path.
++ * No USB driver, scheduler or UART operation runs here. */
++int
++pe_serial_usb_putc(char c)
++{
++	if (!serial_do_transmit || !usb_console.selected || usb_uart_mirror ||
++	    !__atomic_load_n(&usb_console.online, __ATOMIC_ACQUIRE) ||
++	    __atomic_load_n(&usb_console.tx_stalled, __ATOMIC_ACQUIRE)) {
++		return -1;
++	}
++	const uint8_t bytes[2] = { '\r', (uint8_t)c };
++	const bool newline = c == '\n';
++	enum usb_console_tx_result result = usb_console_try_write(&usb_console,
++	    bytes + (newline ? 0 : 1), newline ? 2 : 1);
++	if (result == USB_CONSOLE_TX_OK) {
++		return 1;
++	}
++	__atomic_add_fetch(&usb_console.tx_retries, 1u, __ATOMIC_RELAXED);
++	return 0;
++}
++
++void
++pe_serial_usb_stall(void)
++{
++	__atomic_store_n(&usb_console.tx_stalled, true, __ATOMIC_RELEASE);
++	__atomic_add_fetch(&usb_console.tx_stalls, 1u, __ATOMIC_RELAXED);
++}
+ 
+ unsigned ml_usb_console_read_tx(void *bytes, unsigned count);
+ unsigned ml_usb_console_write_rx(const void *bytes, unsigned count);
+@@ -951,6 +1029,9 @@
+ 	int usb_mode = 0;
+ 	PE_parse_boot_argn("qcom.usb-cdc", &usb_mode, sizeof(usb_mode));
+ 	usb_console_select(&usb_console, usb_mode == 1 || usb_mode == 2);
++	int uart_mirror = 0;
++	PE_parse_boot_argn("qcom.usb-uart-mirror", &uart_mirror, sizeof(uart_mirror));
++	usb_uart_mirror = uart_mirror == 1;
+ 	if (usb_console.selected) {
+ 		const DeviceTreeNode *chosen;
+ 		const struct bridge_boot_log *log = NULL;
+--- a/osfmk/console/serial_console.c
++++ b/osfmk/console/serial_console.c
+@@ -45,6 +45,8 @@
+ #include <kern/thread.h>
+ #include <kern/cpu_data.h>
+ #include <kern/sched_prim.h>
++#include <kern/clock.h>
++#include <mach/mach_time.h>
+ #include <libkern/section_keywords.h>
+ 
+ #if __arm64__
+@@ -297,16 +299,62 @@
+ #if defined(ARM64_BOARD_CONFIG_SDM835)
+ 	extern boolean_t pe_serial_output_lock(void);
+ 	extern void pe_serial_output_unlock(boolean_t);
++	extern int pe_serial_usb_putc(char);
++	extern void pe_serial_usb_stall(void);
+ 	bool serialize = kernel_debugger_entry_count == 0 && get_cons_ops_index() == SERIAL_CONS_OPS;
++	/* The ordinary drain may wait for a bounded USB ring. Never wait from
++	 * early boot, suspend, PPL, debugger or interrupt/preemption-disabled I/O.
++	 * Capture eligibility before taking the lock (which disables interrupts). */
++	bool usb_wait = serialize && !poll && !console_suspended &&
++	    startup_phase >= STARTUP_SUB_EARLY_BOOT && !pmap_in_ppl() &&
++	    ml_get_interrupts_enabled() && get_preemption_level() == 0;
++	uint64_t usb_deadline = 0;
+ 	boolean_t interrupt_state = FALSE;
+ 	if (serialize) {
+ 		interrupt_state = pe_serial_output_lock();
+ 	}
+ #endif
+ 
+-	while (size-- > 0) {
++	while (size > 0) {
++#if defined(ARM64_BOARD_CONFIG_SDM835)
++		if (usb_wait) {
++			int result = pe_serial_usb_putc(*c);
++			if (result == 1) {
++				/* Preserve the existing optional framebuffer mirror. */
++				if (console_mirror_to_video) {
++					if (*c == '\n') cons_ops[VC_CONS_OPS].putc('\r', true);
++					cons_ops[VC_CONS_OPS].putc(*c, true);
++				}
++				++c;
++				--size;
++				usb_deadline = 0;
++				continue;
++			}
++			if (result == 0) {
++				/* USB completion may need this CPU. The output lock and its
++				 * interrupt mask must be released before any timed wait. The
++				 * console flush mutex still orders ordinary console chunks. */
++				pe_serial_output_unlock(interrupt_state);
++				if (!usb_deadline) {
++					clock_interval_to_deadline(1, NSEC_PER_SEC, &usb_deadline);
++				}
++				if (mach_absolute_time() >= usb_deadline) {
++					/* No progress for one second: retain UART availability.
++					 * A subsequent USB drain re-enables the primary path.
++					 * Failed best-effort captures remain visible in stats. */
++					pe_serial_usb_stall();
++				} else {
++					delay_for_interval(1, NSEC_PER_MSEC);
++				}
++				interrupt_state = pe_serial_output_lock();
++				continue;
++			}
++			usb_deadline = 0;
++		}
++#endif
+ 		_cnputc(*c, poll);
+ 		c++;
++		size--;
+ 	}
+ #if defined(ARM64_BOARD_CONFIG_SDM835)
+ 	if (serialize) {

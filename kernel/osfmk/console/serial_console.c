@@ -45,6 +45,8 @@
 #include <kern/thread.h>
 #include <kern/cpu_data.h>
 #include <kern/sched_prim.h>
+#include <kern/clock.h>
+#include <mach/mach_time.h>
 #include <libkern/section_keywords.h>
 
 #if __arm64__
@@ -297,16 +299,62 @@ _cnputs(char *c, int size, bool poll)
 #if defined(ARM64_BOARD_CONFIG_SDM835)
 	extern boolean_t pe_serial_output_lock(void);
 	extern void pe_serial_output_unlock(boolean_t);
+	extern int pe_serial_usb_putc(char);
+	extern void pe_serial_usb_stall(void);
 	bool serialize = kernel_debugger_entry_count == 0 && get_cons_ops_index() == SERIAL_CONS_OPS;
+	/* The ordinary drain may wait for a bounded USB ring. Never wait from
+	 * early boot, suspend, PPL, debugger or interrupt/preemption-disabled I/O.
+	 * Capture eligibility before taking the lock (which disables interrupts). */
+	bool usb_wait = serialize && !poll && !console_suspended &&
+	    startup_phase >= STARTUP_SUB_EARLY_BOOT && !pmap_in_ppl() &&
+	    ml_get_interrupts_enabled() && get_preemption_level() == 0;
+	uint64_t usb_deadline = 0;
 	boolean_t interrupt_state = FALSE;
 	if (serialize) {
 		interrupt_state = pe_serial_output_lock();
 	}
 #endif
 
-	while (size-- > 0) {
+	while (size > 0) {
+#if defined(ARM64_BOARD_CONFIG_SDM835)
+		if (usb_wait) {
+			int result = pe_serial_usb_putc(*c);
+			if (result == 1) {
+				/* Preserve the existing optional framebuffer mirror. */
+				if (console_mirror_to_video) {
+					if (*c == '\n') cons_ops[VC_CONS_OPS].putc('\r', true);
+					cons_ops[VC_CONS_OPS].putc(*c, true);
+				}
+				++c;
+				--size;
+				usb_deadline = 0;
+				continue;
+			}
+			if (result == 0) {
+				/* USB completion may need this CPU. The output lock and its
+				 * interrupt mask must be released before any timed wait. The
+				 * console flush mutex still orders ordinary console chunks. */
+				pe_serial_output_unlock(interrupt_state);
+				if (!usb_deadline) {
+					clock_interval_to_deadline(1, NSEC_PER_SEC, &usb_deadline);
+				}
+				if (mach_absolute_time() >= usb_deadline) {
+					/* No progress for one second: retain UART availability.
+					 * A subsequent USB drain re-enables the primary path.
+					 * Failed best-effort captures remain visible in stats. */
+					pe_serial_usb_stall();
+				} else {
+					delay_for_interval(1, NSEC_PER_MSEC);
+				}
+				interrupt_state = pe_serial_output_lock();
+				continue;
+			}
+			usb_deadline = 0;
+		}
+#endif
 		_cnputc(*c, poll);
 		c++;
+		size--;
 	}
 #if defined(ARM64_BOARD_CONFIG_SDM835)
 	if (serialize) {

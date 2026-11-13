@@ -24,6 +24,23 @@
 #include "CPUStatus.h"
 #include "NativeIsolationDiagnostics.h"
 
+// Read-only transport counters from the native kernel, not GPU activity.
+static int usbConsoleStats()
+{
+    auto query=reinterpret_cast<int (*)(const char *,void *,size_t *,const void *,size_t)>(dlsym(RTLD_DEFAULT,"sysctlbyname"));
+    uint64_t v[13]{};size_t bytes=sizeof(v);errno=0;
+    const int result=query?query("machdep.usb_console_stats",v,&bytes,nullptr,0):-1;
+    if(result || bytes!=sizeof(v) || v[0]!=1 || v[1]>1 || v[2]>1 || v[3]>1 || v[4]>1 ||
+        v[5]!=(1u<<20) || v[11]>UINT32_MAX || v[12]>UINT32_MAX) {
+        printf("USB_CONSOLE_STATS status=unavailable result=%d errno=%d bytes=%zu version=%llu\n",result,query?errno:0,bytes,(unsigned long long)v[0]);return 1;
+    }
+    printf("USB_CONSOLE_STATS version=1 selected=%llu online=%llu uart_mirror=%llu stalled=%llu capacity=%llu dropped=%llu full_dropped=%llu busy_dropped=%llu retries=%llu stalls=%llu read=%llu write=%llu atomic_fields=1 locked_snapshot=0\n",
+        (unsigned long long)v[1],(unsigned long long)v[2],(unsigned long long)v[3],(unsigned long long)v[4],
+        (unsigned long long)v[5],(unsigned long long)v[6],(unsigned long long)v[7],(unsigned long long)v[8],
+        (unsigned long long)v[9],(unsigned long long)v[10],(unsigned long long)v[11],(unsigned long long)v[12]);
+    return 0;
+}
+
 static int shellInfo()
 {
     if(geteuid())return 1;
@@ -1166,6 +1183,7 @@ static kern_return_t resources(GPU::Connection &gpu)
 }
 int main(int argc, char **argv)
 {
+    if(argc==2 && !strcmp(argv[1],"usb-console-stats"))return usbConsoleStats();
     if(argc==2 && !strcmp(argv[1],"native-process-isolation-test"))return NativeIsolation::run(argv[0]);
     if(argc==2 && !strcmp(argv[1],"native-process-isolation-child"))return NativeIsolation::child();
     if(argc==2 && !strcmp(argv[1],"cpu-status"))return CPUStatus::run(0);

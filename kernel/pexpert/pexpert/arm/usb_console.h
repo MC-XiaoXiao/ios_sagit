@@ -17,10 +17,10 @@
 #define USB_CONSOLE_RX_BYTES 4096u
 struct usb_console_buffer {
 	unsigned char lock, tx_lock;
-	bool selected, online;
+	bool selected, online, tx_stalled;
 	uint32_t generation, rx_generation;
 	uint32_t tx_read, tx_write, rx_read, rx_write;
-	uint64_t tx_dropped;
+	uint64_t tx_dropped, tx_full_dropped, tx_busy_dropped, tx_retries, tx_stalls;
 	uint8_t tx[USB_CONSOLE_TX_BYTES], rx[USB_CONSOLE_RX_BYTES];
 };
 
@@ -56,25 +56,51 @@ usb_console_online(struct usb_console_buffer *b, bool online)
 	}
 }
 
-static inline void
-usb_console_putc(struct usb_console_buffer *b, uint8_t c)
+enum usb_console_tx_result {
+	USB_CONSOLE_TX_DISABLED,
+	USB_CONSOLE_TX_OK,
+	USB_CONSOLE_TX_BUSY,
+	USB_CONSOLE_TX_FULL,
+};
+
+/* All-or-nothing publication also keeps CRLF intact across backpressure. A
+ * failed attempt has not lost data: the thread caller may release its output
+ * lock, restore interrupts and retry. Panic/early callers use putc below. */
+static inline enum usb_console_tx_result
+usb_console_try_write(struct usb_console_buffer *b, const uint8_t *bytes, unsigned count)
 {
 	if (!b->selected) {
-		return;
+		return USB_CONSOLE_TX_DISABLED;
 	}
 	if (__atomic_test_and_set(&b->tx_lock, __ATOMIC_ACQUIRE)) {
-		__atomic_add_fetch(&b->tx_dropped, 1u, __ATOMIC_RELAXED);
-		return;
+		return USB_CONSOLE_TX_BUSY;
 	}
 	uint32_t write = __atomic_load_n(&b->tx_write, __ATOMIC_RELAXED);
 	uint32_t read = __atomic_load_n(&b->tx_read, __ATOMIC_ACQUIRE);
-	if ((uint32_t)(write - read) < USB_CONSOLE_TX_BYTES) {
-		b->tx[write & (USB_CONSOLE_TX_BYTES - 1)] = c;
-		__atomic_store_n(&b->tx_write, write + 1, __ATOMIC_RELEASE);
-	} else {
-		__atomic_add_fetch(&b->tx_dropped, 1u, __ATOMIC_RELAXED);
+	enum usb_console_tx_result result = USB_CONSOLE_TX_FULL;
+	if (count <= USB_CONSOLE_TX_BYTES - (uint32_t)(write - read)) {
+		for (unsigned i = 0; i < count; ++i) {
+			b->tx[(write + i) & (USB_CONSOLE_TX_BYTES - 1)] = bytes[i];
+		}
+		__atomic_store_n(&b->tx_write, write + count, __ATOMIC_RELEASE);
+		result = USB_CONSOLE_TX_OK;
 	}
 	__atomic_clear(&b->tx_lock, __ATOMIC_RELEASE);
+	return result;
+}
+
+static inline void
+usb_console_putc(struct usb_console_buffer *b, uint8_t c)
+{
+	enum usb_console_tx_result result = usb_console_try_write(b, &c, 1);
+	if (result == USB_CONSOLE_TX_FULL || result == USB_CONSOLE_TX_BUSY) {
+		__atomic_add_fetch(&b->tx_dropped, 1u, __ATOMIC_RELAXED);
+		if (result == USB_CONSOLE_TX_FULL) {
+			__atomic_add_fetch(&b->tx_full_dropped, 1u, __ATOMIC_RELAXED);
+		} else {
+			__atomic_add_fetch(&b->tx_busy_dropped, 1u, __ATOMIC_RELAXED);
+		}
+	}
 }
 
 static inline unsigned
@@ -93,6 +119,9 @@ usb_console_read_tx(struct usb_console_buffer *b, void *bytes, unsigned count)
 	}
 	/* Release slots only after copying; a producer may immediately reuse them. */
 	__atomic_store_n(&b->tx_read, read, __ATOMIC_RELEASE);
+	if (done) {
+		__atomic_store_n(&b->tx_stalled, false, __ATOMIC_RELEASE);
+	}
 	usb_console_unlock(b);
 	return done;
 }

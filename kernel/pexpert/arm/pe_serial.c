@@ -30,6 +30,9 @@
 #include <kern/sched_prim.h>
 #include <pexpert/arm/usb_console.h>
 #include <pexpert/arm/bridge_boot_log.h>
+#if defined(ARM64_BOARD_CONFIG_SDM835)
+#include <sys/sysctl.h>
+#endif
 #ifdef PL011_UART
 #include <pexpert/arm/pl011.h>
 #endif /* PL011_UART */
@@ -126,6 +129,81 @@ static bool disable_uart_irq = 0;
 /* USB is a late, optional transport. Early output stays in bounded RAM until
  * the resource-owning CDC driver has enumerated and a host opens the port. */
 static struct usb_console_buffer usb_console;
+static bool usb_uart_mirror;
+
+#if defined(ARM64_BOARD_CONFIG_SDM835)
+/* Read-only, atomic observations; no output lock or USB work-loop dependency.
+ * Values may advance while sampled. Drops count bytes omitted from USB, even
+ * when the synchronous UART fallback successfully transmits those bytes. */
+static int
+usb_console_stats(__unused struct sysctl_oid *oidp, __unused void *arg1,
+    __unused int arg2, struct sysctl_req *req)
+{
+	/* Version 1: thirteen native-endian uint64_t values, in this field order.
+	 * The final read/write indices are observations, not a locked snapshot. */
+	uint64_t stats[] = {
+		1, usb_console.selected,
+		__atomic_load_n(&usb_console.online, __ATOMIC_ACQUIRE), usb_uart_mirror,
+		__atomic_load_n(&usb_console.tx_stalled, __ATOMIC_ACQUIRE),
+		USB_CONSOLE_TX_BYTES,
+		__atomic_load_n(&usb_console.tx_dropped, __ATOMIC_RELAXED),
+		__atomic_load_n(&usb_console.tx_full_dropped, __ATOMIC_RELAXED),
+		__atomic_load_n(&usb_console.tx_busy_dropped, __ATOMIC_RELAXED),
+		__atomic_load_n(&usb_console.tx_retries, __ATOMIC_RELAXED),
+		__atomic_load_n(&usb_console.tx_stalls, __ATOMIC_RELAXED),
+		__atomic_load_n(&usb_console.tx_read, __ATOMIC_ACQUIRE),
+		__atomic_load_n(&usb_console.tx_write, __ATOMIC_ACQUIRE),
+	};
+	return SYSCTL_OUT(req, stats, sizeof(stats));
+}
+SYSCTL_PROC(_machdep, OID_AUTO, usb_console_stats,
+    CTLTYPE_STRUCT | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, usb_console_stats, "S,usb_console_stats", "USB console TX counters");
+
+static int
+usb_console_dropped(__unused struct sysctl_oid *oidp, __unused void *arg1,
+    __unused int arg2, struct sysctl_req *req)
+{
+	uint64_t dropped = __atomic_load_n(&usb_console.tx_dropped, __ATOMIC_RELAXED);
+	return SYSCTL_OUT(req, &dropped, sizeof(dropped));
+}
+SYSCTL_PROC(_machdep, OID_AUTO, usb_console_dropped,
+    CTLTYPE_QUAD | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, usb_console_dropped, "Q", "Bytes omitted from USB capture");
+#endif
+
+int pe_serial_usb_putc(char c);
+void pe_serial_usb_stall(void);
+
+/* Called only by the sleepable console drain, under the shared output lock.
+ * 1 consumes one input character (including its CR); 0 requests a retry with
+ * locks dropped and interrupts restored; -1 retains the existing UART path.
+ * No USB driver, scheduler or UART operation runs here. */
+int
+pe_serial_usb_putc(char c)
+{
+	if (!serial_do_transmit || !usb_console.selected || usb_uart_mirror ||
+	    !__atomic_load_n(&usb_console.online, __ATOMIC_ACQUIRE) ||
+	    __atomic_load_n(&usb_console.tx_stalled, __ATOMIC_ACQUIRE)) {
+		return -1;
+	}
+	const uint8_t bytes[2] = { '\r', (uint8_t)c };
+	const bool newline = c == '\n';
+	enum usb_console_tx_result result = usb_console_try_write(&usb_console,
+	    bytes + (newline ? 0 : 1), newline ? 2 : 1);
+	if (result == USB_CONSOLE_TX_OK) {
+		return 1;
+	}
+	__atomic_add_fetch(&usb_console.tx_retries, 1u, __ATOMIC_RELAXED);
+	return 0;
+}
+
+void
+pe_serial_usb_stall(void)
+{
+	__atomic_store_n(&usb_console.tx_stalled, true, __ATOMIC_RELEASE);
+	__atomic_add_fetch(&usb_console.tx_stalls, 1u, __ATOMIC_RELAXED);
+}
 
 unsigned ml_usb_console_read_tx(void *bytes, unsigned count);
 unsigned ml_usb_console_write_rx(const void *bytes, unsigned count);
@@ -951,6 +1029,9 @@ serial_init(void)
 	int usb_mode = 0;
 	PE_parse_boot_argn("qcom.usb-cdc", &usb_mode, sizeof(usb_mode));
 	usb_console_select(&usb_console, usb_mode == 1 || usb_mode == 2);
+	int uart_mirror = 0;
+	PE_parse_boot_argn("qcom.usb-uart-mirror", &uart_mirror, sizeof(uart_mirror));
+	usb_uart_mirror = uart_mirror == 1;
 	if (usb_console.selected) {
 		const DeviceTreeNode *chosen;
 		const struct bridge_boot_log *log = NULL;
