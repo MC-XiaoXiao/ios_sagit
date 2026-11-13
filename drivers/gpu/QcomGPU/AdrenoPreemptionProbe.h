@@ -29,6 +29,26 @@ constexpr uint32_t ReadPointerAddress=0x0804*4;
 constexpr uint32_t MaxPolls=10000,PollUS=10;
 constexpr uint64_t TimeoutNS=100000000;
 static_assert(!(Bytes&4095) && Counter1+64<=Control+4096,"bounded NC probe banks");
+// Only these kernel-owned banks enter the private root. Match KGSL: context
+// saves are privileged RW, incoming MMU state is privileged RO, fetch rings
+// are ordinary RO. Counters/markers retain ordinary RW; guards remain absent.
+template<class Tables,class Pages> MMUStatus mapPrivate(Tables &tables,uint64_t address,Pages &pages) {
+    struct Slice {
+        Pages &source;unsigned first;
+        MMUStatus page(unsigned index,uint64_t &pa){return source.page(first+index,pa);}
+    };
+    MMUStatus status=OK;
+    auto map=[&](unsigned first,unsigned bytes,bool privileged,bool writable) {
+        if(status!=OK)return;
+        Slice source{pages,first/4096};const auto va=address+first;const unsigned n=bytes/4096;
+        status=privileged ? (writable?tables.mapCPReadWrite(va,n,source):tables.mapCPReadOnly(va,n,source)) :
+            tables.map(va,n,source,writable?3:1);
+    };
+    map(Record0,RecordBytes,true,true);map(Record1,RecordBytes,true,true);
+    map(SMMURecord,4096,true,false);
+    map(Control,4096,false,true);map(SecondaryRing,RingDwords*4,false,false);
+    return status;
+}
 inline GPU::Result prefix(Encoder &e,uint64_t record,bool enabled) {
     const uint32_t zero=0,one=1,address[]={uint32_t(record),uint32_t(record>>32)};
     // Ring-level only. No fine-grain/IB checkpoint, GMEM or MMU restore claim.

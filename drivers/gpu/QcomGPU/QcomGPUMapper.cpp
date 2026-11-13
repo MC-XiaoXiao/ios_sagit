@@ -6,6 +6,7 @@
 #include "AdrenoStartup.h"
 #include "AdrenoAddressSpace.h"
 #include "AdrenoMappedPages.h"
+#include "AdrenoPreemptionProbe.h"
 #include "QcomGPUBuffer.h"
 #include "../../bus/QcomSMMU/ContextTLB.h"
 #include "../../bus/QcomSMMU/MappingLedger.h"
@@ -466,7 +467,7 @@ bool QcomGPUMapper::trimRetiredContextRoots(unsigned budget,unsigned &roots,unsi
 }
 QcomGPUAddressSpace *QcomGPUMapper::createAddressSpace(const QcomGPUBuffer *ring,const QcomGPUBuffer *ib,
     const QcomGPUBuffer *indices,const QcomGPUBuffer *scratch,QcomGPUBuffer *const *buffers,unsigned count,OSArray *commands,bool compositor,
-    const GPU::MappingBounds::Plan *bounds,const void *contextOwner,QcomGPUAddressSpace *retired) {
+    const GPU::MappingBounds::Plan *bounds,const void *contextOwner,QcomGPUAddressSpace *retired,const QcomGPUBuffer *preemptionState) {
     using namespace QcomPower;
     namespace AS=GPU::Diagnostics::AddressSpaces;
     if(!fState || !ring || !ib || !buffers || count>GPU::Native::Memory::ResourcesPerJob ||
@@ -549,6 +550,16 @@ QcomGPUAddressSpace *QcomGPUMapper::createAddressSpace(const QcomGPUBuffer *ring
         }
         map(indices,1);
         map(scratch,3); // CP color/depth flush timestamp cells, separate from code
+        if(status==OK && preemptionState) {
+            // The owner holds this dedicated kernel arena through DMA/root/ASID
+            // retirement. It is never accepted through a user mapping flag.
+            if(preemptionState->backing()!=preemptionState || !preemptionState->mappedBy(this) ||
+                preemptionState->length!=Adreno::PreemptionProbe::Bytes || !preemptionState->gpuWritable())status=Invalid;
+            else {
+                Adreno::PinnedBufferPages<QcomGPUBuffer> source{preemptionState,0};
+                status=Adreno::PreemptionProbe::mapPrivate(p.tables,preemptionState->address,source);
+            }
+        }
         for(unsigned i=0;i<count;++i)if(!buffers[i]){status=Invalid;break;}
         for(unsigned i=0;i<count && status==OK;++i) {
             // Separate IOSurface imports retain separate views of the same

@@ -121,9 +121,10 @@ template<class API,unsigned Capacity=128> class JobPageTables {
     uint8_t levels[Capacity]{};
     bool dirty[Capacity]{};
     uint64_t touched[Capacity][8]{};
-    // Trusted CP-only leaves retain their role across retirement. Do not accept
-    // a flipped AP[1] bit as a valid change of privilege on reopen.
+    // Trusted CP-only leaves retain both privilege and write permission across
+    // retirement. Neither AP bit may silently change before reauthorization.
     uint64_t cpReadOnly[Capacity][8]{};
+    uint64_t cpReadWrite[Capacity][8]{};
     JobPageTableUpdate work{};
     static constexpr uint64_t Address=0x0000fffffffff000ULL;
     static unsigned shift(unsigned level) { return 39-9*level; }
@@ -144,6 +145,7 @@ template<class API,unsigned Capacity=128> class JobPageTables {
         index=count;pages[count]=page;levels[count]=uint8_t(level);dirty[count]=true;
         for(auto &word:touched[count])word=0;
         for(auto &word:cpReadOnly[count])word=0;
+        for(auto &word:cpReadWrite[count])word=0;
         ++count;return OK;
     }
     MMUStatus locate(uint64_t address,bool create,volatile uint64_t *&out,unsigned *leafTable=nullptr) {
@@ -194,10 +196,14 @@ public:
             if(!api.validate(pages[i]) || levels[i]<level0 || levels[i]>3){fault=true;return Failed;}
             for(unsigned j=0;j<512;++j) {
                 const auto value=pages[i].entries[j];
-                const bool cp=levels[i]==3 && (cpReadOnly[i][j/64]&(uint64_t(1)<<(j&63)));
+                const auto mask=uint64_t(1)<<(j&63);
+                const bool ro=levels[i]==3 && (cpReadOnly[i][j/64]&mask);
+                const bool rw=levels[i]==3 && (cpReadWrite[i][j/64]&mask);
+                if(ro && rw){fault=true;return Failed;}
+                const bool cp=ro || rw;
                 if(!value){if(cp){fault=true;return Failed;}continue;}
                 if(levels[i]==3) {
-                    const auto expected=cp ? (attributes&~(1ULL<<6))|(1ULL<<7) : attributes;
+                    const auto expected=cp ? (attributes&~(1ULL<<6))|(ro?1ULL<<7:0) : attributes;
                     const auto allowed=cp ? Address : Address|(1ULL<<7);
                     if((value&~allowed)!=expected || !physical(value&Address)) {
                         fault=true;return Failed;
@@ -218,12 +224,15 @@ public:
         asid=identifier;sealed=false;updating=true;authorized=0;work={};return OK;
     }
     // Resource mappings have no route to select a privileged permission. The
-    // separate entry point is reserved for trusted read-only CP state records.
+    // separate entry points are reserved for trusted CP state records.
     template<class Source> MMUStatus map(uint64_t address,unsigned n,Source &source,unsigned access) {
         return mapLeaves(address,n,source,access,false);
     }
     template<class Source> MMUStatus mapCPReadOnly(uint64_t address,unsigned n,Source &source) {
         return mapLeaves(address,n,source,1,true);
+    }
+    template<class Source> MMUStatus mapCPReadWrite(uint64_t address,unsigned n,Source &source) {
+        return mapLeaves(address,n,source,3,true);
     }
 private:
     template<class Source> MMUStatus mapLeaves(uint64_t address,unsigned n,Source &source,unsigned access,bool cp) {
@@ -256,8 +265,10 @@ private:
             if(!(seen&mask)) {
                 if(*entry==descriptor)++work.keptLeaves;
                 else {if(!*entry)++leaves;*entry=descriptor;dirty[leafTable]=true;++work.changedLeaves;}
-                if(cp)cpReadOnly[leafTable][index/64]|=mask;
+                if(cp && !(access&2))cpReadOnly[leafTable][index/64]|=mask;
                 else cpReadOnly[leafTable][index/64]&=~mask;
+                if(cp && (access&2))cpReadWrite[leafTable][index/64]|=mask;
+                else cpReadWrite[leafTable][index/64]&=~mask;
                 seen|=mask;++authorized;
             }
         }
@@ -273,6 +284,7 @@ public:
         if(updating)for(unsigned i=0;i<count;++i)if(levels[i]==3)for(unsigned j=0;j<512;++j) {
             if(pages[i].entries[j] && !(touched[i][j/64]&(uint64_t(1)<<(j&63)))) {
                 pages[i].entries[j]=0;cpReadOnly[i][j/64]&=~(uint64_t(1)<<(j&63));
+                cpReadWrite[i][j/64]&=~(uint64_t(1)<<(j&63));
                 dirty[i]=true;--leaves;++work.revokedLeaves;
             }
         }

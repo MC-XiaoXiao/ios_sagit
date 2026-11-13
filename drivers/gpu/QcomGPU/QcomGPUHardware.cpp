@@ -133,13 +133,12 @@ IOReturn QcomGPU::startEngineAction(OSObject *object,void *handoff,void *,void *
         Adreno::PreemptionProbeMemory memory{static_cast<UInt32 *>(gpu->fPreemptionProbe->bytes()),
             gpu->fPreemptionProbe->address,UInt32(gpu->fPreemptionProbe->length)};
         if(gpu->fPreemptionPrivateProbe) {
-            // A dedicated CP-only root contains the ordinary read-only ring,
-            // pinned firmware and this probe's kernel-owned NC scratch only.
-            // No shaders/clients run here; writable scratch is not a native
-            // preemption-record permission policy for untrusted shader work.
+            // Dedicated kernel banks: privileged context saves and RO MMU
+            // state, ordinary RO rings and RW probe counters/markers. The
+            // private root does not map arena guards or the global fence.
             QcomGPUBuffer *resources[]={nullptr};
             gpu->fPreemptionProbeSpace=mapper?mapper->createAddressSpace(gpu->fRing,gpu->fRing,
-                nullptr,gpu->fPreemptionProbe,resources,0):nullptr;
+                nullptr,nullptr,resources,0,nullptr,false,nullptr,nullptr,nullptr,gpu->fPreemptionProbe):nullptr;
             if(!gpu->fPreemptionProbeSpace)return kIOReturnNoResources;
             const auto context=gpu->fPreemptionProbeSpace->context();
             memory.kernelRoot=context.kernel;memory.secondaryRoot=context.job;memory.observer=mapper;
