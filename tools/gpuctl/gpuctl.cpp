@@ -633,6 +633,7 @@ static int registryInfo(bool statisticsOnly=false,bool failuresOnly=false)
         "IOGPUNativeComputePrivateMemoryVersion","IOGPUNativeGraphicsPrivateMemoryVersion","GPUPrivateMemoryLiveBytes","GPUPrivateMemoryJobs","GPUPrivateMemorySubmittedBytes",
         "GPURecoveryAttempts","GPURecoveryCount","GPURecoveryStage","GPURecoveryResult",
         "GPUFaultStatus","GPUFaultIRQs","GPUFaultCPError","GPUFaultRptr","GPUFaultWptr",
+        "GPUFaultPriorityRingCode","GPUFaultPriorityRingValues",
         "GPUFaultSnapshotControl","GPUFaultSnapshotVersion","GPUFaultHLSQSnapshot","GPUFaultVSCStreamsV1",
         "GPUMapperFaultReason","GPUMapperFaultFSR","GPUMapperFaultFAR","GPUMapperFaultSyndrome",
         "WatchdogEnabled","WatchdogCaptureSeconds","WatchdogCaptureExpired","PanicWatchdogEnabled",
