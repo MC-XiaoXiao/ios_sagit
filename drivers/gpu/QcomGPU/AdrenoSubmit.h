@@ -176,11 +176,14 @@ public:
         // Idle/ME ordering and APRIV follow the Qualcomm A5xx MMU model.
         uint32_t zero=0,one=1,table[]={uint32_t(ttbr),uint32_t(ttbr>>32),0};
         uint32_t invalidate[]={0x40000,1,0};
+        // KGSL A5xx set_pt_v2 waits for ME after the privileged root store.
+        // Retire that store before the PFP clears APRIV below.
         const uint32_t root[]={uint32_t(cursor),uint32_t(cursor>>32),uint32_t(ttbr),uint32_t(ttbr>>32),0};
         if (barrier()!=GPU::Result::Success || packet(0x5f,&zero,1)!=GPU::Result::Success ||
             reg(0x831,1)!=GPU::Result::Success || packet(0x13,nullptr,0)!=GPU::Result::Success ||
             packet(0x53,table,3)!=GPU::Result::Success ||
-            (cursor && packet(0x3d,root,5)!=GPU::Result::Success) || packet(0x43,invalidate,3)!=GPU::Result::Success ||
+            (cursor && (packet(0x3d,root,5)!=GPU::Result::Success || packet(0x13,nullptr,0)!=GPU::Result::Success)) ||
+            packet(0x43,invalidate,3)!=GPU::Result::Success ||
             reg(0x831,0)!=GPU::Result::Success || packet(0x5f,&one,1)!=GPU::Result::Success ||
             packet(0x13,nullptr,0)!=GPU::Result::Success) return GPU::Result::NoResources;
         return GPU::Result::Success;
