@@ -37,15 +37,16 @@ def pack(data):
 def main():
     ap=argparse.ArgumentParser(description=__doc__)
     ap.add_argument('--output',type=Path,required=True);ap.add_argument('--work',type=Path,required=True)
+    ap.add_argument('--build-dir',type=Path,required=True)
     ap.add_argument('--jobs',type=int,default=4)
     ap.add_argument('--manifest',type=Path,default=ROOT/'tools/gpu-compiler/SystemShaders.json')
     ap.add_argument('--firmware-report',type=Path,help='checked original firmware report for system shader extraction')
     a=ap.parse_args()
     if not 1<=a.jobs<=16:ap.error('--jobs must be in 1..16')
-    work=a.work.resolve();work.mkdir(parents=True,exist_ok=True)
-    from project.build import native as tc, context as build_state
-    source=ROOT/'tools/gpu-compiler';generated=build_state.BUILD/'obj/drivers/generated/GPU'
-    library=build_state.BUILD/'obj/gpu-compiler/host/src/freedreno/QcomGPUCompiler.so'
+    build=a.build_dir.resolve();work=a.work.resolve();work.mkdir(parents=True,exist_ok=True)
+    from project.build import native as tc
+    source=ROOT/'tools/gpu-compiler';generated=build/'obj/drivers/generated/GPU'
+    library=build/'obj/gpu-compiler/host/src/freedreno/QcomGPUCompiler.so'
     helper=work/'system-shader-tool'
     flags=shlex.split(subprocess.check_output([tc.host('llvm-config'),'--ldflags','--libs','core','irreader','analysis'],text=True))
     cmd=[tc.host('clang++'),'-std=c++17','-O2','-Wall','-Wextra','-Werror',

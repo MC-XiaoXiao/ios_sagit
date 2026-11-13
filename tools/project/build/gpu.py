@@ -797,6 +797,7 @@ def build_gpu_metal():
     runtime = bundle / 'QcomGPUCompiler.dylib'; shutil.copyfile(libraries[0],runtime)
     _component_native.run([sys.executable,build_state.TOOLS/'gpu-compiler/system-shaders.py',
          '--output',generated/'GPUSystemShaders.h','--work',build_state.BUILD/'obj/gpu-system-shaders',
+         '--build-dir',build_state.BUILD,
          '--firmware-report',build_state.BUILD/'obj/filesystem/inputs/prepared-firmware.json'],
         log=build_state.BUILD/'logs/gpu-system-shaders-build.log')
     # Copy only LLVM's C declarations/configuration. Adding /usr/include to a
