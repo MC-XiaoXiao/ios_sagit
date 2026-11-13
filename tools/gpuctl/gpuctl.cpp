@@ -41,6 +41,8 @@ static int usbConsoleStats()
     return 0;
 }
 
+#include "LoadedImageDiagnostics.h"
+
 static int shellInfo()
 {
     if(geteuid())return 1;
@@ -1211,6 +1213,7 @@ int main(int argc, char **argv)
     if(argc==2 && !strcmp(argv[1],"kernel-log"))return kernelLog();
     if(argc==3 && !strcmp(argv[1],"kernel-log") && !strcmp(argv[2],"display"))return kernelLog(true);
     if(argc==2 && !strcmp(argv[1],"shell-info"))return shellInfo();
+    if(argc==2 && !strcmp(argv[1],"image-info"))return loadedImageInfo();
     if(argc==2 && !strcmp(argv[1],"registry"))return registryInfo();
     if(argc==2 && !strcmp(argv[1],"failures"))return registryInfo(false,true);
     if(argc==2 && !strcmp(argv[1],"stats"))return registryInfo(true);
@@ -1263,7 +1266,7 @@ int main(int argc, char **argv)
         return 0;
     }
     if (argc != 2 || (strcmp(argv[1], "info") && strcmp(argv[1], "resources") && strcmp(argv[1], "fill-test"))) {
-        fputs("usage: gpuctl --schema | registry | stats | stats-live | metal-timing | job-history | operation-profile | diagnose | shell-info | cpu-status | cpu-sample SECONDS [PERIOD_MS] | kernel-log [display] | restore-bootstrap | native-info | native-cache-range-test | native-dependency-test | native-fence-dependency-test | native-dependency-boundary-test | native-fill-test | native-async-test | native-notify-test | info | resources | fill-test | reboot\n", stderr); return 2;
+        fputs("usage: gpuctl --schema | registry | stats | stats-live | metal-timing | job-history | operation-profile | diagnose | shell-info | image-info | cpu-status | cpu-sample SECONDS [PERIOD_MS] | kernel-log [display] | restore-bootstrap | native-info | native-cache-range-test | native-dependency-test | native-fence-dependency-test | native-dependency-boundary-test | native-fill-test | native-async-test | native-notify-test | info | resources | fill-test | reboot\n", stderr); return 2;
     }
     GPU::Connection gpu; auto r = gpu.open();
     if (!r && !strcmp(argv[1], "fill-test")) r = fillTest(gpu);

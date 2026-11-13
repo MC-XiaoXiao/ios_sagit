@@ -17,7 +17,7 @@ def build_gpu_client():
                        extra_exports=['IOConnectCallMethod', 'IOObjectConformsTo', 'IORegistryEntryCreateCFProperty',
                                       'IODataQueueDataAvailable', 'IODataQueueDequeue',
                                       'IOConnectSetNotificationPort', 'IODataQueueAllocateNotificationPort'],
-                       headers=['gpuctl/GPUConnection.h', 'gpuctl/CPUStatus.h', 'gpuctl/NativeIsolationDiagnostics.h',
+                       headers=['gpuctl/GPUConnection.h', 'gpuctl/LoadedImageDiagnostics.h', 'gpuctl/CPUStatus.h', 'gpuctl/NativeIsolationDiagnostics.h',
                                 'gpuctl/NativeIsolationTransport.h', 'include/IOKitUser.h'],
                        protocol=['PowerUserProtocol.h', 'ClockControllerProtocol.h', 'GPUUserProtocol.h', 'GPUNativeProtocol.h', 'GPUNativeDependencies.h', 'GPURenderPass.h', 'GPUMetalCapabilities.h', 'GPUNativeCompletion.h', 'GPUNativeMemory.h', 'GPUDiagnostics.h', 'GPUHardwarePhases.h', 'GPUMappingBounds.h', 'GPUJobActivity.h', 'GPUOperationActivity.h', 'GPUShaderCounters.h', 'GPUVSCFault.h', 'GPUSurfaceProtocol.h', 'GPUShaderInterface.h', 'GPUShaderProtocol.h', 'GPUPrivateMemory.h', 'GPUAuxConstants.h', 'GPUUniformBuffers.h', 'GPUJITProtocol.h'],
                        adhoc_sign=True,
