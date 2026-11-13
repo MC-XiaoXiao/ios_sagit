@@ -370,6 +370,12 @@ void QcomGPU::publishStatistics()
         setProperty("GPUPageTableCachePressureDrops",pages.droppedPages,64);
         setProperty("GPUPageTableCacheValidationFailures",pages.validationFailures,64);
         setProperty("GPUPageTableCachePressureAllowed",pages.cacheAllowed);
+        setProperty("GPUContextCachePressureVersion",1,32);
+        setProperty("GPUContextCacheRetiredRoots",pages.cachedRoots,64);
+        setProperty("GPUContextCacheRetiredPages",pages.cachedRootPages,64);
+        setProperty("GPUContextCachePressureRootDrops",pages.droppedRoots,64);
+        setProperty("GPUContextCachePressurePageDrops",pages.droppedRootPages,64);
+        setProperty("GPUContextCachePressureValidationFailures",pages.rootValidationFailures,64);
     }
     setProperty("IOGPUNativeMemoryLimits",&memory.limits,sizeof(memory.limits));
     setProperty("GPUMemoryStatistics",&memory,sizeof(memory));
@@ -731,8 +737,9 @@ void QcomGPU::copyMemoryPressure(GPU::MemoryPressure::Snapshot &out) const
     out.cachedBuffers=fIndirectBuffers.count()+fScratchBuffers.count()+fIndexBuffers.count();
     out.cachedBytes=uint64_t(fIndirectBuffers.count())*Adreno::IBDwords*4+fScratchBuffers.bytes()+fIndexBuffers.bytes();
     if(auto *mapper=OSDynamicCast(QcomGPUMapper,fMapper)) {
-        const auto pages=mapper->retiredPageCacheStatistics().cachedPages;
-        out.cachedBuffers+=pages;out.cachedBytes+=pages*4096;
+        const auto pages=mapper->retiredPageCacheStatistics();
+        out.cachedBuffers+=pages.cachedPages+pages.cachedRoots;
+        out.cachedBytes+=(pages.cachedPages+pages.cachedRootPages)*4096;
     }
     if(out.level==GPU::MemoryPressure::Critical && out.cachedBuffers)out.flags|=GPU::MemoryPressure::More;
 }
@@ -749,9 +756,16 @@ bool QcomGPU::drainMemoryPressure(unsigned budget)
         return fIndirectBuffers.pop();
     },[](QcomGPUBuffer *buffer){buffer->release();},[&](uint64_t bytes){fMemoryPressure.dropped(bytes);--remaining;});
     if(!blocked && remaining)if(auto *mapper=OSDynamicCast(QcomGPUMapper,fMapper)) {
-        unsigned released=0;
-        blocked=!mapper->trimRetiredTablePages(remaining,released);
-        for(unsigned i=0;i<released;++i)fMemoryPressure.dropped(4096);
+        unsigned roots=0,pages=0;
+        blocked=!mapper->trimRetiredContextRoots(remaining,roots,pages);
+        // Wire counters count dropped owned cache objects and aggregate bytes.
+        // Several retired table pages form one cached context object.
+        for(unsigned i=0;i<roots;++i)fMemoryPressure.dropped(i?0:uint64_t(pages)*4096);
+        remaining-=roots;
+        if(!blocked && remaining) {
+            unsigned released=0;blocked=!mapper->trimRetiredTablePages(remaining,released);
+            for(unsigned i=0;i<released;++i)fMemoryPressure.dropped(4096);
+        }
     }
     if(blocked)fMemoryPressure.defer();
     // Counters measure dropped owned cache references, never proved physical

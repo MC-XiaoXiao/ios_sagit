@@ -58,6 +58,53 @@ public:
         return OK;
     }
 };
+// The mapper lock protects these borrowed owner identities. Their enclosing
+// queue keeps each object alive; destruction/reuse must erase its exact record
+// before the owner can disappear. This is accounting, never mapping authority.
+// Admission requires the caller's completed/deselected/TLBSYNC proof. Pressure
+// validates the whole selected batch before dropping any retired hierarchy.
+template<class Owner,unsigned PageLimit> class RetiredContextRootCache {
+    static_assert(PageLimit>0,"nonempty retired context cache bound");
+    struct Record {Owner *owner=nullptr;unsigned pages=0;} roots[PageLimit]{};
+    unsigned count_=0,pages_=0;
+    bool fault_=false;
+public:
+    unsigned count() const{return count_;}
+    unsigned pages() const{return pages_;}
+    bool faulted() const{return fault_;}
+    bool contains(const Owner *owner,unsigned pages) const {
+        for(unsigned i=0;i<count_;++i)if(roots[i].owner==owner)return roots[i].pages==pages;
+        return false;
+    }
+    bool insert(Owner *owner,unsigned pages) {
+        if(fault_ || !owner || !pages || count_==PageLimit || pages>PageLimit-pages_)return false;
+        for(unsigned i=0;i<count_;++i)if(roots[i].owner==owner)return false;
+        roots[count_++]={owner,pages};pages_+=pages;return true;
+    }
+    bool erase(const Owner *owner,unsigned pages) {
+        if(fault_)return false;
+        for(unsigned i=0;i<count_;++i)if(roots[i].owner==owner && roots[i].pages==pages) {
+            pages_-=pages;roots[i]=roots[--count_];roots[count_]={};return true;
+        }
+        fault_=true;return false;
+    }
+    template<class Validate,class Ready,class Release>
+    MMUStatus trim(unsigned budget,Validate validate,Ready ready,Release release,unsigned &owners,unsigned &pages) {
+        owners=pages=0;if(fault_)return Busy;
+        const unsigned selected=budget<count_?budget:count_;
+        for(unsigned i=0;i<selected;++i) {
+            const auto &r=roots[count_-1-i];
+            if(!validate(r.owner,r.pages)){fault_=true;return Failed;}
+        }
+        for(unsigned i=0;i<selected;++i) {
+            if(!ready())return Busy;
+            const auto r=roots[count_-1];
+            if(!release(r.owner,r.pages)){fault_=true;return Failed;}
+            roots[--count_]={};pages_-=r.pages;++owners;pages+=r.pages;
+        }
+        return OK;
+    }
+};
 // A private AArch64 stage-1 tree. Every published version contains only the
 // current job's prepared buffers and explicitly selected global mappings.
 // Publication seals it until the enclosing mapper proves DMA retirement and
@@ -225,6 +272,15 @@ public:
         if(updating && !(touched[leafTable][index/64]&(uint64_t(1)<<(index&63))))return NotReady;
         if ((*entry&3)!=3 || !physical(*entry&Address)) return Failed;
         physicalAddress=(*entry&Address)|(address&4095);return OK;
+    }
+    // Read-only owner/physical validation for a completed retained hierarchy.
+    // Pressure uses this for every selected root before freeing the first one.
+    bool validateRetiredPages() {
+        if(fault || !count || !sealed || updating)return false;
+        for(unsigned i=0;i<count;++i)if(!physical(pages[i].physical) || !api.validate(pages[i])) {
+            fault=true;return false;
+        }
+        return true;
     }
     MMUStatus destroy(bool dmaRetired) {
         if (fault || (sealed && !dmaRetired)) return Busy;

@@ -24,6 +24,7 @@ protected:
 public:
     struct RetiredPageCacheStatistics {
         uint64_t cachedPages=0,droppedPages=0,validationFailures=0;
+        uint64_t cachedRoots=0,cachedRootPages=0,droppedRoots=0,droppedRootPages=0,rootValidationFailures=0;
         bool cacheAllowed=true;
     };
     static QcomGPUMapper *create(QcomGPU *,IOService *,IOMemoryMap *);
@@ -41,6 +42,7 @@ public:
     RetiredPageCacheStatistics retiredPageCacheStatistics() const;
     void setMemoryPressureCacheAllowed(bool);
     bool trimRetiredTablePages(unsigned budget,unsigned &released);
+    bool trimRetiredContextRoots(unsigned budget,unsigned &roots,unsigned &pages);
     QcomGPUAddressSpace *createAddressSpace(const QcomGPUBuffer *,const QcomGPUBuffer *,
         const QcomGPUBuffer *,const QcomGPUBuffer *,QcomGPUBuffer *const *,unsigned,OSArray *commands=nullptr,bool compositor=false,
         const GPU::MappingBounds::Plan *bounds=nullptr,const void *contextOwner=nullptr,
