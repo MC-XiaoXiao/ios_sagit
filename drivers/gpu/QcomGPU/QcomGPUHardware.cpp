@@ -1721,7 +1721,7 @@ bool QcomGPU::dispatchNextJob(QcomGPUNativeSubmission *selected)
             job.scratch->bytes() && job.scratch->length>=128 ? job.scratch->address+GPU::HardwarePhases::ScratchOffset:0;
         const auto postBegin=mach_absolute_time();
         auto status=job.commandList?fEngine.postBatch(static_cast<const Adreno::IndirectBuffer *>(job.commandList->getBytesNoCopy()),
-            job.commandList->getLength()/sizeof(Adreno::IndirectBuffer),job.sequence,addressSpace,profile?&job.execution:nullptr,phaseVA,dependencies,dependencyCount,job.hardwareRing):
+            job.commandList->getLength()/sizeof(Adreno::IndirectBuffer),job.sequence,addressSpace,profile?&job.execution:nullptr,phaseVA,dependencies,dependencyCount,job.hardwareRing,job.native && !job.gmemTiles):
             fEngine.post(job.ib->address,job.commandWords,job.sequence,addressSpace,profile?&job.execution:nullptr,phaseVA,dependencies,dependencyCount,job.hardwareRing);
         // Include Busy attempts as CPU work without reposting anything here.
         GPU::Diagnostics::add(job.cpuPhases.postTicks,mach_absolute_time()-postBegin);

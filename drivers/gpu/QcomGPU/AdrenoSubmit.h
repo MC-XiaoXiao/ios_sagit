@@ -527,10 +527,10 @@ public:
         }
         // Includes the maximum context switch, timestamps, counter packets and
         // one coalesced dependency wait. The caller reserves this until post.
-        return ((read-write-1)&(RingDwords-1))>=4*count+(saveVA?192:128);
+        return ((read-write-1)&(RingDwords-1))>=(saveVA?22u:4u)*count+(saveVA?192:128);
     }
     GPU::Result postBatch(const IndirectBuffer *buffers,uint32_t count,uint32_t &sequence,const PageTableContext *context=nullptr,ExecutionToken *profile=nullptr,uint64_t phaseVA=0,
-        const ExecutionToken *dependencies=nullptr,uint32_t dependencyCount=0) {
+        const ExecutionToken *dependencies=nullptr,uint32_t dependencyCount=0,bool independentIBs=false) {
         if (!ready()) return GPU::Result::Offline;
         if(profile && (profile->epoch || profile->sequence || profile->slot || profile->owner))return GPU::Result::Invalid;
         if(dependencyCount>ExecutionSlots || (dependencyCount && (!dependencies || !context || !profile)))return GPU::Result::Invalid;
@@ -570,7 +570,8 @@ public:
         const bool core=profile && r.read(0x0bb0*4)==0 && (r.read(0x0464*4)&1);
         const bool busy=profile && r.read(0x046b*4)==6 && (r.read(0x0464*4)&1);
         if(issued==UINT32_MAX)return GPU::Result::NoResources;
-        if (((read - write - 1) & (RingDwords - 1)) < 4*count+5+enter.size()+leave.size()+waiting.size()+preempt.size()+(profile?21:0)+(core?8:0)+(busy?8:0)+(phaseVA?8:0)+(saveVA?13:0))
+        const uint32_t checkpointWords=saveVA && independentIBs?18*(count-1):0;
+        if (((read - write - 1) & (RingDwords - 1)) < 4*count+checkpointWords+5+enter.size()+leave.size()+waiting.size()+preempt.size()+(profile?21:0)+(core?8:0)+(busy?8:0)+(phaseVA?8:0)+(saveVA?13:0))
             return GPU::Result::Busy;
         const uint32_t next=issued+1,offset=ExecutionBase+slot*ExecutionStride;
         // Every preceding job exits to the kernel tree before signaling its
@@ -592,6 +593,18 @@ public:
         // samples are diagnostic only and cannot authorize completion.
         if(phaseVA)registerTimestamp(phaseVA,0x4d2);
         for(uint32_t i=0;i<count;++i) {
+            if(i && checkpointWords) {
+                // Only the native encoder's independent, non-GMEM IBs qualify:
+                // it drains color writes when sealing the previous IB and the
+                // next IB starts with a full state restore. No live shader or
+                // GMEM contents are carried through this NULL-mode checkpoint.
+                // Keep the private root selected and the real job fence pending.
+                put(packet7(0x12,0));put(packet7(0x26,0));put(packet7(0x13,0));
+                put(packet7(0x6c,5));for(unsigned n=0;n<5;++n)put(0);
+                put(packet7(0x1c,1));put(1);
+                put(packet7(0x6b,4));put(0);put(0);put(1);put(1);
+                put(packet7(0x1c,1));put(0);
+            }
             const auto &b=buffers[i];put(packet7(0x3f,3));put(uint32_t(b.address));put(uint32_t(b.address>>32));put(b.words);
         }
         // The completion timestamp uses the kernel tree. A successful fence
