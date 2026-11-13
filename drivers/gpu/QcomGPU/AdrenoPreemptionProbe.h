@@ -108,7 +108,7 @@ template<class Registers> GPU::Result Engine<Registers>::probePreemption(
     };
     uint32_t prefixWords[32]{};Encoder prime(prefixWords,32);
     if(prefix(prime,memory.address+Record0,true)!=GPU::Result::Success)return GPU::Result::Invalid;
-    if(((read-write-1)&(RingDwords-1))<prime.size()+5+Writes*4+16)return GPU::Result::Busy;
+    if(((read-write-1)&(RingDwords-1))<prime.size()+5+Writes*4+21)return GPU::Result::Busy;
     // CP_SW must be enabled to observe its completion status on A540. The
     // startup caller still owns the CPU interrupt source; poll and clear each
     // real switch here, then restore the original mask before client admission.
@@ -135,7 +135,10 @@ template<class Registers> GPU::Result Engine<Registers>::probePreemption(
         yield(secondary)!=GPU::Result::Success || secondary.writeMemory32(memory.address+Marker1,2)!=GPU::Result::Success ||
         secondary.packet(0x12,nullptr,0)!=GPU::Result::Success)return fail(GPU::Result::Invalid);
     const uint32_t secondaryDone[]={4u|(1u<<31),uint32_t(memory.address+SecondaryFence),uint32_t((memory.address+SecondaryFence)>>32),1};
-    if(secondary.packet(0x46,secondaryDone,4)!=GPU::Result::Success)return fail(GPU::Result::Invalid);
+    // Match the A5xx submit tail: fence first, terminal YIELD last. Commands
+    // after a checkpoint consume it, leaving an empty ring unable to switch.
+    if(secondary.packet(0x46,secondaryDone,4)!=GPU::Result::Success ||
+        yield(secondary)!=GPU::Result::Success)return fail(GPU::Result::Invalid);
     cpu[Record1/4+5]=secondary.size();
     // CP_MEM_WRITE work gives the CPU a request window without an unbounded
     // loop, false dependency wait, user code or self-modifying instruction.
@@ -146,6 +149,7 @@ template<class Registers> GPU::Result Engine<Registers>::probePreemption(
     put(packet7(0x6b,4));for(auto value:yieldWords)put(value);
     put(packet7(0x3d,3));put(uint32_t(memory.address+Marker0));put(uint32_t((memory.address+Marker0)>>32));put(Writes+1);
     put(packet7(0x12,0));const auto primarySequence=++issued;timestamp(primarySequence);report.sequence=primarySequence;
+    put(packet7(0x6b,4));for(auto value:yieldWords)put(value);
     report.phase=PreemptionProbeReport::Posted;
     // Both rings use the already selected kernel root. SMMU restore is
     // explicitly disabled; this diagnostic cannot establish private-root save.
