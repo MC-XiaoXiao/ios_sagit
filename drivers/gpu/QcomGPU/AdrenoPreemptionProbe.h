@@ -21,7 +21,9 @@ constexpr uint32_t Record0=0,Record1=RecordBytes+GuardBytes,Control=2*(RecordByt
 constexpr uint32_t SMMURecord=Control+4096,SecondaryRing=SMMURecord+4096,Bytes=SecondaryRing+RingDwords*4+GuardBytes;
 constexpr uint32_t Counter0=Control+64,Counter1=Control+128;
 constexpr uint32_t Read0=Control,Read1=Control+4,Marker0=Control+16,Marker1=Control+20,SecondaryFence=Control+24;
-constexpr uint32_t Writes=512,SwitchIRQ=1u<<8;
+// Leave a request window for SMMU record publication and register writes too.
+// 1536 four-word stores plus both tails still fit the32KiB primary ring.
+constexpr uint32_t Writes=1536,SwitchIRQ=1u<<8;
 constexpr uint32_t RestoreAddress=0x83c*4,SaveAddress=0x83e*4,SMMUInfo=0x840*4;
 constexpr uint32_t ReadPointerAddress=0x0804*4;
 constexpr uint32_t MaxPolls=10000,PollUS=10;
