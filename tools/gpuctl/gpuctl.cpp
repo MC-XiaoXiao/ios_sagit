@@ -628,6 +628,7 @@ static int registryInfo(bool statisticsOnly=false,bool failuresOnly=false)
         "GPUPrivateRingPrivileged","GPUPreemptionProbeEnabled","GPUPreemptionProbeResult","GPUPreemptionProbePhase","GPUPreemptionProbeSwitches","GPUPreemptionProbePrimaryPending","GPUPreemptionProbeReportV1",
         "GPUPreemptionProbeSwitchStateV1","GPUPreemptionProbeRingStateV1",
         "GPUPreemptionProbePrivateRootPassed","GPUPreemptionProbeRootsV1",
+        "GPUPriorityRingTimelinesV1","GPUPriorityRingVersion","GPUPriorityRingRequests","GPUPriorityRingSwitches","GPUPriorityRingTimeouts","GPUPriorityRingActive",
             "GPUIndexSnapshotReuseVersion","GPUIndexLastEncodedSnapshotReuseHits","GPUIndexLastEncodedSnapshotAvoidedBytes",
         "IOGPUNativeComputePrivateMemoryVersion","IOGPUNativeGraphicsPrivateMemoryVersion","GPUPrivateMemoryLiveBytes","GPUPrivateMemoryJobs","GPUPrivateMemorySubmittedBytes",
         "GPURecoveryAttempts","GPURecoveryCount","GPURecoveryStage","GPURecoveryResult",
@@ -677,6 +678,7 @@ static int registryInfo(bool statisticsOnly=false,bool failuresOnly=false)
                         else if(!strcmp(key,"GPUCompletedResponsibleTaskIDs"))responsibleTaskStatistics(value);
                         else if(!strcmp(key,"GPUFaultHLSQSnapshot"))faultSnapshot(value);
                         else if(!strcmp(key,"GPUFaultVSCStreamsV1"))faultSnapshot(value,"VSC");
+                        else if(!strcmp(key,"GPUPriorityRingTimelinesV1"))faultSnapshot(value,"RING_TIMELINES");
                         else {printf("GPU_PROPERTY %s=",key);fflush(stdout);CFShow(value);}CFRelease(value);}
                 }
             }
@@ -688,7 +690,7 @@ static int registryInfo(bool statisticsOnly=false,bool failuresOnly=false)
 }
 
 // Compiled here for later, explicit target use. The build never executes it.
-static kern_return_t nativeFillTest(GPU::NativeConnection &gpu,bool batch=false,bool events=false,bool timing=false)
+static kern_return_t nativeFillTest(GPU::NativeConnection &gpu,bool batch=false,bool events=false,bool timing=false,const GPU::Native::QueuePriority *priority=nullptr)
 {
     GPU::Native::QueueData queue{};
     GPU::Native::ResourceData resources[GPU::Native::Memory::ResourcesPerJob]{};
@@ -698,6 +700,11 @@ static kern_return_t nativeFillTest(GPU::NativeConnection &gpu,bool batch=false,
     mach_port_t notificationPort=MACH_PORT_NULL;
     unsigned wakeups=0;
     auto r = gpu.newQueue("GPU bring-up", queue);
+    if(!r && priority) {
+        uint32_t applied=UINT32_MAX;r=gpu.setQueuePriority(queue.id,*priority,applied);
+        printf("GPU_NATIVE_PRIORITY requested=%u applied=%u status=0x%x\n",priority->foreground,applied,r);
+        if(!r && applied!=priority->foreground)r=kIOReturnNotPermitted;
+    }
     if (!r) r = gpu.newNotificationQueue(64, notifications);
     if (!r) r = gpu.setNotificationQueue(queue.id, notifications.id);
     if (!r && events) {
@@ -1242,6 +1249,29 @@ int main(int argc, char **argv)
     if(argc==2 && (!strcmp(argv[1],"native-dependency-test") || !strcmp(argv[1],"native-fence-dependency-test"))) {
         GPU::NativeConnection gpu;auto status=gpu.open();
         if(!status)status=nativeDependencyTest(gpu,!strcmp(argv[1],"native-fence-dependency-test"));return status?1:0;
+    }
+    if(argc==2 && !strcmp(argv[1],"native-priority-test")) {
+        uint64_t before[4][4]{},after[4][4]{};
+        auto snapshot=[&](uint64_t (&out)[4][4]) {
+            auto value=copyGPUProperty(CFSTR("GPUPriorityRingTimelinesV1"));
+            const bool valid=value && CFGetTypeID(value)==CFDataGetTypeID() && CFDataGetLength(static_cast<CFDataRef>(value))==CFIndex(sizeof(out));
+            if(valid)memcpy(out,CFDataGetBytePtr(static_cast<CFDataRef>(value)),sizeof(out));if(value)CFRelease(value);
+            return valid;
+        };
+        auto version=copyGPUProperty(CFSTR("GPUPriorityRingVersion"));int enabled=0;
+        if(version && CFGetTypeID(version)==CFNumberGetTypeID())CFNumberGetValue(static_cast<CFNumberRef>(version),kCFNumberIntType,&enabled);
+        if(version)CFRelease(version);if(enabled!=1 || !snapshot(before))return 1;
+        GPU::NativeConnection gpu;auto r=gpu.open();
+        const uint32_t priorities[]={0,4,1,2};
+        for(uint32_t foreground:priorities)if(!r) {
+            const GPU::Native::QueuePriority priority{foreground,2,0};r=nativeFillTest(gpu,true,false,true,&priority);
+        }
+        // Sampled registry counters are global, so this is channel progress,
+        // not an exclusive attribution or a contention/latency benchmark.
+        if(!r) {sleep(2);if(!snapshot(after))r=kIOReturnIOError;}
+        for(unsigned i=0;i<4 && !r;++i)if(before[i][0]!=i || after[i][0]!=i || !after[i][1] ||
+            before[i][1]!=after[i][1] || after[i][3]<before[i][3]+2 || after[i][3]>after[i][2])r=kIOReturnIOError;
+        printf("GPU_NATIVE_PRIORITY_DONE queues=4 jobs=8 status=0x%x timelines=global-channel-deltas contention_benchmark=0\n",r);return r?1:0;
     }
     if(argc==2 && !strcmp(argv[1],"native-timing-test")) {
         GPU::NativeConnection gpu;auto r=gpu.open();if(!r)r=nativeFillTest(gpu,true,false,true);
