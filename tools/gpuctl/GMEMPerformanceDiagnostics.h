@@ -166,14 +166,19 @@ fragment GMEMBenchOutput gmem_bench_producer(float4 p [[position]]) {
             uint32_t binningSequence=0,binningSizeValue=0;
             if(mode==2) {
                 const auto data=IORegistryEntryCreateCFProperty(service,CFSTR("GPUVSCResultV1"),kCFAllocatorDefault,0);
-                GPU::RenderPass::BinningReport report{};
+                // GPUVSCResultV1 has its own fixed diagnostic wire layout.
+                // Reading it must not require the optional render-pass
+                // binning command structs to exist in the source build.
+                struct BinningReport {uint32_t pid,sequence,completed,control,progress,replay,words[16];} report{};
+                static_assert(sizeof(BinningReport)==88,"GPUVSCResultV1 wire layout");
+                constexpr uint32_t streamBytes=0x20000;
                 const bool valid=data && CFGetTypeID(data)==CFDataGetTypeID() && CFDataGetLength((CFDataRef)data)==sizeof(report);
                 if(valid)memcpy(&report,CFDataGetBytePtr((CFDataRef)data),sizeof(report));
                 if(data)CFRelease(data);
                 // Sanity ceiling on the raw size values; their units are not decoded here.
                 bool bounded=true;
                 for(auto bytes:report.words) {
-                    bounded&=bytes<=GPU::RenderPass::BinningStreamBytes-32;binningSizeValue+=bytes;
+                    bounded&=bytes<=streamBytes-32;binningSizeValue+=bytes;
                 }
                 if(!valid || report.pid!=uint32_t(getpid()) || !report.completed || report.control ||
                     !report.progress || report.sequence<=lastBinningSequence || !bounded || !binningSizeValue) {
