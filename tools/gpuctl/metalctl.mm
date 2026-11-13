@@ -2595,6 +2595,7 @@ fragment float4 rg32_fetch(float2 previous [[color(1)]]) {
 }
 #include <metal_stdlib>
 using namespace metal;
+fragment float4 rg32_oob(texture2d<float,access::read> src [[texture(0)]]) {return src.read(uint2(65u,0u));}
 kernel void rg32_copy(texture2d<float,access::read> src [[texture(0)]],texture2d<float,access::write> dst [[texture(1)]],
  device uint4 *out [[buffer(0)]],constant uint4 &c [[buffer(1)]],uint i [[thread_position_in_grid]]) {
  if(i<(c.x+1u)*(c.y+1u)){uint2 p=uint2(i%(c.x+1u),i/(c.x+1u));float4 value=src.read(p,c.z);dst.write(value,p,c.z);out[i]=as_type<uint4>(value);}
@@ -2731,6 +2732,16 @@ copy:
 done:
  ret void
 }
+define <4 x float> @rg32_oob_air(ptr addrspace(1) %src) {
+ %value = call <4 x float> @air.read_texture_2d.v4f32(ptr addrspace(1) %src, <2 x i32> <i32 65, i32 0>, i32 0, i32 1)
+ ret <4 x float> %value
+}
+!air.fragment = !{!20}
+!20 = !{ptr @rg32_oob_air, !21, !22}
+!21 = !{!23}
+!22 = !{!24}
+!23 = !{!"air.render_target", i32 0, i32 0, !"air.arg_type_name", !"float4"}
+!24 = !{i32 0, !"air.texture", !"air.location_index", i32 0, !"air.read", !"air.arg_type_name", !"texture2d<float, access::read>", !"air.arg_name", !"src"}
 !air.version = !{!0}
 !air.kernel = !{!1, !10}
 !0 = !{i32 2, i32 7, i32 0}
@@ -2816,6 +2827,24 @@ done:
             if(!transfer(raw[0],layer,level,pixels(layer,level),false) || !transfer(raw[1],layer,level,pixels(layer,level),false))return 1;
     }
     printf("RG32_COMPUTE cases=%u raw_values=%llu guard_bytes=%llu msl_air=pass mips_arrays_oob=pass result=pass\n",rawCases,(unsigned long long)rawValues,(unsigned long long)rawGuards);
+    for(unsigned route=0;route<2;++route) {
+        auto pd=[MTLRenderPipelineDescriptor new];pd.vertexFunction=[library newFunctionWithName:@"rg32_vertex"];
+        pd.fragmentFunction=[(route?airLibrary:library) newFunctionWithName:route?@"rg32_oob_air":@"rg32_oob"];
+        pd.colorAttachments[0].pixelFormat=MTLPixelFormatBGRA8Unorm;
+        auto pipeline=[device newRenderPipelineStateWithDescriptor:pd error:&error];
+        if(!pipeline){fprintf(stderr,"RG32 fragment compiler failed route=%u: %s\n",route,error.localizedDescription.UTF8String);return 1;}
+        auto pass=[MTLRenderPassDescriptor renderPassDescriptor];auto a=pass.colorAttachments[0];a.texture=textures[0];
+        a.loadAction=MTLLoadActionClear;a.storeAction=MTLStoreActionStore;a.clearColor=MTLClearColorMake(1,0,0,0);
+        auto cb=[queue commandBuffer];auto e=[cb renderCommandEncoderWithDescriptor:pass];if(!e)return 1;
+        [e setRenderPipelineState:pipeline];[e setFragmentTexture:textures[1] atIndex:0];
+        [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];[e endEncoding];if(!completed(cb))return 1;
+        uint8_t pixels[140];[textures[0] getBytes:pixels bytesPerRow:28 fromRegion:MTLRegionMake2D(0,0,7,5) mipmapLevel:0];
+        for(unsigned i=0;i<140;++i)if(pixels[i]!=(i%4==3?255:0)) {
+            fprintf(stderr,"RG32 fragment OOB default mismatch route=%u byte=%u got=%u\n",route,i,pixels[i]);return 1;
+        }
+        if(!guards())return 1;
+    }
+    puts("RG32_FRAGMENT_OOB routes=2 pixels=70 missing_alpha=one guards=pass result=pass");
     // Match Mercury: an RG32 memoryless input, cleared then blended and
     // fetched within one pass. Encode both before committing either, in the
     // reverse order too. Same-queue reuse must preserve each clear; different
