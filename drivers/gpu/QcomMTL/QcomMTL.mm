@@ -11,6 +11,7 @@
 #include "CoreFSCache.h"
 #include "MetalBatch.h"
 #include "MetalGMEM.h"
+#include "MetalClearElision.h"
 #include "MetalUploadPool.h"
 #include "MetalRetirement.h"
 #include "MetalShaderCapture.h"
@@ -278,6 +279,8 @@ __attribute__((visibility("default")))
     BOOL _featureQueriesInitialized;
     BOOL _metalDiagnosticsEnabled;
     BOOL _renderClearEnabled;
+    BOOL _emptyDiscardElisionEnabled;
+    uint64_t _emptyDiscardPasses,_emptyDiscardClearOperations;
     BOOL _metalTimingEnabled;
     dispatch_queue_t _metalTimingQueue;
     BOOL _shaderCaptureEnabled;
@@ -301,6 +304,8 @@ __attribute__((visibility("default")))
 - (void)drainMemoryPressure:(uint64_t)generation serial:(uint64_t)serial remaining:(unsigned)remaining;
 - (BOOL)qcomRenderClearEnabled;
 - (BOOL)qcomSetRenderClearEnabled:(BOOL)enabled;
+- (BOOL)qcomSetEmptyDiscardElisionEnabled:(BOOL)enabled;
+- (NSDictionary *)qcomEmptyDiscardStatistics;
 - (void)reportMetalTiming:(const GPU::MetalTiming::Record &)record;
 @end
 
@@ -412,6 +417,7 @@ public:
 @property (nonatomic) BOOL wordPattern, pairPattern;
 @property (nonatomic) uint32_t wordValue, wordHigh, shaderOpcode;
 @property (nonatomic) BOOL shaderBufferWrites, immutableFill, gmemEligible, framebufferReads;
+@property (nonatomic) BOOL discardedClear; // CPU resource validation/lifetime only
 @property (nonatomic, copy) NSData *renderPass;
 @property (nonatomic) NSUInteger renderPassDraws;
 @property (nonatomic, copy) NSData *shaderPayload;
@@ -1660,6 +1666,15 @@ QcomMTLLibrary *compileLibrary(QcomMTLDevice *device, NSData *data, BOOL msl, NS
     if(!_metalDiagnosticsEnabled)return NO;
     __atomic_store_n(&_renderClearEnabled,enabled,__ATOMIC_RELAXED);return YES;
 }
+- (BOOL)qcomSetEmptyDiscardElisionEnabled:(BOOL)enabled {
+    if(!_metalDiagnosticsEnabled)return NO;
+    __atomic_store_n(&_emptyDiscardElisionEnabled,enabled,__ATOMIC_RELAXED);return YES;
+}
+- (NSDictionary *)qcomEmptyDiscardStatistics {
+    return @{@"version":@1,@"enabled":@(__atomic_load_n(&_emptyDiscardElisionEnabled,__ATOMIC_RELAXED)),
+        @"passes":@(__atomic_load_n(&_emptyDiscardPasses,__ATOMIC_RELAXED)),
+        @"clearOperations":@(__atomic_load_n(&_emptyDiscardClearOperations,__ATOMIC_RELAXED))};
+}
 - (BOOL)qcomSetGMEMEnabled:(BOOL)enabled {
     if(!_metalDiagnosticsEnabled || !_gmemSupported)return NO;
     __atomic_store_n(&_gmemMode,enabled?QcomGMEMEligible:QcomGMEMBypass,__ATOMIC_RELAXED);return YES;
@@ -1746,6 +1761,7 @@ QcomMTLLibrary *compileLibrary(QcomMTLDevice *device, NSData *data, BOOL msl, NS
     // A540 sysmem draws are slower than the vector compute clear. Keep the
     // draw path available to the diagnostic comparison only.
     _renderClearEnabled=NO;
+    _emptyDiscardElisionEnabled=YES;
     _shaderCaptureEnabled=_metalDiagnosticsEnabled && (caps.flags&GPU::MetalCapabilities::ShaderCapture);
     _metalTimingEnabled=_metalDiagnosticsEnabled && (caps.flags&GPU::MetalCapabilities::Timing);
     _metalDiagnosticLock=[NSLock new];_metalFailureKeys=[NSMutableSet new];
@@ -5048,7 +5064,21 @@ static bool makeBlitDispatch(const GPU::Blit::ComputePlan &plan,GPU::Shader::Dis
                 QcomMTLOperation *operation=_operations[_nextOperation];
                 BOOL valid=NO;NSArray *live=[operation copyLiveResourcesWithValidity:&valid];[cpuResources addObjectsFromArray:live];
                 if(!valid){status=kIOReturnBadArgument;break;}
-                if(operation.fence) {
+                if(operation.discardedClear) {
+                    // Resource validation above remains mandatory. Preserve
+                    // actual FIFO admission/completion for a clear-only CB,
+                    // including attribution preceding its first operation.
+                    if(!self.nativeAdmitted) {
+                        bool marker=true;
+                        for(NSUInteger i=_nextOperation+1;i<_operations.count;++i) {
+                            auto next=_operations[i];if(next.discardedClear || next.responsibleTaskIDs)continue;
+                            marker=next.event || next.fence;break;
+                        }
+                        if(marker) {
+                            GPU::Command barrier{GPU::Barrier,0,0,0,0,0};status=[_queue submitCommands:&barrier count:1];
+                        }
+                    }
+                } else if(operation.fence) {
                     if(operation.signalFence) {
                         auto point=operation.fencePoint;
                         if(!point){status=kIOReturnBadArgument;break;}
@@ -5165,7 +5195,7 @@ static bool makeBlitDispatch(const GPU::Blit::ComputePlan &plan,GPU::Shader::Dis
                     const bool mixed=_queue->_owner->_mixedBatchShaders && batchableShader(operation);
                     for(NSUInteger next=_nextOperation+1;planned && (mixed || operation.shaderOpcode==GPU::ShaderDraw) && _queue->_owner->_batchShaders && next<_operations.count && batch.count<_queue->_owner->_batchCommandLimit;++next) {
                         auto candidate=_operations[next];
-                        if(candidate.renderPass || candidate.event || candidate.fence || candidate.barrier || candidate.responsibleTaskIDs) {timing.record.detail+=uint64_t(1)<<32;break;}
+                        if(candidate.discardedClear || candidate.renderPass || candidate.event || candidate.fence || candidate.barrier || candidate.responsibleTaskIDs) {timing.record.detail+=uint64_t(1)<<32;break;}
                         if(mixed?!batchableShader(candidate):candidate.shaderOpcode!=operation.shaderOpcode) {timing.record.detail+=uint64_t(1)<<32;break;}
                         BOOL nextValid=NO;NSArray *nextLive=[candidate copyLiveResourcesWithValidity:&nextValid];
                         [cpuResources addObjectsFromArray:nextLive];
@@ -5996,7 +6026,31 @@ void resourceBarrier(QcomMTLCommandBuffer *buffer,const id<MTLResource> resource
         [_buffer fail:failure(@"An unretained render binding expired",MTLCommandBufferErrorInvalidResource)];
         [_scope finish];finishEncoder(_buffer,_ended);[self clearBindings];return;
     }
-    [self preserveGMEMPass];
+    uint64_t elided=0;
+    auto *device=_buffer->_queue->_owner;
+    if(__atomic_load_n(&device->_emptyDiscardElisionEnabled,__ATOMIC_RELAXED)) {
+        uint32_t resolves=0;
+        for(unsigned i=0;i<QGPU_COLOR_TARGET_COUNT;++i)if(_resolveTargets[i].assigned())resolves|=1u<<i;
+        [_buffer->_condition lock];
+        if(!_buffer->_error)elided=MetalClearElision::emptyDiscardPrefix(_renderPass,_passStart,_passDrawStart,
+            _buffer->_operations.count,_depth.assigned() || _stencil.assigned(),resolves);
+        for(NSUInteger i=_passStart;elided && i<_passDrawStart;++i) {
+            auto clear=_buffer->_operations[i];
+            if(clear.event || clear.fence || clear.barrier || clear.responsibleTaskIDs || clear.renderPass ||
+                (!clear.destination && !clear.shaderOpcode))elided=0;
+        }
+        if(elided) {
+            // Preserve retained/borrowed ownership and commit/admission-time
+            // validation. Scope waits/updates retain their original positions.
+            for(NSUInteger i=_passStart;i<_passDrawStart;++i)_buffer->_operations[i].discardedClear=YES;
+        }
+        [_buffer->_condition unlock];
+        if(elided) {
+            __atomic_add_fetch(&device->_emptyDiscardPasses,1,__ATOMIC_RELAXED);
+            __atomic_add_fetch(&device->_emptyDiscardClearOperations,elided,__ATOMIC_RELAXED);
+        }
+    }
+    if(!elided)[self preserveGMEMPass];
     const GPU::Shader::Program *program=nullptr;
     for(const auto &p:GPUPrograms::Programs)if(!strcmp(p.name,"resolve_color")){program=&p;break;}
     for(unsigned i=0;i<QGPU_COLOR_TARGET_COUNT;++i)if(_resolveTargets[i].get()) {
