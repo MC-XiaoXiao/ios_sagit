@@ -74,8 +74,12 @@ def run_command(fd, command, receive, timeout=30.0, byte_delay=0.001):
         raise CommandInputBudgetError(f'USB command needs at least {minimum_tx:.3f}s of paced input; '
                                       f'timeout is {timeout:.3f}s; no command bytes were sent')
     deadline = time.monotonic() + timeout
-    received = bytearray()
-    pattern = re.compile(rb'(?:^|[\r\n])' + token.encode() + rb':([0-9]+)[\r\n]')
+    # The callback owns the raw capture. Only retain enough parser context
+    # for a split Bash result (status is 0..255), including its real newline.
+    # Rescanning the whole response for every packet stalls fast CDC readers.
+    received = bytearray(b'\n')
+    keep = len(token) + 6
+    pattern = re.compile(rb'[\r\n]' + token.encode() + rb':([0-9]+)[\r\n]')
     position = 0
     next_tx = time.monotonic()
     while time.monotonic() < deadline:
@@ -94,6 +98,8 @@ def run_command(fd, command, receive, timeout=30.0, byte_delay=0.001):
         match = pattern.search(received)
         if match:
             return int(match[1])
+        if len(received) > keep:
+            del received[:-keep]
     raise TimeoutError('USB command completion not received; execution state is unknown and the command was not retried')
 
 
