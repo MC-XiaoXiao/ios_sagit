@@ -22,7 +22,7 @@ static uint32_t expected(uint32_t value,unsigned steps) {
 static int run(id<MTLDevice> device,bool checkpoints=false) {
     constexpr unsigned maxBackgrounds=16,steps=1024;
     const unsigned backgrounds=checkpoints?1:16,rounds=checkpoints?8:24,warmup=checkpoints?2:4;
-    const unsigned dispatches=checkpoints?64:1,words=checkpoints?16384:65536;
+    const unsigned dispatches=checkpoints?256:1,words=checkpoints?512:65536;
     NSError *error=nil;
     NSString *source=@R"MSL(
 #include <metal_stdlib>
@@ -53,6 +53,11 @@ kernel void priority_work(device uint *output [[buffer(0)]],constant uint2 &p [[
         outputs[n]=[device newBufferWithLength:count*4+guard*2 options:MTLResourceStorageModeShared];
         if(!outputs[n].contents)return 1;
     }
+    id<MTLBuffer> parametersBuffer=nil;
+    if(checkpoints) {
+        parametersBuffer=[device newBufferWithLength:dispatches*8+guard*2 options:MTLResourceStorageModeShared];
+        if(!parametersBuffer.contents)return 1;
+    }
     std::vector<double> latency;unsigned bracketed=0,longFrames=0;uint64_t checkedWords=0,checkedGuards=0;
     printf("GPU_CONTENTION_SETUP bg_priority=2 fg_priority=0 background_jobs=%u words=%u iterations=%u rounds=%u warmup=%u compile_cpu_ns=%.0f system_frames=0\n",
         backgrounds,words,steps,rounds,warmup,ns(compileEnd-compileBegin));
@@ -60,6 +65,13 @@ kernel void priority_work(device uint *output [[buffer(0)]],constant uint2 &p [[
     for(unsigned round=0;round<rounds;++round) {@autoreleasepool {
         id<MTLCommandBuffer> buffers[maxBackgrounds+1];
         uint32_t seeds[maxBackgrounds+1];const auto encodeBegin=mach_absolute_time();
+        if(checkpoints) {
+            memset(parametersBuffer.contents,0xa5,parametersBuffer.length);
+            auto *parameters=static_cast<uint32_t *>(parametersBuffer.contents)+guard/4;
+            for(unsigned dispatch=0;dispatch<dispatches;++dispatch) {
+                parameters[dispatch*2]=steps;parameters[dispatch*2+1]=0x601a0033u+round*0x131u+dispatch*0x1701u;
+            }
+        }
         for(unsigned n=0;n<=backgrounds;++n) {
             const bool front=n==backgrounds;
             memset(outputs[n].contents,0xa5,outputs[n].length);
@@ -70,7 +82,8 @@ kernel void priority_work(device uint *output [[buffer(0)]],constant uint2 &p [[
             for(unsigned dispatch=0;dispatch<(front?1:dispatches);++dispatch) {
                 const uint32_t parameters[]={front?8u:steps,seeds[n]+dispatch*0x1701u};
                 [encoder setBuffer:outputs[n] offset:guard+dispatch*words*4 atIndex:0];
-                [encoder setBytes:parameters length:sizeof(parameters) atIndex:1];
+                if(checkpoints && !front)[encoder setBuffer:parametersBuffer offset:guard+dispatch*8 atIndex:1];
+                else [encoder setBytes:parameters length:sizeof(parameters) atIndex:1];
                 [encoder dispatchThreads:MTLSizeMake(front?256u:words,1,1) threadsPerThreadgroup:MTLSizeMake(64,1,1)];
             }
             [encoder endEncoding];
@@ -99,6 +112,16 @@ kernel void priority_work(device uint *output [[buffer(0)]],constant uint2 &p [[
                 const uint32_t wanted=payload?expected((n==backgrounds?index:index%words)^(seeds[n]+dispatch*0x1701u),n==backgrounds?8u:steps):0xa5a5a5a5u;
                 if(data[at]!=wanted){fprintf(stderr,"Priority readback mismatch round=%u job=%u word=%u\n",round,n,at);return 1;}
                 if(payload)++checkedWords;else checkedGuards+=4;
+            }
+        }
+        if(checkpoints) {
+            const auto *parameters=static_cast<const uint32_t *>(parametersBuffer.contents);
+            for(unsigned at=0;at<parametersBuffer.length/4;++at) {
+                const bool payload=at>=guard/4 && at<guard/4+dispatches*2;
+                const unsigned index=payload?at-guard/4:0;
+                const uint32_t wanted=payload?(index&1?seeds[0]+(index/2)*0x1701u:steps):0xa5a5a5a5u;
+                if(parameters[at]!=wanted)return 1;
+                if(!payload)checkedGuards+=4;
             }
         }
         const double begin=buffers[backgrounds].GPUStartTime,end=buffers[backgrounds].GPUEndTime;
