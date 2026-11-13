@@ -83,10 +83,18 @@ struct Texture {
     uint32_t samples=0; // Canonical0 means one sample; 2/4 samples stay contiguous inside each linear or tiled pixel.
     uint32_t depth=0; // Nonzero selects 3D storage, including depth-one volumes.
     // 3D views retain the owner's smallest mip slice. Single-level 2D
-    // memoryless backings use the same ABI word for A5xx tile mode (0/3).
+    // backings use the same ABI word for a validated 2D layout tag.
     uint32_t minSliceStride=0;
 };
-inline uint32_t textureTileMode(const Texture &t) {return t.depth?0:t.minSliceStride;}
+// Tag3 preserves the existing single-level RG32 memoryless layout. Tag7
+// follows pinned Mesa fdl5 color mips: TILE5_3 until width<16, then linear.
+// Keep the tag in rebased tail views: CPP1/2 retain128-pixel pitch alignment
+// even when their selected mip no longer uses a tiled address permutation.
+constexpr uint32_t ColorTiledLayout=7;
+inline bool colorTiledLayout(const Texture &t) {return !t.depth && t.minSliceStride==ColorTiledLayout;}
+inline uint32_t textureTileMode(const Texture &t) {
+    return t.depth?0:colorTiledLayout(t)?(t.width<16?0u:3u):t.minSliceStride;
+}
 inline uint32_t textureSamples(const Texture &t) {return t.samples?t.samples:1;}
 inline uint32_t planeRowAlignment(const Texture &t) {return formatBytes(t.format)*textureSamples(t)==1?32:16;}
 inline bool validSamples(uint32_t samples) {return !samples || samples==2 || samples==4;}
@@ -687,7 +695,8 @@ inline uint32_t mipLevelCount(uint32_t width,uint32_t height) {
 inline bool linearTextureLayout(const Texture &t,TextureLayout &out,bool allocate=true) {
     out={};uint32_t levels=t.mipLevels?t.mipLevels:1;
     const bool plane=planeFormat(t.format);
-    const uint32_t cpp=formatBytes(t.format),alignment=64u*cpp*(t.format==Depth16 && !t.samples?2u:1u);
+    const bool colorTiled=colorTiledLayout(t);
+    const uint32_t cpp=formatBytes(t.format),alignment=64u*cpp*((t.format==Depth16 && !t.samples) || (colorTiled && cpp<4)?2u:1u);
     if(t.depth) {
         if(!t.resource || !t.width || !t.height || t.width>MaxTextureDimension || t.height>MaxTextureDimension ||
             t.depth>2048 || !colorFormat(t.format) || compressedFormat(t.format) || t.layers || t.cube || t.samples ||
@@ -717,7 +726,10 @@ inline bool linearTextureLayout(const Texture &t,TextureLayout &out,bool allocat
         out.levels=levels;out.bytes=uint32_t(offset);out.layerStride=out.level[0].sliceStride;return true;
     }
     const auto tiled=textureTileMode(t);
-    if(tiled && (tiled!=3 || t.format!=RG32Float || levels!=1 || t.layers || t.cube || t.samples ||
+    if(colorTiled) {
+        if(!colorFormat(t.format) || compressedFormat(t.format) || t.samples ||
+            (t.pitch&(alignment-1)) || (tiled && (t.offset&4095)))return false;
+    } else if(tiled && (tiled!=3 || t.format!=RG32Float || levels!=1 || t.layers || t.cube || t.samples ||
         t.layerStride || (t.pitch&511) || (t.offset&4095)))return false;
     if (!t.resource || !t.width || !t.height || t.width > MaxTextureDimension || t.height > MaxTextureDimension ||
         (t.pitch & 63) || t.pitch > MaxTextureRowBytes || t.pitch < uint64_t(formatBlockColumns(t.width,t.format)) * cpp * textureSamples(t) || (t.offset & 63) ||
@@ -738,16 +750,17 @@ inline bool linearTextureLayout(const Texture &t,TextureLayout &out,bool allocat
         // Our raw compute transfers do not use the32x32 legacy GMEM blitter;
         // their whole-word accesses remain inside this owned padding.
         const auto planeAlign=planeRowAlignment(t);
-        uint32_t rows=plane?(blockRows+planeAlign-1)&~(planeAlign-1):tiled?(blockRows+15)&~15u:
-            (levels>1 || compressedFormat(t.format)) && i+1==levels?(blockRows+31)&~31u:blockRows;
+        const bool levelTiled=colorTiled?width>=16:bool(tiled);
+        uint32_t rows=(plane || levelTiled)?(blockRows+planeAlign-1)&~(planeAlign-1):
+            (colorTiled || levels>1 || compressedFormat(t.format)) && i+1==levels?(blockRows+31)&~31u:blockRows;
         uint64_t size=uint64_t(pitch)*rows;
-        uint64_t access=uint64_t(pitch)*((plane || tiled)?rows:blockRows);
+        uint64_t access=uint64_t(pitch)*((plane || levelTiled)?rows:blockRows);
         if (access>MaxBufferBytes || bytes>MaxBufferBytes-access ||
             (allocate && (size>MaxBufferBytes || bytes>MaxBufferBytes-size))) return false;
         out.accessBytes=uint32_t(bytes+access);
         out.level[i]={uint32_t(bytes),width,height,pitch,uint32_t(size),1,0};bytes+=size;
     }
-    if (levels>1) bytes=(bytes+4095)&~uint64_t(4095);
+    if (levels>1 || colorTiled) bytes=(bytes+4095)&~uint64_t(4095);
     uint64_t stride=t.layerStride?t.layerStride:(bytes+4095)&~uint64_t(4095);
     if (stride<out.accessBytes || (allocate && stride<bytes) || stride>MaxBufferBytes) return false;
     uint32_t slices=textureSlices(t);
@@ -779,7 +792,7 @@ inline bool textureLevel(const Texture &t,uint32_t level,Texture &out) {
     TextureLayout layout;out={};if (!textureStorageLayout(t,layout,false) || level>=layout.levels) return false;
     const auto &l=layout.level[level];if (uint64_t(t.offset)+l.offset>UINT32_MAX) return false;
     out={t.resource,t.offset+l.offset,l.width,l.height,l.pitch,t.format,0,t.swizzle,t.layers,t.depth?l.sliceStride:(t.layers || t.cube)?layout.layerStride:0,t.cube,t.samples,t.depth?l.depth:0,
-        t.depth?(t.minSliceStride?t.minSliceStride:layout.level[layout.levels-1].sliceStride):textureTileMode(t)};return true;
+        t.depth?(t.minSliceStride?t.minSliceStride:layout.level[layout.levels-1].sliceStride):t.minSliceStride};return true;
 }
 // Select one z plane for render attachments and row-based transfer packets.
 inline bool textureDepthPlane(const Texture &t,uint32_t z,Texture &out) {
@@ -932,7 +945,10 @@ inline bool imageFootprint(const Dispatch &d,const Program &p,uint32_t (&constan
         if (!(p.imageMask&(1u<<i))) continue;
         // These formats use native A5xx texture conversion. The raw SSBO
         // image encoder still implements only the existing formats.
-        if (sampledOnlyFormat(t.format)) return false;
+        // Generic raw image helpers currently use linear64-pixel mip pitches.
+        // TP sampling/fetch supports the tagged layout; raw SSBO access must
+        // receive a separate linear staging resource until it is implemented.
+        if (sampledOnlyFormat(t.format) || colorTiledLayout(t)) return false;
         constants[i*4]=t.width;constants[i*4+1]=t.height;constants[i*4+2]=t.pitch;
         constants[i*4+3]=t.format|((t.mipLevels?t.mipLevels:1)<<8)|(t.swizzle<<16)|((t.samples==4?2u:t.samples==2?1u:0u)<<28);
     }

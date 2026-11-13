@@ -26,16 +26,6 @@ inline bool copyLaunch(uint32_t threads,uint32_t &groups,uint32_t &local) {
     local=threads>64u*Shader::MaxComputeGroups?128u:64u;
     groups=(threads+local-1)/local;return groups<=Shader::MaxComputeGroups;
 }
-inline bool textureEndpoint(const Shader::Texture &t,uint64_t x,uint64_t y,
-    uint64_t width,uint64_t height,Endpoint &out) {
-    out={};uint64_t owned=0;uint32_t bytes=0;
-    const auto cpp=Shader::formatBytes(t.format)*Shader::textureSamples(t);
-    if(!width || !height || x>t.width || width>t.width-x || y>t.height || height>t.height-y ||
-        !Shader::planeFormat(t.format) || t.layers || t.cube || t.depth || t.mipLevels>1 ||
-        !Shader::planeSize(t,t.format,owned) || !layout(t.width,t.height,cpp,t.pitch,bytes) || owned!=bytes ||
-        !range(MaxBufferBytes,t.offset,owned))return false;
-    out={{t.resource,t.offset,bytes,0},t.pitch,uint32_t(x),uint32_t(y),cpp,0,true};return true;
-}
 inline bool bufferEndpoint(uint32_t resource,uint64_t offset,uint64_t resourceBytes,uint64_t pitch,
     uint64_t width,uint64_t height,uint32_t cpp,Endpoint &out) {
     out={};
@@ -48,6 +38,29 @@ inline bool bufferEndpoint(uint32_t resource,uint64_t offset,uint64_t resourceBy
     const uint64_t span=((height-1)*pitch+row+bias+3)&~uint64_t(3);
     if(!range(resourceBytes,first,span))return false;
     out={{resource,uint32_t(first),uint32_t(span),0},uint32_t(pitch),0,0,cpp,uint32_t(bias),false};return true;
+}
+// Both endpoints describe one selected mip/slice. Linear regions bake the
+// origin into the bounded binding; tiled origins stay pixel coordinates for
+// the word-owned GPU address conversion. Neither path maps CPU pixel bytes.
+inline bool textureEndpoint(const Shader::Texture &t,uint64_t x,uint64_t y,
+    uint64_t width,uint64_t height,Endpoint &out) {
+    out={};uint64_t owned=0;uint32_t bytes=0;
+    const auto cpp=Shader::formatBytes(t.format)*Shader::textureSamples(t);
+    if(!width || !height || x>t.width || width>t.width-x || y>t.height || height>t.height-y ||
+        t.layers || t.cube || t.depth || t.mipLevels>1)return false;
+    if(Shader::planeFormat(t.format)) {
+        if(!Shader::planeSize(t,t.format,owned) || !layout(t.width,t.height,cpp,t.pitch,bytes) || owned!=bytes)return false;
+    } else {
+        if(!Shader::colorFormat(t.format) || Shader::compressedFormat(t.format) || t.samples ||
+            !Shader::textureSize(t,owned))return false;
+        if(!Shader::textureTileMode(t))
+            return range(MaxBufferBytes,t.offset,owned) &&
+                bufferEndpoint(t.resource,uint64_t(t.offset)+y*t.pitch+x*cpp,uint64_t(t.offset)+owned,
+                    t.pitch,width,height,cpp,out);
+        if(!layout(t.width,t.height,cpp,t.pitch,bytes) || owned!=bytes)return false;
+    }
+    if(!range(MaxBufferBytes,t.offset,owned))return false;
+    out={{t.resource,t.offset,bytes,0},t.pitch,uint32_t(x),uint32_t(y),cpp,0,true};return true;
 }
 inline bool copyPlan(const Endpoint &source,const Endpoint &destination,uint32_t width,uint32_t height,CopyPlan &out) {
     out={};

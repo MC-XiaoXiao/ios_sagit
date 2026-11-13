@@ -721,8 +721,9 @@ class PipelineEncoder {
             (GPU::Shader::srgbFormat(texture.format) ? A5XX_TEX_CONST_0_SRGB : 0)|
             A5XX_TEX_CONST_0_SAMPLES(texture.samples==4?2:texture.samples==2?1:0);
         values[4] = A5XX_TEX_CONST_1_WIDTH(texture.width) | A5XX_TEX_CONST_1_HEIGHT(texture.height);
-        uint32_t pitchAlign=tile || depthPlane || GPU::Shader::textureTileMode(texture) || texture.depth || texture.samples || layout.levels>1 || GPU::Shader::compressedFormat(texture.format)?uint32_t(__builtin_ctz(GPU::Shader::formatBytes(texture.format)*GPU::Shader::textureSamples(texture))):0;
-        if(texture.format==GPU::Shader::Depth16 && GPU::Shader::textureSamples(texture)==1)++pitchAlign;
+        uint32_t pitchAlign=tile || depthPlane || GPU::Shader::textureTileMode(texture) || GPU::Shader::colorTiledLayout(texture) || texture.depth || texture.samples || layout.levels>1 || GPU::Shader::compressedFormat(texture.format)?uint32_t(__builtin_ctz(GPU::Shader::formatBytes(texture.format)*GPU::Shader::textureSamples(texture))):0;
+        if((texture.format==GPU::Shader::Depth16 && GPU::Shader::textureSamples(texture)==1) ||
+            (GPU::Shader::colorTiledLayout(texture) && GPU::Shader::formatBytes(texture.format)<4))++pitchAlign;
         values[5] = A5XX_TEX_CONST_2_PITCH(texture.pitch) | A5XX_TEX_CONST_2_PITCHALIGN(pitchAlign) | A5XX_TEX_CONST_2_TYPE(texture.depth?3:texture.cube && !fetch?2:1);
         // Views preserve the owner's layer stride even when mip/slice ranges
         // are rebased. Native range checks cover only their actual access span.
