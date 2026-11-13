@@ -22,6 +22,10 @@ class QcomGPUMapper : public IOMapper {
 protected:
     bool initHardware(IOService *) APPLE_KEXT_OVERRIDE;
 public:
+    struct RetiredPageCacheStatistics {
+        uint64_t cachedPages=0,droppedPages=0,validationFailures=0;
+        bool cacheAllowed=true;
+    };
     static QcomGPUMapper *create(QcomGPU *,IOService *,IOMemoryMap *);
     bool start(IOService *) APPLE_KEXT_OVERRIDE;
     bool shutdown();
@@ -34,6 +38,9 @@ public:
     GPU::Diagnostics::AddressSpaces::Snapshot addressSpaceStatistics() const;
     GPU::MappingBounds::Snapshot mappingWorkStatistics() const;
     GPU::AddressSpaceReuse::Snapshot contextReuseStatistics() const;
+    RetiredPageCacheStatistics retiredPageCacheStatistics() const;
+    void setMemoryPressureCacheAllowed(bool);
+    bool trimRetiredTablePages(unsigned budget,unsigned &released);
     QcomGPUAddressSpace *createAddressSpace(const QcomGPUBuffer *,const QcomGPUBuffer *,
         const QcomGPUBuffer *,const QcomGPUBuffer *,QcomGPUBuffer *const *,unsigned,OSArray *commands=nullptr,bool compositor=false,
         const GPU::MappingBounds::Plan *bounds=nullptr,const void *contextOwner=nullptr,

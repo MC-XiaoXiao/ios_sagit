@@ -79,6 +79,8 @@ struct QcomGPUMapper::State {
     GPU::MappingBounds::Snapshot mappingWork;
     uint32_t detailOrdinal=0;
     bool cachePrivatePages=false;
+    bool pressureCacheAllowed=true;
+    uint64_t pressureDroppedPages=0;
     GPU::AddressSpaceReuse::Snapshot contextReuse;
     using Ledger=SMMU::MappingLedger<GPU::Native::Memory::MappingSlots>;
     Ledger ledger;
@@ -276,7 +278,7 @@ struct QcomGPUAddressSpace::State {
             return hardware.privatePages.allocate(page,hardware.cachePrivatePages);
         }
         void release(Adreno::MMUTablePage &page,bool) {
-            hardware.privatePages.release(page,reusable && hardware.cachePrivatePages);
+            hardware.privatePages.release(page,reusable && hardware.cachePrivatePages && hardware.pressureCacheAllowed);
         }
         QcomPower::Status publish(const Adreno::MMUTablePage &page) {
             // IOBuffer's nonpageable allocation is auto-prepared by XNU.
@@ -324,7 +326,7 @@ bool QcomGPUAddressSpace::retire(bool completed) {
         privateState.pages.reusable=completed && privateState.submitted && registered && !s.fault;
         AS::Span timing(&privateState.trace,AS::Release);
         const auto count=privateState.tables.tableCount();
-        if(privateState.pages.reusable && privateState.contextOwner && s.contextReuse.enabled &&
+        if(privateState.pages.reusable && privateState.contextOwner && s.contextReuse.enabled && s.pressureCacheAllowed &&
             privateState.epoch==s.contextReuse.epoch && s.contextReuse.cachedPages<=GPU::AddressSpaceReuse::MaxCachedPages &&
             count<=GPU::AddressSpaceReuse::MaxCachedPages-s.contextReuse.cachedPages) {
             // The root is unregistered below. No retired PTE is usable by a
@@ -332,7 +334,7 @@ bool QcomGPUAddressSpace::retire(bool completed) {
             privateState.reuseReady=true;s.contextReuse.cachedPages+=count;
             GPU::Diagnostics::add(s.contextReuse.inserts);
         } else {
-            if(privateState.pages.reusable && privateState.contextOwner && s.contextReuse.enabled)
+            if(privateState.pages.reusable && privateState.contextOwner && s.contextReuse.enabled && s.pressureCacheAllowed)
                 GPU::Diagnostics::add(s.contextReuse.rejected);
             valid=privateState.tables.destroy(true)==QcomPower::OK;
         }
@@ -392,6 +394,30 @@ GPU::MappingBounds::Snapshot QcomGPUMapper::mappingWorkStatistics() const {
 GPU::AddressSpaceReuse::Snapshot QcomGPUMapper::contextReuseStatistics() const {
     GPU::AddressSpaceReuse::Snapshot out;if(!fState || !fState->lock)return out;
     IOLockLock(fState->lock);out=fState->contextReuse;IOLockUnlock(fState->lock);return out;
+}
+QcomGPUMapper::RetiredPageCacheStatistics QcomGPUMapper::retiredPageCacheStatistics() const {
+    RetiredPageCacheStatistics out;if(!fState || !fState->lock)return out;
+    auto &s=*fState;IOLockLock(s.lock);
+    out.cachedPages=s.privatePages.count();out.droppedPages=s.pressureDroppedPages;
+    out.validationFailures=s.privatePages.validationFailures;out.cacheAllowed=s.pressureCacheAllowed;
+    IOLockUnlock(s.lock);return out;
+}
+void QcomGPUMapper::setMemoryPressureCacheAllowed(bool allowed) {
+    if(!fState || !fState->lock)return;IOLockLock(fState->lock);
+    fState->pressureCacheAllowed=allowed;IOLockUnlock(fState->lock);
+}
+bool QcomGPUMapper::trimRetiredTablePages(unsigned budget,unsigned &released) {
+    released=0;if(!fState || !fState->lock)return false;
+    auto &s=*fState;IOLockLock(s.lock);
+    // Caller holds the GPU gate, then this mapper lock. Never reenter the GPU
+    // gate or a mapper-locking readiness method from the health callback.
+    const auto status=s.privatePages.trim(budget,[&]() {
+        if(!s.ready || s.fault)return false;
+        if(s.check()!=QcomPower::OK){s.fault=true;return false;}return true;
+    },released);
+    GPU::Diagnostics::add(s.pressureDroppedPages,released);
+    if(s.privatePages.faulted())s.fault=true;
+    IOLockUnlock(s.lock);return status==QcomPower::OK;
 }
 QcomGPUAddressSpace *QcomGPUMapper::createAddressSpace(const QcomGPUBuffer *ring,const QcomGPUBuffer *ib,
     const QcomGPUBuffer *indices,const QcomGPUBuffer *scratch,QcomGPUBuffer *const *buffers,unsigned count,OSArray *commands,bool compositor,

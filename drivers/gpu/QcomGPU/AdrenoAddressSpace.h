@@ -32,6 +32,23 @@ public:
         if(reusable && !fault_ && count_<Capacity) {pages[count_++]=page;page={};}
         else api.release(page,true);
     }
+    // Entries entered this pool only after completion, deselection and old
+    // ASID TLBSYNC. Trimming needs no halt of unrelated active address spaces.
+    // Validate the entire selected batch before releasing any owner, then
+    // recheck mapper health before each descriptor release. A partial drain
+    // reports exactly the owners dropped before a later health failure.
+    template<typename Ready> MMUStatus trim(unsigned budget,Ready ready,unsigned &released) {
+        released=0;if(fault_)return Busy;
+        const unsigned selected=budget<count_?budget:count_;
+        for(unsigned i=0;i<selected;++i)if(!api.validate(pages[count_-1-i])) {
+            fault_=true;GPU::Diagnostics::add(validationFailures);return Failed;
+        }
+        for(unsigned i=0;i<selected;++i) {
+            if(!ready())return Busy;
+            api.release(pages[--count_],true);++released;
+        }
+        return OK;
+    }
     MMUStatus drain(bool isolated) {
         if(!isolated || fault_)return Busy;
         for(unsigned i=0;i<count_;++i)if(!api.validate(pages[i])) {

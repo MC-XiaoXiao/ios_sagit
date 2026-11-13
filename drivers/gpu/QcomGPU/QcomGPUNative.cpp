@@ -1656,6 +1656,7 @@ void QcomGPU::unregisterNativeClient(IOGPUDeviceUserClient *client)
 void QcomGPU::clearNativeMemoryPressure(IOGPUDeviceUserClient *client)
 {
     for(unsigned i=0;i<GPU::MaxClients;++i)if(fNativeClientRegistry[i]==client)fMemoryPressure.remove(i);
+    if(auto *mapper=OSDynamicCast(QcomGPUMapper,fMapper))mapper->setMemoryPressureCacheAllowed(fMemoryPressure.cacheAllowed());
 }
 IOReturn QcomGPU::nativeMemoryPressure(IOGPUDeviceUserClient *client,const GPU::MemoryPressure::Request &request,
     GPU::MemoryPressure::Snapshot &out)
@@ -1665,6 +1666,8 @@ IOReturn QcomGPU::nativeMemoryPressure(IOGPUDeviceUserClient *client,const GPU::
     unsigned slot=0;while(slot<GPU::MaxClients && fNativeClientRegistry[slot]!=client)++slot;
     if(slot==GPU::MaxClients)return kIOReturnNotAttached;
     if(request.operation==MP::Report && !fMemoryPressure.report(slot,request.level))return kIOReturnNoResources;
+    if(request.operation==MP::Report)if(auto *mapper=OSDynamicCast(QcomGPUMapper,fMapper))
+        mapper->setMemoryPressureCacheAllowed(fMemoryPressure.cacheAllowed());
     if(request.operation==MP::Drain) {
         if(!fMemoryPressure.beginDrain(request,out)) {copyMemoryPressure(out);out.flags|=MP::Stale;return kIOReturnSuccess;}
         const bool blocked=drainMemoryPressure(request.budget);

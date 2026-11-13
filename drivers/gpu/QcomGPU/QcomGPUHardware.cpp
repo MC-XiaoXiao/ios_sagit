@@ -363,6 +363,14 @@ void QcomGPU::publishStatistics()
     memory.limits=nativeMemoryLimits();memory.native=fNativeMemoryUsage;
     memory.flags=fNativeAccountingFault?1:0;
     if(auto *mapper=OSDynamicCast(QcomGPUMapper,fMapper))memory.mappings=mapper->memoryUsage();
+    if(auto *mapper=OSDynamicCast(QcomGPUMapper,fMapper)) {
+        const auto pages=mapper->retiredPageCacheStatistics();
+        setProperty("GPUPageTableCachePressureVersion",1,32);
+        setProperty("GPUPageTableCachePages",pages.cachedPages,64);
+        setProperty("GPUPageTableCachePressureDrops",pages.droppedPages,64);
+        setProperty("GPUPageTableCacheValidationFailures",pages.validationFailures,64);
+        setProperty("GPUPageTableCachePressureAllowed",pages.cacheAllowed);
+    }
     setProperty("IOGPUNativeMemoryLimits",&memory.limits,sizeof(memory.limits));
     setProperty("GPUMemoryStatistics",&memory,sizeof(memory));
     setProperty("GPUNativeJobsSubmitted",fNativeSubmitted,64);
@@ -722,11 +730,15 @@ void QcomGPU::copyMemoryPressure(GPU::MemoryPressure::Snapshot &out) const
     out=fMemoryPressure.state();
     out.cachedBuffers=fIndirectBuffers.count()+fScratchBuffers.count()+fIndexBuffers.count();
     out.cachedBytes=uint64_t(fIndirectBuffers.count())*Adreno::IBDwords*4+fScratchBuffers.bytes()+fIndexBuffers.bytes();
+    if(auto *mapper=OSDynamicCast(QcomGPUMapper,fMapper)) {
+        const auto pages=mapper->retiredPageCacheStatistics().cachedPages;
+        out.cachedBuffers+=pages;out.cachedBytes+=pages*4096;
+    }
     if(out.level==GPU::MemoryPressure::Critical && out.cachedBuffers)out.flags|=GPU::MemoryPressure::More;
 }
 bool QcomGPU::drainMemoryPressure(unsigned budget)
 {
-    bool blocked=false;
+    bool blocked=false;unsigned remaining=budget;
     GPU::MemoryPressure::drain(budget,[&]() {
         // Pool metadata is gate-owned. Existing DMA unmap checks and TLBSYNC
         // remain in force; no active job, client resource or fence is touched.
@@ -735,7 +747,12 @@ bool QcomGPU::drainMemoryPressure(unsigned budget)
         if(auto *buffer=fScratchBuffers.pop())return buffer;
         if(auto *buffer=fIndexBuffers.pop())return buffer;
         return fIndirectBuffers.pop();
-    },[](QcomGPUBuffer *buffer){buffer->release();},[&](uint64_t bytes){fMemoryPressure.dropped(bytes);});
+    },[](QcomGPUBuffer *buffer){buffer->release();},[&](uint64_t bytes){fMemoryPressure.dropped(bytes);--remaining;});
+    if(!blocked && remaining)if(auto *mapper=OSDynamicCast(QcomGPUMapper,fMapper)) {
+        unsigned released=0;
+        blocked=!mapper->trimRetiredTablePages(remaining,released);
+        for(unsigned i=0;i<released;++i)fMemoryPressure.dropped(4096);
+    }
     if(blocked)fMemoryPressure.defer();
     // Counters measure dropped owned cache references, never proved physical
     // bytes freed. A failed DMA unmap retains/quarantines its backing.
