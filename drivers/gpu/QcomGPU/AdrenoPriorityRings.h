@@ -75,25 +75,32 @@ template<class Registers> class PriorityEngine {
         return PriorityRings::Count;
     }
     GPU::Result failed(bool timeout=false) {broken=true;if(timeout)++timeouts;return timeout?GPU::Result::Timeout:GPU::Result::Fault;}
-    bool intact() {
+    bool intact(bool guardPages=true) {
         using namespace PriorityRings;
         for(unsigned i=0;i<Count;++i) {
             const auto &p=record(i);
             if(p.magic!=PreemptionProbe::Magic || p.control!=RingControl || p.base!=base(i) ||
                 p.counter!=arenaVA+counter(i) || p.readAddress!=(i?arenaVA+readPointer(i):primaryReadVA) ||
                 p.read>=RingDwords || p.write>=RingDwords || arena[(cursor(i)+12)/4]!=Guard)return false;
-            for(unsigned n=PriorityRings::record(i)+65536;n<PriorityRings::record(i)+RecordPages*Page;n+=4)if(arena[n/4]!=Guard)return false;
+            if(guardPages)for(unsigned n=PriorityRings::record(i)+65536;n<PriorityRings::record(i)+RecordPages*Page;n+=4)if(arena[n/4]!=Guard)return false;
         }
-        for(unsigned i=1;i<Count;++i)for(unsigned n=ring(i)+RingDwords*4;n<ring(i)+RingDwords*4+Page;n+=4)
-            if(arena[n/4]!=Guard)return false;
-        for(unsigned n=Bytes-Page;n<Bytes;n+=4)if(arena[n/4]!=Guard)return false;
+        if(guardPages) {
+            for(unsigned i=1;i<Count;++i)for(unsigned n=ring(i)+RingDwords*4;n<ring(i)+RingDwords*4+Page;n+=4)
+                if(arena[n/4]!=Guard)return false;
+            for(unsigned n=Bytes-Page;n<Bytes;n+=4)if(arena[n/4]!=Guard)return false;
+        }
         return true;
     }
     GPU::Result switchesPoll() {
         using namespace PreemptionProbe;
         if(!configured)return GPU::Result::Success;
         r.acquire();const auto irq=r.read(InterruptStatus);
-        if((irq&ErrorIRQs) || (r.read(CPInterruptStatus)&0x3f) || !intact())return failed();
+        // CP writes context banks only during a switch. Check all eight guard
+        // pages before requesting it and after its real save/restore IRQ. In
+        // between, keep checking headers and the per-job root-store guards;
+        // private jobs never map the guard pages. Avoid 32KiB of NC reads on
+        // every ordinary submission/completion poll.
+        if((irq&ErrorIRQs) || (r.read(CPInterruptStatus)&0x3f) || !intact(irq&SwitchIRQ))return failed();
         if(irq&SwitchIRQ) {
             if(!pending || r.read(ContextSwitch) || pair(RBBase)!=base(target) || r.read(RBControl)!=RingControl)return failed();
             // Only the real completion IRQ transfers MMIO ownership. New posts
@@ -125,6 +132,7 @@ template<class Registers> class PriorityEngine {
             if(next==PriorityRings::Count && readPointer!=desired[i])next=i;
         }
         if(next==PriorityRings::Count || next==current)return GPU::Result::Success;
+        if(!intact())return failed();
         if(r.read(ContextSwitch) || (r.read(InterruptStatus)&SwitchIRQ))return failed();
         const auto *root=arena+PriorityRings::cursor(next)/4;
         const uint64_t ttbr=root[0]|(uint64_t(root[1])<<32);
