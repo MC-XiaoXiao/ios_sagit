@@ -8,6 +8,9 @@
 - (BOOL)qcomSetGMEMEnabled:(BOOL)enabled;
 - (BOOL)qcomSetGMEMAutomatic;
 @end
+@protocol QcomEmptyDiscardQueueCleanup
+- (void)qcomWaitForRetiredCleanup;
+@end
 
 namespace EmptyDiscardDiagnostic {
 static bool done(id<MTLCommandBuffer> cb) {
@@ -90,6 +93,8 @@ static bool mrt(id<MTLDevice> device,id<MTLCommandQueue> queue,unsigned route,bo
     printf("EMPTY_DISCARD_MRT route=%u slots=0,3 one_store=%u elided=%u planes_and_guards=exact\n",route,store,elide);return true;
 }
 static bool fence(id<MTLDevice> device,unsigned route,unsigned samples=1) {
+    __weak id<MTLCommandQueue> producerLifetime=nil,consumerLifetime=nil;
+    auto exercise=[&]() -> bool {
     auto producer=[device newCommandQueue],consumer=[device newCommandQueue];auto dependency=[device newFence];
     auto source=[device newBufferWithLength:8192 options:MTLResourceStorageModeShared];
     auto target=[device newBufferWithLength:8192 options:MTLResourceStorageModeShared];
@@ -98,6 +103,7 @@ static bool fence(id<MTLDevice> device,unsigned route,unsigned samples=1) {
     td.sampleCount=samples;if(samples>1)td.textureType=MTLTextureType2DMultisample;
     auto texture=[device newTextureWithDescriptor:td];
     if(!producer || !consumer || !dependency || !source.contents || !target.contents || !texture)return false;
+    producerLifetime=producer;consumerLifetime=consumer;
     memset(source.contents,0xa5,8192);memset(target.contents,0xcc,8192);
     auto first=[producer commandBuffer];auto blit=[first blitCommandEncoder];
     [blit fillBuffer:source range:NSMakeRange(2048,4096) value:0x5a];[blit endEncoding];
@@ -111,7 +117,27 @@ static bool fence(id<MTLDevice> device,unsigned route,unsigned samples=1) {
     if(!waitForStatus(first,MTLCommandBufferStatusCompleted) || first.status!=MTLCommandBufferStatusCompleted || passes(device)-before!=route)return false;
     const auto *a=static_cast<const uint8_t *>(source.contents),*b=static_cast<const uint8_t *>(target.contents);
     for(unsigned i=0;i<8192;++i)if(a[i]!=(i>=2048 && i<6144?0x5a:0xa5) || b[i]!=(i>=2048 && i<6144?0x5a:0xcc))return false;
+    // GPU completion and destruction of temporary command resources are distinct.
+    // Drain the diagnostic cleanup queues before ending this pair's pool. Six
+    // pairs must not accumulate against the connection's eight native slots.
+    for(id queue in @[producer,consumer]) {
+        if(![queue respondsToSelector:@selector(qcomWaitForRetiredCleanup)])return false;
+        [(id<QcomEmptyDiscardQueueCleanup>)queue qcomWaitForRetiredCleanup];
+    }
     printf("EMPTY_DISCARD_FENCE route=%u samples=%u cross_queue=1 payload=exact source_guards=exact destination_guards=exact\n",route,samples);return true;
+    };
+    bool passed=false;@autoreleasepool {passed=exercise();}
+    if(!passed)return false;
+    // Read-only lifetime observation, never another submission or queue retry.
+    // Notification callbacks can hold their final temporary strong reference.
+    for(unsigned probe=0;probe<2000;++probe) {
+        if(!producerLifetime && !consumerLifetime) {
+            printf("EMPTY_DISCARD_QUEUE_LIFETIME route=%u samples=%u producer_released=1 consumer_released=1\n",route,samples);return true;
+        }
+        usleep(1000);
+    }
+    fprintf(stderr,"Empty discard queue lifetime unproved route=%u samples=%u producer_live=%u consumer_live=%u\n",
+        route,samples,producerLifetime!=nil,consumerLifetime!=nil);return false;
 }
 static bool ownership(id<MTLDevice> device,id<MTLCommandQueue> queue,unsigned route,unsigned samples=1) {
     __weak id<MTLTexture> retained=nil,expired=nil;
