@@ -218,7 +218,7 @@ public:
         asid=identifier;sealed=false;updating=true;authorized=0;work={};return OK;
     }
     // Resource mappings have no route to select a privileged permission. The
-    // separate entry point is used only with the driver's own pinned CP ring.
+    // separate entry point is reserved for trusted read-only CP state records.
     template<class Source> MMUStatus map(uint64_t address,unsigned n,Source &source,unsigned access) {
         return mapLeaves(address,n,source,access,false);
     }

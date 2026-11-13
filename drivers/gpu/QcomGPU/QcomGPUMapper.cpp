@@ -87,7 +87,7 @@ struct QcomGPUMapper::State {
     using Ledger=SMMU::MappingLedger<GPU::Native::Memory::MappingSlots>;
     Ledger ledger;
     struct FirmwareRange {uint64_t address=0,leaves[256]{};unsigned pages=0;} firmware[3];
-    bool firmwarePinned=false,useTranslationCursor=true,privateRingPrivileged=false;
+    bool firmwarePinned=false,useTranslationCursor=true;
     SMMU::StreamAudit<> streamAudit; // State lock serializes capture/validation.
     struct PrivateRoot {QcomGPUAddressSpace *owner=nullptr;uint64_t ttbr=0;unsigned asid=0;} roots[GPU::MaxJobs];
     struct Mapping {Ledger::Record lease{};IOMemoryDescriptor *memory=nullptr;IODMACommand *command=nullptr;bool parkRequested=false,parked=false;} mappings[GPU::Native::Memory::MappingSlots]{};
@@ -524,7 +524,7 @@ QcomGPUAddressSpace *QcomGPUMapper::createAddressSpace(const QcomGPUBuffer *ring
         if(status==OK){AS::Span timing(&p.trace,AS::FirmwareMap);
             for(const auto &range:s.firmware)if(status==OK){FirmwarePages source{range};
                 status=p.tables.map(range.address,range.pages,source,1);}}
-        auto map=[&](const QcomGPUBuffer *buffer,unsigned access,uint64_t first=0,uint64_t bytes=0,bool cpReadOnly=false) {
+        auto map=[&](const QcomGPUBuffer *buffer,unsigned access,uint64_t first=0,uint64_t bytes=0) {
             if(status!=OK || !buffer)return;
             buffer=buffer->backing();
             if(!buffer->mappedBy(this)){status=Stale;return;}
@@ -534,14 +534,13 @@ QcomGPUAddressSpace *QcomGPUMapper::createAddressSpace(const QcomGPUBuffer *ring
             if(!bytes)bytes=span;
             if((first&4095) || (bytes&4095) || !GPU::range(span,first,bytes)){status=Invalid;return;}
             Adreno::PinnedBufferPages<QcomGPUBuffer> source{buffer,unsigned(first/4096)};
-            status=cpReadOnly ? p.tables.mapCPReadOnly(buffer->address+first,unsigned(bytes/4096),source) :
-                p.tables.map(buffer->address+first,unsigned(bytes/4096),source,access);
+            status=p.tables.map(buffer->address+first,unsigned(bytes/4096),source,access);
         };
         if(status==OK) {AS::Span timing(&p.trace,AS::BufferMap);
-        // Experimental APRIV proof uses the ordinary job and startup self-test
-        // path. Only this driver-owned ring changes; IB code/constants still
-        // need unprivileged shader reads. No shared preemption records added.
-        map(ring,1,0,0,s.privateRingPrivileged);
+        // The A5xx MMU transition restores APRIV=0 before ordinary ring
+        // fetching resumes. Keep the ring unprivileged and GPU-read-only.
+        // Privileged preemption/MMU records require separate mappings.
+        map(ring,1);
         map(ib,1); // immutable PM4, code and constants; no GPU writes allowed
         if(commands)for(unsigned i=0;i<commands->getCount();++i) {
             auto *command=OSDynamicCast(QcomGPUBuffer,commands->getObject(i));
@@ -650,8 +649,7 @@ QcomGPUMapper *QcomGPUMapper::create(QcomGPU *owner,IOService *provider,IOMemory
     owner->setProperty("GPUPrivateTableCache",s.cachePrivatePages);
     UInt32 contexts=0;PE_parse_boot_argn("gpu-as-context",&contexts,sizeof(contexts));
     s.contextReuse.enabled=contexts==1;owner->setProperty("GPUPrivateContextCache",bool(s.contextReuse.enabled));
-    UInt32 privateRing=0;PE_parse_boot_argn("gpu-private-ring-privileged",&privateRing,sizeof(privateRing));
-    s.privateRingPrivileged=privateRing==1;owner->setProperty("GPUPrivateRingPrivileged",s.privateRingPrivileged);
+    owner->setProperty("GPUPrivateRingPrivileged",false);
     owner->setProperty("GPUPrivateTableCPUCacheable",true);
     owner->setProperty("GPUPrivateTablePoCPublish",true);
     kprintf("QcomGPU: translation-cursor enabled=%u parent-leaf-recheck=1\n",s.useTranslationCursor);
