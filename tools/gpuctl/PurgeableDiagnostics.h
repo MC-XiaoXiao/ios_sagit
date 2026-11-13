@@ -16,7 +16,7 @@ static int purgeableStorage(id<MTLDevice> device) {
     };
     if(![device respondsToSelector:@selector(qcomEnablePurgeableStorage)] ||
         ![(id<QcomPurgeableDeviceDiagnostics>)device qcomEnablePurgeableStorage])return failed(__LINE__);
-    constexpr unsigned bytes=4*1024*1024,words=4096;
+    constexpr unsigned bytes=4*1024*1024,words=65536;
     root=[device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
     if(!root.contents || ![root respondsToSelector:@selector(qcomPurgeableStorageSnapshot)])return failed(__LINE__);
     auto snapshot=[](id<MTLBuffer> buffer)->NSDictionary * {
@@ -100,12 +100,21 @@ kernel void purgeable_alias_read(device uint *o [[buffer(0)]],device uint *s [[b
         if(!alias || [alias setPurgeableState:MTLPurgeableStateEmpty]!=MTLPurgeableStateNonVolatile)return failed(__LINE__);
         memset(root.contents,0x93,bytes);memset(output.contents,0xa5,output.length);
         auto prior=snapshot(root);
-        auto commands=[queue commandBuffer];auto encode=[commands computeCommandEncoder];
-        [encode setComputePipelineState:pipeline];[encode setBuffer:output offset:guard atIndex:0];[encode setBuffer:alias offset:0 atIndex:1];
-        [encode dispatchThreads:MTLSizeMake(words,1,1) threadsPerThreadgroup:MTLSizeMake(64,1,1)];[encode endEncoding];
-        [commands commit];[commands waitUntilScheduled];const bool active=commands.status<MTLCommandBufferStatusCompleted;
+        // Keep several real alias reads queued. One short dispatch can retire
+        // before waitUntilScheduled wakes the CPU, leaving no live-use case.
+        constexpr unsigned aliasJobs=8;id<MTLCommandBuffer> commands[aliasJobs];
+        for(auto &command:commands) {
+            command=[queue commandBuffer];auto encode=[command computeCommandEncoder];
+            [encode setComputePipelineState:pipeline];[encode setBuffer:output offset:guard atIndex:0];[encode setBuffer:alias offset:0 atIndex:1];
+            [encode dispatchThreads:MTLSizeMake(words,1,1) threadsPerThreadgroup:MTLSizeMake(64,1,1)];[encode endEncoding];
+        }
+        for(auto command:commands)[command commit];
+        [commands[0] waitUntilScheduled];const bool active=commands[aliasJobs-1].status<MTLCommandBufferStatusCompleted;
         [root setPurgeableState:MTLPurgeableStateEmpty];
-        [commands waitUntilCompleted];if(commands.status!=MTLCommandBufferStatusCompleted || !active)return failed(__LINE__);
+        for(auto command:commands)[command waitUntilCompleted];
+        bool completedAll=true;for(auto command:commands)if(command.status!=MTLCommandBufferStatusCompleted)completedAll=false;
+        printf("METAL_PURGEABLE_INFLIGHT jobs=%u words=%u active=%u completed_all=%u\n",aliasJobs,words,active,completedAll);
+        if(!completedAll || !active)return failed(__LINE__);
         if(!checkOutput(0x93939393u))return failed(__LINE__);
         for(unsigned attempt=0;attempt<300;++attempt) {
             aliased=snapshot(root);if(![aliased[@"pending"] boolValue])break;usleep(10000);
