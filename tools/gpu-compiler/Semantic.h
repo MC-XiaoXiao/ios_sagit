@@ -99,7 +99,7 @@ public:
 };
 inline std::string fragmentColorName(unsigned slot) {return slot?"_qcolor"+std::to_string(slot):"_qcolor";}
 inline std::string colorZero(const std::string &format) {
-    return "vec4(0.0,0.0,0.0,(("+format+")=="+std::to_string(Shader::R8)+"u || ("+format+")=="+std::to_string(Shader::RG8)+"u)?1.0:0.0)";
+    return "vec4(0.0,0.0,0.0,(("+format+")=="+std::to_string(Shader::R8)+"u || ("+format+")=="+std::to_string(Shader::RG8)+"u || ("+format+")=="+std::to_string(Shader::RG32Float)+"u)?1.0:0.0)";
 }
 // Private descriptor aliases refer only to the kernel's per-primitive color
 // snapshots. They never consume an application's Metal texture/sampler slot.

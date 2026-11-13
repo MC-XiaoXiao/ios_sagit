@@ -1006,8 +1006,9 @@ class Direct {
     nir_def *imageZero(nir_def *format, bool integerValue) {
         auto zero = integerValue ? u(0) : nir_imm_float(&b, 0);
         auto alpha = integerValue ? u(1)
-                                  : nir_b2f32(&b, nir_ior(&b, nir_ieq_imm(&b, format, Shader::R8),
-                                                          nir_ieq_imm(&b, format, Shader::RG8)));
+                                  : nir_b2f32(&b, nir_ior(&b, nir_ieq_imm(&b, format, Shader::RG32Float),
+                                        nir_ior(&b, nir_ieq_imm(&b, format, Shader::R8),
+                                                    nir_ieq_imm(&b, format, Shader::RG8))));
         return nir_vec4(&b, zero, zero, zero, alpha);
     }
     nir_def *imageCPP(nir_def *format) {
@@ -1035,7 +1036,7 @@ class Direct {
              format = nir_iand_imm(&b, c(info, 3), 255);
         auto cpp = imageCPP(format), alignment = nir_imul_imm(&b, cpp, 64),
              alignMask = nir_ineg(&b, alignment), raw = nir_ieq_imm(&b, format, Shader::RG32Float);
-        auto float8 = nir_ieq_imm(&b, cpp, 8), single = nir_ieq_imm(&b, cpp, 1),
+        auto float8 = nir_ior(&b, nir_ieq_imm(&b, format, Shader::RGBA16Float), raw), single = nir_ieq_imm(&b, cpp, 1),
              dual = nir_ieq_imm(&b, cpp, 2), word = nir_ieq_imm(&b, cpp, 4);
         auto isSRGB = nir_ior(&b, nir_ieq_imm(&b, format, Shader::RGBA8SRGB), nir_ieq_imm(&b, format, Shader::BGRA8SRGB));
         auto isBGRA = nir_ior(&b, nir_ieq_imm(&b, format, Shader::BGRA8), nir_ieq_imm(&b, format, Shader::BGRA8SRGB));
