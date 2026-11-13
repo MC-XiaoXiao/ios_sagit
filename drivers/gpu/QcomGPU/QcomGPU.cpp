@@ -127,7 +127,8 @@ bool QcomGPU::start(IOService *provider)
             const char *keys[]={"GPUStartupResult","GPUInitializationStage","GPUPreemptionProbeEnabled",
                 "GPUPreemptionProbeResult","GPUPreemptionProbePhase","GPUPreemptionProbeSwitches",
                 "GPUPreemptionProbePrimaryPending","GPUPreemptionProbeReportV1",
-                "GPUPreemptionProbeSwitchStateV1","GPUPreemptionProbeRingStateV1"};
+                "GPUPreemptionProbeSwitchStateV1","GPUPreemptionProbeRingStateV1",
+                "GPUPreemptionProbePrivateRootPassed","GPUPreemptionProbeRootsV1"};
             for(auto key:keys)if(auto *value=getProperty(key))provider->setProperty(key,value);
             stop(provider);return false;
         }

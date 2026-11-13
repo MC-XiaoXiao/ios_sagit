@@ -130,15 +130,40 @@ IOReturn QcomGPU::startEngineAction(OSObject *object,void *handoff,void *,void *
     }
     if(gpu->fPreemptionProbe) {
         Adreno::PreemptionProbeReport report;
-        const Adreno::PreemptionProbeMemory memory{static_cast<UInt32 *>(gpu->fPreemptionProbe->bytes()),
+        Adreno::PreemptionProbeMemory memory{static_cast<UInt32 *>(gpu->fPreemptionProbe->bytes()),
             gpu->fPreemptionProbe->address,UInt32(gpu->fPreemptionProbe->length)};
+        if(gpu->fPreemptionPrivateProbe) {
+            // A dedicated CP-only root contains the ordinary read-only ring,
+            // pinned firmware and this probe's kernel-owned NC scratch only.
+            // No shaders/clients run here; writable scratch is not a native
+            // preemption-record permission policy for untrusted shader work.
+            QcomGPUBuffer *resources[]={nullptr};
+            gpu->fPreemptionProbeSpace=mapper?mapper->createAddressSpace(gpu->fRing,gpu->fRing,
+                nullptr,gpu->fPreemptionProbe,resources,0):nullptr;
+            if(!gpu->fPreemptionProbeSpace)return kIOReturnNoResources;
+            const auto context=gpu->fPreemptionProbeSpace->context();
+            memory.kernelRoot=context.kernel;memory.secondaryRoot=context.job;memory.observer=mapper;
+            memory.contextSelected=[](void *owner,uint64_t root) {
+                return static_cast<QcomGPUMapper *>(owner)->probeContextSelected(root);
+            };
+            gpu->fPreemptionProbeSpace->markSubmitted();
+        }
         status=(!mapper || !mapper->healthy() || !mapper->kernelContextSelected())?GPU::Result::Offline:gpu->fEngine.probePreemption(memory,report);
         if(status==GPU::Result::Success && (!mapper->healthy() || !mapper->kernelContextSelected()))status=GPU::Result::Fault;
+        if(status==GPU::Result::Success && gpu->fPreemptionProbeSpace) {
+            if(!gpu->fPreemptionProbeSpace->retire(true))status=GPU::Result::Fault;
+            else OSSafeReleaseNULL(gpu->fPreemptionProbeSpace);
+        }
         gpu->setProperty("GPUPreemptionProbeResult",uint64_t(status),32);
         gpu->setProperty("GPUPreemptionProbePhase",report.phase,32);
         gpu->setProperty("GPUPreemptionProbeSwitches",report.switches,32);
         gpu->setProperty("GPUPreemptionProbePrimaryPending",report.primaryPending,32);
         gpu->setProperty("GPUPreemptionProbeReportV1",&report,sizeof(report));
+        gpu->setProperty("GPUPreemptionProbePrivateRootPassed",gpu->fPreemptionPrivateProbe && status==GPU::Result::Success);
+        if(gpu->fPreemptionPrivateProbe) {
+            UInt64 roots[]={memory.kernelRoot,memory.secondaryRoot};
+            gpu->setProperty("GPUPreemptionProbeRootsV1",roots,sizeof(roots));
+        }
         // Capture before stop() clears switch state. These bounded boot-only
         // snapshots distinguish a pending switch from a missing completion IRQ.
         if(gpu->platformReady()) {
@@ -150,8 +175,8 @@ IOReturn QcomGPU::startEngineAction(OSObject *object,void *handoff,void *,void *
             gpu->setProperty("GPUPreemptionProbeSwitchStateV1",switched,sizeof(switched));
             gpu->setProperty("GPUPreemptionProbeRingStateV1",ring,sizeof(ring));
         }
-        kprintf("QcomGPU: kernel-only preemption probe result=%u phase=%u switches=%u primary-pending=%u marker=%u/%u sequence=%u private-root=0 native-scheduling=0 polled-real-sw-irq=1\n",
-            unsigned(status),report.phase,report.switches,report.primaryPending,report.primaryMarker,report.secondaryMarker,report.sequence);
+        kprintf("QcomGPU: startup preemption probe result=%u phase=%u switches=%u primary-pending=%u marker=%u/%u sequence=%u private-root=%u native-scheduling=0 polled-real-sw-irq=1\n",
+            unsigned(status),report.phase,report.switches,report.primaryPending,report.primaryMarker,report.secondaryMarker,report.sequence,gpu->fPreemptionPrivateProbe);
         if(status!=GPU::Result::Success) {
             if(!gpu->fEngine.stop())gpu->quarantineHardware();
             return kIOReturnIOError;
@@ -672,10 +697,11 @@ IOReturn QcomGPU::configureHardware(IOService *provider)
     fFence = QcomGPUBuffer::allocate(GPU::PageBytes, fMapper);
     if (!fRing || !fFence) return kIOReturnIOError;
     UInt32 preemptionProbe=0;PE_parse_boot_argn("gpu-preemption-probe",&preemptionProbe,sizeof(preemptionProbe));
-    setProperty("GPUPreemptionProbeEnabled",preemptionProbe==1);
-    if(preemptionProbe==1) {
-        // Kernel-root-only startup proof. No probe resource is added to a
-        // native job namespace. Keep it until the ordinary CP/AXI stop proof.
+    fPreemptionPrivateProbe=preemptionProbe==2;
+    setProperty("GPUPreemptionProbeEnabled",preemptionProbe==1 || fPreemptionPrivateProbe);
+    if(preemptionProbe==1 || fPreemptionPrivateProbe) {
+        // Startup CP-only proof. No probe resource is added to a native job
+        // namespace. Keep backing until the ordinary CP/AXI stop proof.
         fPreemptionProbe=QcomGPUBuffer::allocate(Adreno::PreemptionProbe::Bytes,fMapper);
         if(!fPreemptionProbe)return kIOReturnIOError; // Late bootstrap owns mappings; do not retry allocation over them
     }
@@ -1202,6 +1228,7 @@ bool QcomGPU::stopHardware()
     if (auto *mapper=OSDynamicCast(QcomGPUMapper,fMapper)) if (!mapper->restoreKernelContext()) {
         quarantineHardware();return false;
     }
+    if(fPreemptionProbeSpace && !fPreemptionProbeSpace->retire()){quarantineHardware();return false;}
     for (unsigned i=0;i<fJobCount;++i) {
         auto &job=fJobs[(fJobHead+i)%GPU::MaxJobs];
         if(job.addressSpace && !job.addressSpace->retire()){quarantineHardware();return false;}
@@ -1253,6 +1280,7 @@ void QcomGPU::releaseHardware()
     if (fInterruptAdded) { fLoop->removeEventSource(fInterrupt); fInterruptAdded = false; }
     OSSafeReleaseNULL(fTimer); OSSafeReleaseNULL(fInterrupt);
     OSSafeReleaseNULL(fRing); OSSafeReleaseNULL(fFence); OSSafeReleaseNULL(fFaultSnapshot);
+    OSSafeReleaseNULL(fPreemptionProbeSpace);
     OSSafeReleaseNULL(fPreemptionProbe);
     OSSafeReleaseNULL(fOperationActivity);
     OSSafeReleaseNULL(fJobHistory);

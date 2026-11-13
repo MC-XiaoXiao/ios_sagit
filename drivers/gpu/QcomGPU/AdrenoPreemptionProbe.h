@@ -7,8 +7,8 @@ namespace Adreno {
 // a5xx_gpu.h/a5xx_preempt.c (The Linux Foundation, 2017), and KGSL
 // d152ec623891d141ad5231ef5033c068e82ba1b1 adreno_a5xx{,_preempt}.c/h.
 // PM4/register numbers: Mesa 24.3.4, 769e51468b49b2a42f0a0eaf71cf9eed5ff4e5de.
-// This startup diagnostic uses ONLY the selected kernel page table. It does
-// not install common mappings into client roots or enable native scheduling.
+// Startup-only CP work, with an optional dedicated private root. No client
+// resource or native job is admitted by this diagnostic.
 struct PreemptionRecord {
     uint32_t magic,info,data,control,read,write;
     uint64_t readAddress,base,counter;
@@ -18,7 +18,7 @@ static_assert(sizeof(PreemptionRecord)==48 && __builtin_offsetof(PreemptionRecor
 namespace PreemptionProbe {
 constexpr uint32_t Magic=0x27c4bafc,RecordBytes=65536,GuardBytes=4096,Guard=0x71a5b39d;
 constexpr uint32_t Record0=0,Record1=RecordBytes+GuardBytes,Control=2*(RecordBytes+GuardBytes);
-constexpr uint32_t SecondaryRing=Control+4096,Bytes=SecondaryRing+RingDwords*4+GuardBytes;
+constexpr uint32_t SMMURecord=Control+4096,SecondaryRing=SMMURecord+4096,Bytes=SecondaryRing+RingDwords*4+GuardBytes;
 constexpr uint32_t Counter0=Control+64,Counter1=Control+128;
 constexpr uint32_t Read0=Control,Read1=Control+4,Marker0=Control+16,Marker1=Control+20,SecondaryFence=Control+24;
 constexpr uint32_t Writes=512,SwitchIRQ=1u<<8;
@@ -42,7 +42,12 @@ inline GPU::Result yield(Encoder &e) {
     const uint32_t values[]={0,0,1,1};return e.packet(0x6b,values,4);
 }
 }
-struct PreemptionProbeMemory {uint32_t *cpu=nullptr;uint64_t address=0;uint32_t bytes=0;};
+struct PreemptionProbeMemory {
+    uint32_t *cpu=nullptr;uint64_t address=0;uint32_t bytes=0;
+    uint64_t kernelRoot=0,secondaryRoot=0;
+    void *observer=nullptr;
+    bool (*contextSelected)(void *,uint64_t)=nullptr;
+};
 struct PreemptionProbeReport {
     enum Phase : uint32_t {Preflight,Priming,Primed,Posted,SwitchedOut,SecondaryCompleted,SwitchedBack,Restored};
     uint32_t phase=Preflight,switches=0,primaryPending=0,primaryMarker=0,secondaryMarker=0;
@@ -55,12 +60,17 @@ template<class Registers> GPU::Result Engine<Registers>::probePreemption(
     if(!ready())return GPU::Result::Offline;
     if(!memory.cpu || (reinterpret_cast<uintptr_t>(memory.cpu)&7) || memory.bytes!=Bytes ||
         (memory.address&4095) || !deviceRange(memory.address,Bytes))return GPU::Result::Invalid;
+    const bool privateRoot=memory.secondaryRoot!=0;
+    const PageTableContext roots{memory.secondaryRoot,memory.kernelRoot};
+    if(privateRoot ? (!roots.valid() || !memory.observer || !memory.contextSelected ||
+        !memory.contextSelected(memory.observer,memory.kernelRoot)) :
+        (memory.kernelRoot || memory.observer || memory.contextSelected))return GPU::Result::Invalid;
     const auto primaryBase=read64(RBBase),primaryReadAddress=read64(ReadPointerAddress);
     auto overlap=[](uint64_t a,uint64_t n,uint64_t b,uint64_t m){return a<b+m && b<a+n;};
     if(overlap(memory.address,Bytes,primaryBase,RingDwords*4) || overlap(memory.address,Bytes,fenceVA,4096))return GPU::Result::Invalid;
     if(!refreshRead())return GPU::Result::Fault;
     if(issued!=completed || read!=write || r.read(ContextSwitch) ||
-        (r.read(InterruptStatus)&SwitchIRQ) || r.read(RBControl)!=RingControl)return GPU::Result::Busy;
+        (r.read(InterruptStatus)&SwitchIRQ) || r.read(RBControl)!=RingControl || read64(SMMUInfo))return GPU::Result::Busy;
     for(const auto &record:executions)if(record.sequence)return GPU::Result::Busy;
     if(issued>UINT32_MAX-3)return GPU::Result::NoResources;
     const auto savedMask=r.read(InterruptMask);
@@ -84,10 +94,22 @@ template<class Registers> GPU::Result Engine<Registers>::probePreemption(
     for(unsigned i=0;i<8;++i)cpu[Control/4+i]=0;
     for(unsigned i=0;i<32;++i)cpu[Counter0/4+i]=0;
     for(unsigned i=0;i<RingDwords;++i)cpu[SecondaryRing/4+i]=0;
+    // KGSL a5xx_cp_smmu_info: magic,pad,TTBR0,unused-ASID,CONTEXTIDR.
+    // CONTEXTIDR=0 is required by the existing private-root mapper contract.
+    uint64_t incomingRoot=memory.kernelRoot;
+    if(privateRoot) {
+        cpu[SMMURecord/4]=0x3618cda3;cpu[SMMURecord/4+1]=0;
+        cpu[SMMURecord/4+2]=uint32_t(incomingRoot);cpu[SMMURecord/4+3]=uint32_t(incomingRoot>>32);
+        cpu[SMMURecord/4+4]=0xdecafbad;cpu[SMMURecord/4+5]=0;
+    }
     auto intact=[&]() {
         for(unsigned i=RecordBytes/4;i<(RecordBytes+GuardBytes)/4;++i)if(cells[i]!=Guard || cells[Record1/4+i]!=Guard)return false;
         for(unsigned i=8;i<16;++i)if(cells[Control/4+i]!=Guard)return false;
         for(unsigned i=192/4;i<4096/4;++i)if(cells[Control/4+i]!=Guard)return false;
+        for(unsigned i=privateRoot?6:0;i<4096/4;++i)if(cells[SMMURecord/4+i]!=Guard)return false;
+        if(privateRoot && (cells[SMMURecord/4]!=0x3618cda3 || cells[SMMURecord/4+1] ||
+            (cells[SMMURecord/4+2]|(uint64_t(cells[SMMURecord/4+3])<<32))!=incomingRoot ||
+            cells[SMMURecord/4+4]!=0xdecafbad || cells[SMMURecord/4+5]))return false;
         for(unsigned i=(SecondaryRing+RingDwords*4)/4;i<Bytes/4;++i)if(cells[i]!=Guard)return false;
         if(cells[Control/4+2] || cells[Control/4+3] || cells[Control/4+7] ||
             cells[Read0/4]>=RingDwords || cells[Read1/4]>=RingDwords ||
@@ -151,12 +173,15 @@ template<class Registers> GPU::Result Engine<Registers>::probePreemption(
     put(packet7(0x12,0));const auto primarySequence=++issued;timestamp(primarySequence);report.sequence=primarySequence;
     put(packet7(0x6b,4));for(auto value:yieldWords)put(value);
     report.phase=PreemptionProbeReport::Posted;
-    // Both rings use the already selected kernel root. SMMU restore is
-    // explicitly disabled; this diagnostic cannot establish private-root save.
-    r.write(SMMUInfo,0);r.write(SMMUInfo+4,0);
+    const auto smmu=privateRoot?memory.address+SMMURecord:0;
+    r.write(SMMUInfo,uint32_t(smmu));r.write(SMMUInfo+4,uint32_t(smmu>>32));
     r.publish();r.write(RBWrite,write);
     auto switchTo=[&](unsigned which) {
         const auto address=memory.address+(which?Record1:Record0);
+        if(privateRoot) {
+            incomingRoot=which?memory.secondaryRoot:memory.kernelRoot;
+            cpu[SMMURecord/4+2]=uint32_t(incomingRoot);cpu[SMMURecord/4+3]=uint32_t(incomingRoot>>32);
+        }
         r.write(InterruptClear,SwitchIRQ);
         r.write(RestoreAddress,uint32_t(address));r.write(RestoreAddress+4,uint32_t(address>>32));
         const auto began=r.nanoseconds();r.publish();r.write(ContextSwitch,1);
@@ -166,6 +191,7 @@ template<class Registers> GPU::Result Engine<Registers>::probePreemption(
             if(r.read(InterruptStatus)&SwitchIRQ) {
                 if(r.read(ContextSwitch) || read64(RBBase)!=(which?secondaryBase:primaryBase) || r.read(RBControl)!=RingControl ||
                     r.read(RBRead)>=RingDwords || r.read(RBWrite)>=RingDwords)return GPU::Result::Fault;
+                if(privateRoot && !memory.contextSelected(memory.observer,incomingRoot))return GPU::Result::Fault;
                 r.write(InterruptClear,SwitchIRQ);++report.switches;return GPU::Result::Success;
             }
             r.delay(PollUS);
@@ -215,6 +241,8 @@ template<class Registers> GPU::Result Engine<Registers>::probePreemption(
             if(report.switches!=2 || cells[Marker0/4]!=Writes+1 || cells[Marker1/4]!=2 || cells[SecondaryFence/4]!=1 ||
                 r.read(ContextSwitch) || read64(SaveAddress) || read64(RBBase)!=primaryBase ||
                 read64(ReadPointerAddress)!=primaryReadAddress)return fail(GPU::Result::Fault);
+            if(privateRoot && !memory.contextSelected(memory.observer,memory.kernelRoot))return fail(GPU::Result::Fault);
+            r.write(SMMUInfo,0);r.write(SMMUInfo+4,0);
             r.write(RestoreAddress,0);r.write(RestoreAddress+4,0);r.write(InterruptMask,savedMask);
             report.phase=PreemptionProbeReport::Restored;return GPU::Result::Success;
         }

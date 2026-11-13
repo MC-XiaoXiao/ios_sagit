@@ -60,6 +60,8 @@ class QcomGPU : public IOGPU {
     QcomGPUBuffer *fRing = nullptr, *fFence = nullptr;
     QcomGPUBuffer *fFaultSnapshot = nullptr;
     QcomGPUBuffer *fPreemptionProbe = nullptr;
+    QcomGPUAddressSpace *fPreemptionProbeSpace = nullptr;
+    bool fPreemptionPrivateProbe = false;
     bool fFaultSnapshotAttempted = false;
     IOInterruptEventSource *fInterrupt = nullptr;
     IOTimerEventSource *fTimer = nullptr;

@@ -49,6 +49,7 @@ public:
         QcomGPUAddressSpace *retired=nullptr); // retired is borrowed, never consumed
     bool restoreKernelContext(); // real ME/PFP halt and AXI drain required
     bool kernelContextSelected() const; // read-only check; permits a recorded non-stalled fault
+    bool probeContextSelected(uint64_t ttbr) const; // read-only registered-root observation
     bool retainsMemory(IOMemoryDescriptor *) const;
     bool validateBufferMapping(const QcomGPUBuffer &,IOMemoryDescriptor *,IODMACommand *) const;
     bool armPurgeableUnmap(IOMemoryDescriptor *,IODMACommand *,uint64_t,uint64_t);

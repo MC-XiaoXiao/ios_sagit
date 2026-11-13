@@ -621,6 +621,14 @@ bool QcomGPUMapper::kernelContextSelected() const {
         s.read(s.bank+0x34)==s.contextID && !(s.read(s.bank+0x58)&(1u<<30));
     IOLockUnlock(s.lock);return valid;
 }
+bool QcomGPUMapper::probeContextSelected(uint64_t ttbr) const {
+    if(!fState || !fState->lock)return false;auto &s=*fState;IOLockLock(s.lock);
+    bool registered=ttbr==s.contract.ttbr;
+    for(const auto &root:s.roots)if(root.owner && root.ttbr==ttbr)registered=true;
+    const bool valid=registered && s.ready && !s.fault && s.owner->platformReady() &&
+        s.check()==QcomPower::OK && s.pair(s.bank+0x20)==ttbr && !s.read(s.bank+0x34);
+    IOLockUnlock(s.lock);return valid;
+}
 bool QcomGPUMapper::restoreKernelContext() {
     if(!fState || !fState->lock)return false;auto &s=*fState;IOLockLock(s.lock);
     bool valid=s.ready && !s.fault && s.isolated()==QcomPower::OK && s.check()==QcomPower::OK;
