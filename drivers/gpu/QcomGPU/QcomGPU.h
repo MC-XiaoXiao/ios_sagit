@@ -49,6 +49,7 @@ class QcomGPU : public IOGPU {
         void publish();
         void acquire();
         void delay(unsigned);
+        uint64_t nanoseconds();
     } fRegisters;
     Adreno::Engine<Registers> fEngine{fRegisters};
     IOMapper *fMapper = nullptr;
@@ -58,6 +59,7 @@ class QcomGPU : public IOGPU {
     IOMemoryMap *fRegisterMap = nullptr;
     QcomGPUBuffer *fRing = nullptr, *fFence = nullptr;
     QcomGPUBuffer *fFaultSnapshot = nullptr;
+    QcomGPUBuffer *fPreemptionProbe = nullptr;
     bool fFaultSnapshotAttempted = false;
     IOInterruptEventSource *fInterrupt = nullptr;
     IOTimerEventSource *fTimer = nullptr;

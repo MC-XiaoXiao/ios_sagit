@@ -32,6 +32,7 @@ void QcomGPU::Registers::write(uint32_t offset, uint32_t value) {
 void QcomGPU::Registers::publish() { __asm__ volatile("dsb oshst" ::: "memory"); }
 void QcomGPU::Registers::acquire() { __asm__ volatile("dmb oshld" ::: "memory"); }
 void QcomGPU::Registers::delay(unsigned us) { IODelay(us); }
+uint64_t QcomGPU::Registers::nanoseconds() {uint64_t ns=0;absolutetime_to_nanoseconds(mach_absolute_time(),&ns);return ns;}
 bool QcomGPU::powerReady() const {return fPlatform && fPlatform->healthy();}
 bool QcomGPU::platformReady() const {
     static unsigned measured=0;
@@ -122,6 +123,24 @@ IOReturn QcomGPU::startEngineAction(OSObject *object,void *handoff,void *,void *
         gpu->setProperty("GPUHardwareEventProbePassed",status==GPU::Result::Success);
         kprintf("QcomGPU: hardware event probe result=%u phase=%u blocked=%u sequence=%u\n",
             unsigned(status),report.phase,report.blockedChecks,report.sequence);
+        if(status!=GPU::Result::Success) {
+            if(!gpu->fEngine.stop())gpu->quarantineHardware();
+            return kIOReturnIOError;
+        }
+    }
+    if(gpu->fPreemptionProbe) {
+        Adreno::PreemptionProbeReport report;
+        const Adreno::PreemptionProbeMemory memory{static_cast<UInt32 *>(gpu->fPreemptionProbe->bytes()),
+            gpu->fPreemptionProbe->address,UInt32(gpu->fPreemptionProbe->length)};
+        status=(!mapper || !mapper->healthy() || !mapper->kernelContextSelected())?GPU::Result::Offline:gpu->fEngine.probePreemption(memory,report);
+        if(status==GPU::Result::Success && (!mapper->healthy() || !mapper->kernelContextSelected()))status=GPU::Result::Fault;
+        gpu->setProperty("GPUPreemptionProbeResult",uint64_t(status),32);
+        gpu->setProperty("GPUPreemptionProbePhase",report.phase,32);
+        gpu->setProperty("GPUPreemptionProbeSwitches",report.switches,32);
+        gpu->setProperty("GPUPreemptionProbePrimaryPending",report.primaryPending,32);
+        gpu->setProperty("GPUPreemptionProbeReportV1",&report,sizeof(report));
+        kprintf("QcomGPU: kernel-only preemption probe result=%u phase=%u switches=%u primary-pending=%u marker=%u/%u sequence=%u private-root=0 native-scheduling=0 polled-real-sw-irq=1\n",
+            unsigned(status),report.phase,report.switches,report.primaryPending,report.primaryMarker,report.secondaryMarker,report.sequence);
         if(status!=GPU::Result::Success) {
             if(!gpu->fEngine.stop())gpu->quarantineHardware();
             return kIOReturnIOError;
@@ -641,6 +660,14 @@ IOReturn QcomGPU::configureHardware(IOService *provider)
     fRing = QcomGPUBuffer::allocate(Adreno::RingDwords * 4, fMapper);
     fFence = QcomGPUBuffer::allocate(GPU::PageBytes, fMapper);
     if (!fRing || !fFence) return kIOReturnIOError;
+    UInt32 preemptionProbe=0;PE_parse_boot_argn("gpu-preemption-probe",&preemptionProbe,sizeof(preemptionProbe));
+    setProperty("GPUPreemptionProbeEnabled",preemptionProbe==1);
+    if(preemptionProbe==1) {
+        // Kernel-root-only startup proof. No probe resource is added to a
+        // native job namespace. Keep it until the ordinary CP/AXI stop proof.
+        fPreemptionProbe=QcomGPUBuffer::allocate(Adreno::PreemptionProbe::Bytes,fMapper);
+        if(!fPreemptionProbe)return kIOReturnIOError; // Late bootstrap owns mappings; do not retry allocation over them
+    }
     UInt32 snapshot=0;PE_parse_boot_argn("gpu-fault-snapshot",&snapshot,sizeof(snapshot));
     if(snapshot) {
         // Allocate while the mapper is healthy. This kernel-only backing is
@@ -1215,6 +1242,7 @@ void QcomGPU::releaseHardware()
     if (fInterruptAdded) { fLoop->removeEventSource(fInterrupt); fInterruptAdded = false; }
     OSSafeReleaseNULL(fTimer); OSSafeReleaseNULL(fInterrupt);
     OSSafeReleaseNULL(fRing); OSSafeReleaseNULL(fFence); OSSafeReleaseNULL(fFaultSnapshot);
+    OSSafeReleaseNULL(fPreemptionProbe);
     OSSafeReleaseNULL(fOperationActivity);
     OSSafeReleaseNULL(fJobHistory);
     OSSafeReleaseNULL(fMetalTiming);

@@ -283,6 +283,8 @@ struct EventProbeReport {
     enum Phase : uint32_t {Preflight,Posted,Entered,Blocked,Released,Completed};
     uint32_t phase=Preflight,blockedChecks=0,sequence=0;
 };
+struct PreemptionProbeMemory;
+struct PreemptionProbeReport;
 template <class Registers> class Engine {
     Registers &r;
     volatile uint32_t *ring = nullptr, *fence = nullptr;
@@ -340,6 +342,7 @@ public:
         return ready() && token.epoch && token.epoch==executionEpoch && token.sequence &&
             token.sequence<=issued && token.slot<ExecutionSlots && executions[token.slot].sequence==token.sequence;
     }
+    GPU::Result probePreemption(const PreemptionProbeMemory &,PreemptionProbeReport &);
     // Optional startup proof, under the GPU gate and kernel page table. All
     // cells stay in the CPU-NC kernel fence page, which no user job maps.
     // This proves the CP primitive only; it does not enable native events.
@@ -628,3 +631,5 @@ public:
     }
 };
 }
+
+#include "AdrenoPreemptionProbe.h"
