@@ -212,7 +212,7 @@ def main():
     elif args.command == 'build-display-client':
         _component_clients.build_iokit_client('displayctl', ['displayctl/displayctl.mm'],
             extra_exports=['IORegistryEntryGetRegistryEntryID', 'IORegistryEntryCreateCFProperty', 'IORegistryEntrySetCFProperties'],
-            headers=['include/IOKitUser.h'], frameworks=['Foundation', 'QuartzCore', 'CoreGraphics', 'ImageIO', 'IOSurface', 'Metal'],
+            headers=['include/IOKitUser.h', 'displayctl/NativeDesktopFlow.h'], frameworks=['Foundation', 'QuartzCore', 'CoreGraphics', 'ImageIO', 'IOSurface', 'Metal'],
             entitlements={'com.apple.QuartzCore.displayable-context': True,
                           'com.apple.QuartzCore.secure-mode': True,
                           'com.apple.QuartzCore.display-state': True,
@@ -221,7 +221,7 @@ def main():
             signing_identifier='org.darwin.development.displayctl')
         _component_clients.build_iokit_client('displayctl', ['displayctl/displayctl.mm'],
             extra_exports=['IORegistryEntryGetRegistryEntryID', 'IORegistryEntryCreateCFProperty', 'IORegistryEntrySetCFProperties'],
-            headers=['include/IOKitUser.h'], frameworks=['Foundation', 'QuartzCore', 'CoreGraphics', 'ImageIO', 'IOSurface', 'Metal'], adhoc_sign=True, loadable=True)
+            headers=['include/IOKitUser.h', 'displayctl/NativeDesktopFlow.h'], frameworks=['Foundation', 'QuartzCore', 'CoreGraphics', 'ImageIO', 'IOSurface', 'Metal'], adhoc_sign=True, loadable=True)
     elif args.command == 'build-wallpaper-client':
         _component_clients.build_iokit_client('wallpaperctl', ['wallpaperctl/wallpaperctl.mm'],
             frameworks=['Foundation', 'UIKit'], adhoc_sign=True)

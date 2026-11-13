@@ -17,6 +17,7 @@
 #include <DisplayLeaseHistory.h>
 #include <DisplayTimeline.h>
 #include <DisplayBacklight.h>
+#include "NativeDesktopFlow.h"
 #include <algorithm>
 #include <vector>
 #include <objc/message.h>
@@ -2463,23 +2464,28 @@ public:
     }
 };
 static int enterDesktop() {
-    SetupInput input;if(!input.open())return 1;
-    // One Home wakes a locked display; a later Home opens the passcode-free
-    // lock screen. Give SpringBoard time to finish each transition.
-    for(unsigned attempt=0;attempt<2;++attempt) {
-        if(!input.pulse(true,attempt,"desktop-home"))return 1;
-        usleep(2000000);
+    SetupInput input;bool opened=false;
+    const bool ready=NativeDesktopFlow::enter([&](unsigned issued,unsigned probe) {
         uint8_t locked=0xff,passcode=0xff;
         kern_return_t status=springBoardScreenLock(locked,passcode);
         uint32_t reply[272]{};
         kern_return_t front=springBoardQuerySymbol("SBFrontmostApplicationDisplayIdentifier",0x1a200)?
             springBoardQuery(501,"com.apple.springboard.backgroundappservices",200004,reply):KERN_NOT_SUPPORTED;
-        const bool desktop=!front && reply[10]<=1 && reply[1]==44+((reply[10]+3)&~3u) && !reinterpret_cast<const char *>(reply+11)[0];
-        printf("UI_DESKTOP attempt=%u lock_result=0x%x locked=%u passcode=%u front_result=0x%x home=%u\n",attempt,status,locked,passcode,front,desktop);
-        if(status || passcode || front)return 1;
-        if(!locked && desktop)return 0;
-    }
-    return 1;
+        const auto *identifier=reinterpret_cast<const char *>(reply+11);
+        const bool validFront=!front && reply[10]<=1024 && reply[1]==44+((reply[10]+3)&~3u) &&
+            (!reply[10] || !identifier[reply[10]-1]);
+        const bool desktop=validFront && reply[10]<=1 && !identifier[0];
+        printf("UI_DESKTOP_QUERY pulses=%u probe=%u lock_result=0x%x locked=%u passcode=%u front_result=0x%x front_valid=%u home=%u\n",
+            issued,probe,status,locked,passcode,front,validFront,desktop);
+        using State=NativeDesktopFlow::State;
+        if(status || locked>1 || passcode>1 || !validFront)return State::Unavailable;
+        if(locked && passcode)return State::Passcode;
+        return locked?State::Locked:desktop?State::Desktop:State::Application;
+    },[&](unsigned issued) {
+        if(!opened){opened=input.open();if(!opened)return false;}
+        return input.pulse(true,issued,"desktop-home");
+    },[](bool transition){usleep(transition?2000000:100000);});
+    return ready?0:1;
 }
 static void setupInputState(unsigned cycle,const char *phase) {
     uint8_t locked=0xff,passcode=0xff;
