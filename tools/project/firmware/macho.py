@@ -28,6 +28,8 @@ NATIVE_TOOL_ENTITLEMENTS = {
         'com.apple.hid.system.user-access-service',
     }),
     'org.darwin.development.displayctl': frozenset({
+        # Normal SpringBoard launch service used by launch-app diagnostics.
+        'com.apple.springboard.launchapplications',
         'com.apple.QuartzCore.displayable-context',
         'com.apple.QuartzCore.secure-mode',
         'com.apple.QuartzCore.display-state',

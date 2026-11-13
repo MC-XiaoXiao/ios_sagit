@@ -2327,6 +2327,32 @@ static kern_return_t springBoardScreenLock(uint8_t &locked,uint8_t &passcode,uid
     }
     return status;
 }
+static int launchApplication(const char *identifier) {
+    if(geteuid() || !identifier || !*identifier || strlen(identifier)>255)return 2;
+    for(const char *p=identifier;*p;++p)
+        if(!((*p>='a' && *p<='z') || (*p>='A' && *p<='Z') || (*p>='0' && *p<='9') || *p=='.' || *p=='-' || *p=='_'))return 2;
+    // 22H374's two-argument wrapper at image offset0xb1b8 forwards identifier and suspended
+    // into the native five-argument launch path, with URL/options all nil.
+    // That path waits for the original FrontBoard result (bounded to10s),
+    // returning11 on timeout. An acknowledgement is not a displayed frame.
+    auto launch=reinterpret_cast<int (*)(CFStringRef,bool)>(springBoardQuerySymbol("SBSLaunchApplicationWithIdentifier",0xb1b8));
+    if(!launch){puts("UI_LAUNCH native_image_or_ABI_unavailable=1 requested=0");return 1;}
+    uint8_t locked=0xff,passcode=0xff;kern_return_t state=KERN_FAILURE;
+    for(unsigned probe=0;probe<10;++probe) {
+        state=springBoardScreenLock(locked,passcode);
+        printf("UI_LAUNCH_QUERY probe=%u result=0x%x locked=%u passcode=%u\n",probe,state,locked,passcode);
+        if(!state && locked<=1 && passcode<=1)break;
+        if(probe<9)usleep(100000);
+    }
+    if(state || locked || passcode>1){puts("UI_LAUNCH locked_or_unknown=1 requested=0");return 1;}
+    const uint64_t begin=mach_absolute_time();
+    const int status=launch((__bridge CFStringRef)[NSString stringWithUTF8String:identifier],false);
+    printf("UI_LAUNCH identifier=%s result=%d requested=1 accepted=%u suspended=0 begin=%llu end=%llu frontmost_verified=0 display_completed=0\n",
+        identifier,status,status==0,begin,mach_absolute_time());
+    // Never retry a launch. Observe frontmost/content/display separately,
+    // including a later result after the original wrapper timed out.
+    return status?1:0;
+}
 static int uiSceneState;
 static int uiSceneResult=1;
 static void *uiSceneWorker(void *) {
@@ -2597,11 +2623,12 @@ static int setupCycles(unsigned count,const char *prefix) {
     }
     printf("SETUP_CYCLES_END count=%u absolute=%llu\n",count,mach_absolute_time());return 0;
 }
-static const char displayUsage[] = "displayctl scanout-arm | scanout-export [GENERATION OFFSET BYTES] | timeline-binary | timeline | sample-display-state SECONDS | hold-display-on SECONDS | lease-history | frame-stats [raw] | wake-ui | display-on | display-off | backlight | brightness 0..4095 | native-brightness [NITS] | brightness-path | edr-state | gpu-state | setup-cycles COUNT driver [setup-NAME] | setup-button home|power | logical-image /private/var/tmp/setup-NAME.png | scanout-image /private/var/tmp/setup-NAME.png | diagnostic-file /private/var/tmp/setup-NAME.txt | diagnostic-image /private/var/tmp/setup-NAME.png | scanout|validate-scanout|validate-window|validate-retirement /private/var/tmp/PREFIX | stacks-pid PID | scanout-live | scanout-samples COUNT INTERVAL_MS | native-exception-window | registry | framebuffer | swap-test | swap-gpu | displays | displays-system | display-link | progress-ui | layer-test | layer-animation | identity | display-identities | display-apis | render-info | display-state | prepare-executable | bootstrap | screen-info | device-identity | invalidate-device-identity-cache | ui-scene | enter-desktop | keybag-state | invalidate-gestalt-cache | tasks | stacks | stacks-all | jobs | containers | initialize-persona | reboot\n";
+static const char displayUsage[] = "displayctl launch-app BUNDLE_ID | scanout-arm | scanout-export [GENERATION OFFSET BYTES] | timeline-binary | timeline | sample-display-state SECONDS | hold-display-on SECONDS | lease-history | frame-stats [raw] | wake-ui | display-on | display-off | backlight | brightness 0..4095 | native-brightness [NITS] | brightness-path | edr-state | gpu-state | setup-cycles COUNT driver [setup-NAME] | setup-button home|power | logical-image /private/var/tmp/setup-NAME.png | scanout-image /private/var/tmp/setup-NAME.png | diagnostic-file /private/var/tmp/setup-NAME.txt | diagnostic-image /private/var/tmp/setup-NAME.png | scanout|validate-scanout|validate-window|validate-retirement /private/var/tmp/PREFIX | stacks-pid PID | scanout-live | scanout-samples COUNT INTERVAL_MS | native-exception-window | registry | framebuffer | swap-test | swap-gpu | displays | displays-system | display-link | progress-ui | layer-test | layer-animation | identity | display-identities | display-apis | render-info | display-state | prepare-executable | bootstrap | screen-info | device-identity | invalidate-device-identity-cache | ui-scene | enter-desktop | keybag-state | invalidate-gestalt-cache | tasks | stacks | stacks-all | jobs | containers | initialize-persona | reboot\n";
 
 int main(int argc, char **argv) {
     setbuf(stdout, nullptr);
     @autoreleasepool {
+        if(argc==3 && !strcmp(argv[1],"launch-app"))return launchApplication(argv[2]);
         if(argc==2 && !strcmp(argv[1],"scanout-arm"))return armScanoutCapture();
         if(argc==2 && !strcmp(argv[1],"scanout-export"))return exportCachedScanout();
         if(argc==5 && !strcmp(argv[1],"scanout-export")) {

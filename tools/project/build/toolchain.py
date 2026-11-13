@@ -214,6 +214,7 @@ def main():
             extra_exports=['IORegistryEntryGetRegistryEntryID', 'IORegistryEntryCreateCFProperty', 'IORegistryEntrySetCFProperties'],
             headers=['include/IOKitUser.h', 'displayctl/NativeDesktopFlow.h', 'displayctl/ScanoutExport.h'], frameworks=['Foundation', 'QuartzCore', 'CoreGraphics', 'ImageIO', 'IOSurface', 'Metal'],
             entitlements={'com.apple.QuartzCore.displayable-context': True,
+                          'com.apple.springboard.launchapplications': True,
                           'com.apple.QuartzCore.secure-mode': True,
                           'com.apple.QuartzCore.display-state': True,
                           'com.apple.QuartzCore.global-capture': True,
