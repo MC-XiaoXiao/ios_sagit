@@ -109,6 +109,10 @@ template<class Registers> GPU::Result Engine<Registers>::probePreemption(
     uint32_t prefixWords[32]{};Encoder prime(prefixWords,32);
     if(prefix(prime,memory.address+Record0,true)!=GPU::Result::Success)return GPU::Result::Invalid;
     if(((read-write-1)&(RingDwords-1))<prime.size()+5+Writes*4+16)return GPU::Result::Busy;
+    // CP_SW must be enabled to observe its completion status on A540. The
+    // startup caller still owns the CPU interrupt source; poll and clear each
+    // real switch here, then restore the original mask before client admission.
+    r.write(InterruptMask,savedMask|SwitchIRQ);
     // Prove the outgoing save address is installed before requesting a switch.
     report.phase=PreemptionProbeReport::Priming;
     for(unsigned i=0;i<prime.size();++i)put(prefixWords[i]);
