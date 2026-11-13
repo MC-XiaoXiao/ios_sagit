@@ -1013,7 +1013,8 @@ class Direct {
     nir_def *imageCPP(nir_def *format) {
         return nir_bcsel(&b, nir_ieq_imm(&b, format, Shader::R8), u(1),
                          nir_bcsel(&b, nir_ieq_imm(&b, format, Shader::RG8), u(2),
-                                   nir_bcsel(&b, nir_ieq_imm(&b, format, Shader::RGBA16Float), u(8), u(4))));
+                                   nir_bcsel(&b, nir_ior(&b, nir_ieq_imm(&b, format, Shader::RGBA16Float),
+                                                       nir_ieq_imm(&b, format, Shader::RG32Float)), u(8), u(4))));
     }
     nir_def *srgb(nir_def *value, bool encode) {
         auto rgb = nir_channels(&b, value, 7);
@@ -1032,6 +1033,22 @@ class Direct {
                             nir_def *face, nir_def *writeValue, nir_def *tileSample=nullptr) {
         auto info = imageInfo(binding), size = imageSize(info, lod),
              format = nir_iand_imm(&b, c(info, 3), 255);
+        auto cpp = imageCPP(format), alignment = nir_imul_imm(&b, cpp, 64),
+             alignMask = nir_ineg(&b, alignment), raw = nir_ieq_imm(&b, format, Shader::RG32Float);
+        auto float8 = nir_ieq_imm(&b, cpp, 8), single = nir_ieq_imm(&b, cpp, 1),
+             dual = nir_ieq_imm(&b, cpp, 2), word = nir_ieq_imm(&b, cpp, 4);
+        auto isSRGB = nir_ior(&b, nir_ieq_imm(&b, format, Shader::RGBA8SRGB), nir_ieq_imm(&b, format, Shader::BGRA8SRGB));
+        auto isBGRA = nir_ior(&b, nir_ieq_imm(&b, format, Shader::BGRA8), nir_ieq_imm(&b, format, Shader::BGRA8SRGB));
+        // Uniform-only arithmetic can be shared across texel reads. Keep the
+        // mip loop and every SSBO access inside the coordinate/LOD guard.
+        auto pitchFor = [&](nir_def *level) {
+            return nir_iand(&b,
+                            nir_iadd(&b, nir_umax(&b, nir_ushr(&b, c(info, 2), level), u(1)),
+                                     nir_iadd_imm(&b, alignment, -1)),
+                            alignMask);
+        };
+        auto levels = nir_iand_imm(&b, nir_ushr_imm(&b, c(info, 3), 8), 255);
+        auto pitch = nir_bcsel(&b, nir_ult(&b, u(1), levels), pitchFor(lod), c(info, 2));
         auto valid = nir_iand(&b, nir_ult(&b, c(coord, 0), c(size, 0)), nir_ult(&b, c(coord, 1), c(size, 1)));
         nir_def *sampleCount=tileSample?nir_ishl(&b,u(1),nir_iand_imm(&b,nir_ushr_imm(&b,c(info,3),28),3)):u(1);
         if(tileSample)valid=nir_iand(&b,valid,nir_ult(&b,tileSample,sampleCount));
@@ -1087,14 +1104,6 @@ class Direct {
             b.impl, binding.unsignedInteger ? glsl_uvec4_type() : glsl_vec4_type(), "image_result");
         nir_store_var(&b, result, imageZero(format, binding.unsignedInteger), 15);
         nir_push_if(&b, valid);
-        auto cpp = imageCPP(format), alignment = nir_imul_imm(&b, cpp, 64),
-             alignMask = nir_ineg(&b, alignment);
-        auto pitchFor = [&](nir_def *level) {
-            return nir_iand(&b,
-                            nir_iadd(&b, nir_umax(&b, nir_ushr(&b, c(info, 2), level), u(1)),
-                                     nir_iadd_imm(&b, alignment, -1)),
-                            alignMask);
-        };
         auto sliceFor=[&](nir_def *level) {
             auto natural=nir_iand_imm(&b,nir_iadd_imm(&b,nir_imul(&b,pitchFor(level),nir_umax(&b,nir_ushr(&b,c(info,1),level),u(1))),4095),~4095u);
             return nir_bcsel(&b,nir_ieq_imm(&b,level,0),stride,nir_umax(&b,natural,minimum));
@@ -1113,8 +1122,6 @@ class Direct {
         nir_store_var(&b, offset, nir_iadd(&b, nir_load_var(&b, offset), bytes), 1);
         nir_store_var(&b, level, nir_iadd_imm(&b, current, 1), 1);
         nir_pop_loop(&b, nullptr);
-        auto levels = nir_iand_imm(&b, nir_ushr_imm(&b, c(info, 3), 8), 255);
-        auto pitch = nir_bcsel(&b, nir_ult(&b, u(1), levels), pitchFor(lod), c(info, 2));
         auto address =
             nir_iadd(&b, nir_load_var(&b, offset),
                      nir_iadd(&b, nir_imul(&b, c(coord, 1), pitch),
@@ -1139,17 +1146,18 @@ class Direct {
             else
                 nir_store_var(&b, result, nir_vec4(&b, load(0), u(0), u(0), u(1)), 15);
         } else {
-            nir_push_if(&b, nir_ieq_imm(&b, format, Shader::RGBA16Float));
+            nir_push_if(&b, float8);
             if (writeValue) {
-                store(nir_pack_half_2x16(&b, nir_channels(&b, writeValue, 3)), 0);
-                store(nir_pack_half_2x16(&b, nir_channels(&b, writeValue, 12)), 4);
+                store(nir_bcsel(&b, raw, c(writeValue, 0), nir_pack_half_2x16(&b, nir_channels(&b, writeValue, 3))), 0);
+                store(nir_bcsel(&b, raw, c(writeValue, 1), nir_pack_half_2x16(&b, nir_channels(&b, writeValue, 12))), 4);
             } else {
-                auto lo = nir_unpack_half_2x16(&b, load(0)), hi = nir_unpack_half_2x16(&b, load(4));
-                nir_store_var(&b, result, nir_vec4(&b, c(lo, 0), c(lo, 1), c(hi, 0), c(hi, 1)), 15);
+                auto lo = load(0), hi = load(4);
+                auto halfLo = nir_unpack_half_2x16(&b, lo), halfHi = nir_unpack_half_2x16(&b, hi);
+                nir_store_var(&b, result,
+                              nir_bcsel(&b, raw, nir_vec4(&b, lo, hi, nir_imm_float(&b, 0), nir_imm_float(&b, 1)),
+                                        nir_vec4(&b, c(halfLo, 0), c(halfLo, 1), c(halfHi, 0), c(halfHi, 1))), 15);
             }
             nir_push_else(&b, nullptr);
-            auto isSRGB = nir_ior(&b, nir_ieq_imm(&b, format, 5), nir_ieq_imm(&b, format, 6));
-            auto isBGRA = nir_ior(&b, nir_ieq_imm(&b, format, 2), nir_ieq_imm(&b, format, 6));
             if (writeValue) {
                 auto value = nir_fsat(&b, nir_bcsel(&b, nir_fneu(&b, writeValue, writeValue),
                                                     nir_imm_float(&b, 0), writeValue));
@@ -1157,10 +1165,10 @@ class Direct {
                 unsigned bgra[] = {2, 1, 0, 3};
                 value = nir_bcsel(&b, isBGRA, nir_swizzle(&b, value, bgra, 4), value);
                 auto encoded = nir_pack_unorm_4x8(&b, value);
-                nir_push_if(&b, nir_ieq_imm(&b, cpp, 4));
+                nir_push_if(&b, word);
                 store(encoded, 0);
                 nir_push_else(&b, nullptr);
-                auto mask = nir_ishl(&b, nir_bcsel(&b, nir_ieq_imm(&b, cpp, 1), u(255), u(65535)), shift);
+                auto mask = nir_ishl(&b, nir_bcsel(&b, single, u(255), u(65535)), shift);
                 auto expected = nir_local_variable_create(b.impl, glsl_uint_type(), "packed_expected");
                 nir_store_var(&b, expected, u(0), 1);
                 nir_push_loop(&b);
@@ -1179,12 +1187,12 @@ class Direct {
                 nir_pop_if(&b, nullptr);
             } else {
                 auto value = nir_unpack_unorm_4x8(&b, nir_ushr(&b, load(0), shift));
-                value = nir_bcsel(&b, nir_ieq_imm(&b, cpp, 1),
+                value = nir_bcsel(&b, single,
                                   nir_vec4(&b, c(value, 0), nir_imm_float(&b, 0), nir_imm_float(&b, 0),
                                            nir_imm_float(&b, 1)),
                                   value);
                 value = nir_bcsel(
-                    &b, nir_ieq_imm(&b, cpp, 2),
+                    &b, dual,
                     nir_vec4(&b, c(value, 0), c(value, 1), nir_imm_float(&b, 0), nir_imm_float(&b, 1)),
                     value);
                 value = nir_bcsel(&b, isSRGB, srgb(value, false), value);
