@@ -74,7 +74,15 @@ template<class Registers> class PriorityEngine {
         for(unsigned i=0;i<PriorityRings::Count;++i)if(token.owner==&channels[i].engine)return i;
         return PriorityRings::Count;
     }
-    GPU::Result failed(bool timeout=false) {broken=true;if(timeout)++timeouts;return timeout?GPU::Result::Timeout:GPU::Result::Fault;}
+    GPU::Result failed(unsigned code,const uint32_t (&values)[8]={},bool timeout=false) {
+        // Capture the rejected comparison before halt/reset destroys its inputs.
+        // Code: low byte=check, then outgoing/incoming ring and pending flag.
+        if(!failureCode) {
+            failureCode=code|(current<<8)|(target<<16)|(uint32_t(pending)<<24);
+            for(unsigned i=0;i<8;++i)failureValues[i]=values[i];
+        }
+        broken=true;if(timeout)++timeouts;return timeout?GPU::Result::Timeout:GPU::Result::Fault;
+    }
     bool intact(bool guardPages=true) {
         using namespace PriorityRings;
         for(unsigned i=0;i<Count;++i) {
@@ -100,24 +108,31 @@ template<class Registers> class PriorityEngine {
         // between, keep checking headers and the per-job root-store guards;
         // private jobs never map the guard pages. Avoid 32KiB of NC reads on
         // every ordinary submission/completion poll.
-        if((irq&ErrorIRQs) || (r.read(CPInterruptStatus)&0x3f) || !intact(irq&SwitchIRQ))return failed();
+        const auto cpError=r.read(CPInterruptStatus);
+        if((irq&ErrorIRQs) || (cpError&0x3f))return failed(1,{irq,cpError});
+        if(!intact(irq&SwitchIRQ))return failed(2);
         if(irq&SwitchIRQ) {
-            if(!pending || r.read(ContextSwitch) || pair(RBBase)!=base(target) || r.read(RBControl)!=RingControl)return failed();
+            const auto control=r.read(ContextSwitch),rbControl=r.read(RBControl);const auto rbBase=pair(RBBase),expectedBase=base(target);
+            if(!pending || control || rbBase!=expectedBase || rbControl!=RingControl)
+                return failed(3,{uint32_t(pending),control,uint32_t(rbBase),uint32_t(rbBase>>32),uint32_t(expectedBase),uint32_t(expectedBase>>32),rbControl,RingControl});
             // Only the real completion IRQ transfers MMIO ownership. New posts
             // during the switch remained software cursors, as in KGSL's WPTR
             // update after preemption. Never write the outgoing hardware ring.
             const auto &incoming=record(target);const auto restoredRead=r.read(RBRead);
-            if(r.read(RBWrite)!=incoming.write || pair(ReadPointerAddress)!=incoming.readAddress ||
+            const auto restoredWrite=r.read(RBWrite);const auto readAddress=pair(ReadPointerAddress);
+            if(restoredWrite!=incoming.write || readAddress!=incoming.readAddress ||
                 restoredRead>=RingDwords || ((restoredRead-incoming.read)&(RingDwords-1))>
-                ((incoming.write-incoming.read)&(RingDwords-1)))return failed();
+                ((incoming.write-incoming.read)&(RingDwords-1)))
+                return failed(4,{restoredWrite,incoming.write,restoredRead,incoming.read,uint32_t(readAddress),uint32_t(readAddress>>32),uint32_t(incoming.readAddress),uint32_t(incoming.readAddress>>32)});
             const auto &saved=record(current);
             if(saved.write!=outgoingWrite || ((saved.read-heldRead[current])&(RingDwords-1))>
-                ((outgoingWrite-heldRead[current])&(RingDwords-1)))return failed();
+                ((outgoingWrite-heldRead[current])&(RingDwords-1)))
+                return failed(5,{saved.read,heldRead[current],saved.write,outgoingWrite,desired[current],incoming.write,restoredRead,irq});
             r.write(InterruptClear,SwitchIRQ);current=target;pending=false;++switches;
             r.write(RBWrite,desired[current]);
         }
         if(pending) {
-            const auto now=r.nanoseconds();if(now<requestedAt || now-requestedAt>=TimeoutNS)return failed(true);
+            const auto now=r.nanoseconds();if(now<requestedAt || now-requestedAt>=TimeoutNS)return failed(6,{uint32_t(requestedAt),uint32_t(requestedAt>>32),uint32_t(now),uint32_t(now>>32)},true);
         }
         return GPU::Result::Success;
     }
@@ -127,17 +142,17 @@ template<class Registers> class PriorityEngine {
         unsigned next=PriorityRings::Count;
         for(unsigned i=0;i<PriorityRings::Count;++i) {
             const auto readPointer=i==current?r.read(RBRead):record(i).read;
-            if(readPointer>=RingDwords)return failed();
+            if(readPointer>=RingDwords)return failed(7,{i,readPointer});
             heldRead[i]=readPointer;
             if(next==PriorityRings::Count && readPointer!=desired[i])next=i;
         }
         if(next==PriorityRings::Count || next==current)return GPU::Result::Success;
-        if(!intact())return failed();
-        if(r.read(ContextSwitch) || (r.read(InterruptStatus)&SwitchIRQ))return failed();
+        if(!intact())return failed(2);
+        if(r.read(ContextSwitch) || (r.read(InterruptStatus)&SwitchIRQ))return failed(8);
         const auto *root=arena+PriorityRings::cursor(next)/4;
         const uint64_t ttbr=root[0]|(uint64_t(root[1])<<32);
         const PageTableContext context{ttbr,kernelRoot};
-        if((ttbr!=kernelRoot && !context.valid()) || root[2] || root[3]!=PriorityRings::Guard)return failed();
+        if((ttbr!=kernelRoot && !context.valid()) || root[2] || root[3]!=PriorityRings::Guard)return failed(9,{next,root[0],root[1],root[2],root[3]});
         auto *mmu=arena+PriorityRings::MMU/4;
         mmu[2]=uint32_t(ttbr);mmu[3]=uint32_t(ttbr>>32);mmu[5]=root[2];
         record(next).write=desired[next];r.publish();
@@ -148,6 +163,7 @@ template<class Registers> class PriorityEngine {
     }
 public:
     uint64_t requests=0,switches=0,timeouts=0;
+    uint32_t failureCode=0,failureValues[8]{};
     explicit PriorityEngine(Registers &registers):r(registers){}
     PriorityEngine(const PriorityEngine &)=delete;PriorityEngine &operator=(const PriorityEngine &)=delete;
     bool ready() const{return !broken && channels[0].engine.ready();}
@@ -170,6 +186,7 @@ public:
     bool executionDone(const ExecutionToken &t) const{const auto i=owner(t);return executionSubmitted(t) && t.sequence<=lastCompleted(i);}
     GPU::Result start(const PlatformContract &p,volatile uint32_t *ring,uint64_t ringVA,volatile uint32_t *fence,uint64_t fenceVA,EngineStartOptions o={}) {
         if(configured)return GPU::Result::Invalid;broken=false;current=target=0;pending=false;primaryVA=ringVA;
+        failureCode=0;for(auto &value:failureValues)value=0;
         return channels[0].engine.start(p,ring,ringVA,fence,fenceVA,o);
     }
     GPU::Result enable(uint32_t *cpu,uint64_t address,uint64_t root) {
@@ -191,14 +208,14 @@ public:
         configured=true;
         for(unsigned i=1;i<Count;++i) {
             const auto attached=channels[i].engine.attachParked(arena+ring(i)/4,address+ring(i),arena+fence(i)/4,address+fence(i));
-            if(attached!=GPU::Result::Success)return failed();
-            if(channels[i].engine.armPreemption(address+PriorityRings::record(i),address+PriorityRings::cursor(i))!=GPU::Result::Success)return failed();
+            if(attached!=GPU::Result::Success)return failed(10,{i,uint32_t(attached)});
+            if(channels[i].engine.armPreemption(address+PriorityRings::record(i),address+PriorityRings::cursor(i))!=GPU::Result::Success)return failed(10,{i});
         }
         r.publish();r.write(PreemptionProbe::SMMUInfo,uint32_t(address+MMU));r.write(PreemptionProbe::SMMUInfo+4,uint32_t((address+MMU)>>32));
         const auto primed=channels[0].engine.armPreemption(address+PriorityRings::record(0),address+PriorityRings::cursor(0),true);
         if(primed!=GPU::Result::Success){broken=true;return primed;}
         r.write(InterruptMask,r.read(InterruptMask)|PreemptionProbe::SwitchIRQ);
-        return intact()?GPU::Result::Success:failed();
+        return intact()?GPU::Result::Success:failed(2);
     }
     GPU::Result kick(){if(!ready())return GPU::Result::Offline;const auto status=switchesPoll();return status==GPU::Result::Success?schedule():status;}
     GPU::Result poll(uint32_t &done) {

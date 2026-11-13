@@ -1466,6 +1466,10 @@ void QcomGPU::faultHardware(bool recoverable)
             recoverable,fJobCount,fActiveJob,status,irq,cp,read,write);
         setProperty("GPUFaultStatus",status,32);setProperty("GPUFaultIRQs",irq,32);
         setProperty("GPUFaultCPError",cp,32);setProperty("GPUFaultRptr",read,32);setProperty("GPUFaultWptr",write,32);
+        if(fEngine.failureCode) {
+            setProperty("GPUFaultPriorityRingCode",fEngine.failureCode,32);
+            setProperty("GPUFaultPriorityRingValues",fEngine.failureValues,sizeof(fEngine.failureValues));
+        }
         // SP/HLSQ context state is behind the HLSQ debug aperture. It is
         // not nominal CPU MMIO on this platform; keep direct reads limited
         // to the RBBM/CP registers above.
