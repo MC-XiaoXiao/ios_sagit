@@ -188,7 +188,9 @@ bool textureDescriptor(MTLTextureDescriptor *d) {
         d.width<=GPU::Surface::MaxDimension && d.height<=GPU::Surface::MaxDimension &&
         (d.textureType==MTLTextureType3D?(d.depth && d.depth<=2048 && colorFormat(d.pixelFormat) && !GPU::Shader::compressedFormat(nativeColorFormat(d.pixelFormat))):d.depth==1) && d.mipmapLevelCount && d.mipmapLevelCount<=GPU::Shader::mipLevelCount(uint32_t(d.width>d.depth?d.width:d.depth),uint32_t(d.height)) &&
         d.arrayLength && d.arrayLength<=2048 && (arrayTextureType(d.textureType) || d.arrayLength==1) && (!cubeTextureType(d.textureType) || d.width==d.height) &&
-        ((multisampleTextureType(d.textureType) && (d.sampleCount==2 || d.sampleCount==4) && d.mipmapLevelCount==1 && d.storageMode==MTLStorageModePrivate && !(d.usage&MTLTextureUsageShaderWrite)) ||
+        ((multisampleTextureType(d.textureType) && (d.sampleCount==2 || d.sampleCount==4) && d.mipmapLevelCount==1 &&
+            (d.storageMode==MTLStorageModePrivate || (d.storageMode==MTLStorageModeMemoryless && d.textureType==MTLTextureType2DMultisample && (d.usage&MTLTextureUsageRenderTarget))) &&
+            !(d.usage&MTLTextureUsageShaderWrite)) ||
          (!multisampleTextureType(d.textureType) && d.sampleCount==1)) &&
         (colorFormat(d.pixelFormat) || depthFormat(d.pixelFormat) || stencilFormat(d.pixelFormat)) &&
         (!GPU::Shader::unsignedIntegerFormat(nativeColorFormat(d.pixelFormat)) ||
@@ -2832,7 +2834,9 @@ static void reportUnsupportedMetalCall(id object,SEL selector) {
         // A540 emulates transient attachment storage with a private backing
         // per queue. No contents persist across render passes; other queues
         // must use independent bytes because they may execute concurrently.
-        if(d.textureType!=MTLTextureType2D || d.mipmapLevelCount!=1 || d.sampleCount!=1 ||
+        const bool single=d.textureType==MTLTextureType2D && d.sampleCount==1;
+        const bool multisample=d.textureType==MTLTextureType2DMultisample && (d.sampleCount==2 || d.sampleCount==4);
+        if((!single && !multisample) || d.mipmapLevelCount!=1 ||
             (d.usage&MTLTextureUsageShaderWrite) || !(d.usage&MTLTextureUsageRenderTarget))return nil;
         d=[d copy];d.storageMode=MTLStorageModePrivate;
     }
@@ -2847,7 +2851,7 @@ static void reportUnsupportedMetalCall(id object,SEL selector) {
     _bytesPerPixel=color?GPU::Shader::formatBytes(nativeColorFormat(d.pixelFormat)):d.pixelFormat==MTLPixelFormatStencil8?1:4;
     _type=d.textureType;_layers=d.arrayLength;_samples=d.sampleCount;_bytesPerPixel*=_samples;
     const auto nativeFormat=nativeColorFormat(d.pixelFormat);
-    const bool tiled=tiledBacking && nativeFormat==GPU::Shader::RG32Float;
+    const bool tiled=tiledBacking && _samples==1 && nativeFormat==GPU::Shader::RG32Float;
     _minSliceStride=tiled?3:0;
     NSUInteger alignment=(tiled || !color || _depth || _samples>1 || _levels>1 || GPU::Shader::compressedFormat(nativeFormat))?64*_bytesPerPixel:64;
     _pitch = (GPU::Shader::formatBlockColumns(uint32_t(_width),nativeFormat) * _bytesPerPixel + alignment-1) & ~(alignment-1);
@@ -2894,6 +2898,7 @@ static void reportUnsupportedMetalCall(id object,SEL selector) {
         if(!backing) {
             auto d=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:_format width:_width height:_height mipmapped:NO];
             d.resourceOptions=(_memorylessOptions&~MTLResourceStorageModeMask)|MTLResourceStorageModePrivate;
+            d.textureType=_type;d.sampleCount=_samples;
             d.usage=_usage;d.swizzle={MTLTextureSwizzle(GPU::Shader::swizzleChannel(_swizzle,0)),MTLTextureSwizzle(GPU::Shader::swizzleChannel(_swizzle,1)),
                 MTLTextureSwizzle(GPU::Shader::swizzleChannel(_swizzle,2)),MTLTextureSwizzle(GPU::Shader::swizzleChannel(_swizzle,3))};
             backing=[[QcomMTLTexture alloc] initWithDevice:_memorylessDevice descriptor:d tiledMemorylessBacking:_memorylessDevice->_tiledMemoryless];
