@@ -1,0 +1,112 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// A matched workload for normal and priority-ring RAM boots. It changes only
+// the original Family queue priorities, never the driver's scheduling policy.
+#include <algorithm>
+#include <vector>
+#include <mach/mach_time.h>
+
+@protocol QcomPriorityQueueDiagnostics
+- (BOOL)setGPUPriority:(NSUInteger)priority;
+- (NSUInteger)getGPUPriority;
+@end
+
+namespace PriorityContention {
+static uint32_t expected(uint32_t value,unsigned steps) {
+    uint32_t multiplier=1664525u,increment=1013904223u;
+    while(steps) {
+        if(steps&1)value=value*multiplier+increment;
+        increment*=multiplier+1;multiplier*=multiplier;steps>>=1;
+    }
+    return value;
+}
+static int run(id<MTLDevice> device) {
+    constexpr unsigned backgrounds=16,rounds=24,warmup=4,words=65536,steps=1024;
+    NSError *error=nil;
+    NSString *source=@R"MSL(
+#include <metal_stdlib>
+using namespace metal;
+kernel void priority_work(device uint *output [[buffer(0)]],constant uint2 &p [[buffer(1)]],uint i [[thread_position_in_grid]]) {
+    uint value=i^p.y;
+    for(uint j=0;j<p.x;++j)value=value*1664525u+1013904223u;
+    output[i]=value;
+}
+)MSL";
+    const auto compileBegin=mach_absolute_time();
+    auto library=[device newLibraryWithSource:source options:nil error:&error];
+    auto function=library?[library newFunctionWithName:@"priority_work"]:nil;
+    auto pipeline=function?[device newComputePipelineStateWithFunction:function error:&error]:nil;
+    const auto compileEnd=mach_absolute_time();
+    if(!pipeline){fprintf(stderr,"Priority workload compilation: %s\n",error.localizedDescription.UTF8String);return 1;}
+    auto background=[device newCommandQueueWithMaxCommandBufferCount:backgrounds];
+    auto foreground=[device newCommandQueue];
+    if(![background respondsToSelector:@selector(setGPUPriority:)] || ![foreground respondsToSelector:@selector(setGPUPriority:)])return 1;
+    auto bg=(id<QcomPriorityQueueDiagnostics>)background,fg=(id<QcomPriorityQueueDiagnostics>)foreground;
+    if(![bg setGPUPriority:2] || ![fg setGPUPriority:0] || [bg getGPUPriority]!=2 || [fg getGPUPriority]!=0)return 1;
+    mach_timebase_info_data_t clock{};if(mach_timebase_info(&clock) || !clock.denom)return 1;
+    auto ns=[&](uint64_t ticks){return double(ticks)*clock.numer/clock.denom;};
+    const unsigned guard=getpagesize();
+    id<MTLBuffer> outputs[backgrounds+1];
+    for(unsigned n=0;n<=backgrounds;++n) {
+        const auto count=n==backgrounds?256u:words;
+        outputs[n]=[device newBufferWithLength:count*4+guard*2 options:MTLResourceStorageModeShared];
+        if(!outputs[n].contents)return 1;
+    }
+    std::vector<double> latency;unsigned bracketed=0,longFrames=0;uint64_t checkedWords=0,checkedGuards=0;
+    printf("GPU_CONTENTION_SETUP bg_priority=2 fg_priority=0 background_jobs=%u words=%u iterations=%u rounds=%u warmup=%u compile_cpu_ns=%.0f system_frames=0\n",
+        backgrounds,words,steps,rounds,warmup,ns(compileEnd-compileBegin));
+    for(unsigned round=0;round<rounds;++round) {@autoreleasepool {
+        id<MTLCommandBuffer> buffers[backgrounds+1];
+        uint32_t seeds[backgrounds+1];const auto encodeBegin=mach_absolute_time();
+        for(unsigned n=0;n<=backgrounds;++n) {
+            const bool front=n==backgrounds;const unsigned count=front?256u:words;
+            memset(outputs[n].contents,0xa5,outputs[n].length);
+            seeds[n]=0x601a0033u+round*0x131u+n;
+            const uint32_t parameters[]={front?8u:steps,seeds[n]};
+            buffers[n]=[(front?foreground:background) commandBuffer];
+            auto encoder=[buffers[n] computeCommandEncoder];if(!encoder)return 1;
+            [encoder setComputePipelineState:pipeline];[encoder setBuffer:outputs[n] offset:guard atIndex:0];
+            [encoder setBytes:parameters length:sizeof(parameters) atIndex:1];
+            [encoder dispatchThreads:MTLSizeMake(count,1,1) threadsPerThreadgroup:MTLSizeMake(64,1,1)];[encoder endEncoding];
+        }
+        const auto encodeEnd=mach_absolute_time(),bgCommitBegin=encodeEnd;
+        for(unsigned n=0;n<backgrounds;++n)[buffers[n] commit];
+        const auto bgCommitEnd=mach_absolute_time();
+        [buffers[0] waitUntilScheduled];
+        unsigned scheduled=0;for(unsigned n=0;n<backgrounds;++n)if(buffers[n].status>=MTLCommandBufferStatusScheduled)++scheduled;
+        const auto frontCommitBegin=mach_absolute_time();[buffers[backgrounds] commit];
+        const auto frontCommitEnd=mach_absolute_time();[buffers[backgrounds] waitUntilCompleted];
+        const auto frontObservedRetired=mach_absolute_time();
+        // Drain every background buffer before validating or recycling storage.
+        for(unsigned n=0;n<backgrounds;++n)[buffers[n] waitUntilCompleted];
+        for(unsigned n=0;n<=backgrounds;++n) {
+            auto cb=buffers[n];
+            if(cb.status!=MTLCommandBufferStatusCompleted || !(cb.GPUEndTime>cb.GPUStartTime) || !(cb.GPUStartTime>0)) {
+                fprintf(stderr,"Priority workload failed round=%u job=%u: %s\n",round,n,cb.error.localizedDescription.UTF8String);return 1;
+            }
+            if(n && n<backgrounds && cb.GPUStartTime<buffers[n-1].GPUEndTime)return 1;
+            const unsigned count=n==backgrounds?256u:words;const auto *data=static_cast<const uint32_t *>(outputs[n].contents);
+            for(unsigned at=0;at<outputs[n].length/4;++at) {
+                const bool payload=at>=guard/4 && at<guard/4+count;
+                const uint32_t wanted=payload?expected((at-guard/4)^seeds[n],n==backgrounds?8u:steps):0xa5a5a5a5u;
+                if(data[at]!=wanted){fprintf(stderr,"Priority readback mismatch round=%u job=%u word=%u\n",round,n,at);return 1;}
+                if(payload)++checkedWords;else checkedGuards+=4;
+            }
+        }
+        const double begin=buffers[backgrounds].GPUStartTime,end=buffers[backgrounds].GPUEndTime;
+        unsigned completedBefore=0;for(unsigned n=0;n<backgrounds;++n)if(buffers[n].GPUEndTime<=begin)++completedBefore;
+        const bool middle=begin>=buffers[0].GPUStartTime && end<=buffers[backgrounds-1].GPUEndTime;
+        const double elapsed=ns(frontObservedRetired-frontCommitBegin);
+        if(round>=warmup){latency.push_back(elapsed);if(middle)++bracketed;if(elapsed>16666667)++longFrames;}
+        // CPU stages overlap GPU execution. These raw intervals must not be summed.
+        printf("GPU_CONTENTION_SAMPLE round=%u measured=%u cpu_encode_ns=%.0f bg_commit_ns=%.0f fg_commit_begin_ns=%.0f fg_commit_ns=%.0f fg_observed_retired_ns=%.0f fg_latency_ns=%.0f fg_gpu_begin_ns=%.0f fg_gpu_end_ns=%.0f bg_gpu_begin_ns=%.0f bg_gpu_end_ns=%.0f bg_completed_before_fg=%u bg_scheduled_at_fg_commit=%u bracketed=%u\n",
+            round,round>=warmup,ns(encodeEnd-encodeBegin),ns(bgCommitEnd-bgCommitBegin),ns(frontCommitBegin),ns(frontCommitEnd-frontCommitBegin),ns(frontObservedRetired),elapsed,
+            begin*1e9,end*1e9,buffers[0].GPUStartTime*1e9,buffers[backgrounds-1].GPUEndTime*1e9,completedBefore,scheduled,middle);
+        fflush(stdout);
+    }}
+    std::sort(latency.begin(),latency.end());
+    auto quantile=[&](unsigned percent){return latency[(latency.size()*percent+99)/100-1];};
+    printf("GPU_CONTENTION_DONE samples=%zu p50_ns=%.0f p95_ns=%.0f p99_ns=%.0f over_16_67ms=%u bracketed=%u checked_words=%llu guard_bytes=%llu result=pass system_frame_acceptance=0\n",
+        latency.size(),quantile(50),quantile(95),quantile(99),longFrames,bracketed,(unsigned long long)checkedWords,(unsigned long long)checkedGuards);
+    return 0;
+}
+}
