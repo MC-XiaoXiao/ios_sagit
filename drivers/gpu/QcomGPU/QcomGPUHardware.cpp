@@ -139,6 +139,17 @@ IOReturn QcomGPU::startEngineAction(OSObject *object,void *handoff,void *,void *
         gpu->setProperty("GPUPreemptionProbeSwitches",report.switches,32);
         gpu->setProperty("GPUPreemptionProbePrimaryPending",report.primaryPending,32);
         gpu->setProperty("GPUPreemptionProbeReportV1",&report,sizeof(report));
+        // Capture before stop() clears switch state. These bounded boot-only
+        // snapshots distinguish a pending switch from a missing completion IRQ.
+        if(gpu->platformReady()) {
+            auto &r=gpu->fRegisters;
+            UInt32 switched[]={r.read(Adreno::ContextSwitch),r.read(Adreno::InterruptStatus),
+                r.read(Adreno::RBBase),r.read(Adreno::RBBase+4)};
+            UInt32 ring[]={r.read(Adreno::RBRead),r.read(Adreno::RBWrite),
+                r.read(Adreno::InterruptMask),r.read(Adreno::RBControl)};
+            gpu->setProperty("GPUPreemptionProbeSwitchStateV1",switched,sizeof(switched));
+            gpu->setProperty("GPUPreemptionProbeRingStateV1",ring,sizeof(ring));
+        }
         kprintf("QcomGPU: kernel-only preemption probe result=%u phase=%u switches=%u primary-pending=%u marker=%u/%u sequence=%u private-root=0 native-scheduling=0 polled-real-sw-irq=1\n",
             unsigned(status),report.phase,report.switches,report.primaryPending,report.primaryMarker,report.secondaryMarker,report.sequence);
         if(status!=GPU::Result::Success) {

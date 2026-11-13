@@ -126,7 +126,8 @@ bool QcomGPU::start(IOService *provider)
             // the probe state, so USB registry diagnostics can read it.
             const char *keys[]={"GPUStartupResult","GPUInitializationStage","GPUPreemptionProbeEnabled",
                 "GPUPreemptionProbeResult","GPUPreemptionProbePhase","GPUPreemptionProbeSwitches",
-                "GPUPreemptionProbePrimaryPending","GPUPreemptionProbeReportV1"};
+                "GPUPreemptionProbePrimaryPending","GPUPreemptionProbeReportV1",
+                "GPUPreemptionProbeSwitchStateV1","GPUPreemptionProbeRingStateV1"};
             for(auto key:keys)if(auto *value=getProperty(key))provider->setProperty(key,value);
             stop(provider);return false;
         }
