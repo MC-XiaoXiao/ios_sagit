@@ -4,6 +4,14 @@
 namespace NativeDesktopFlow {
 enum class State {Unavailable,Passcode,Locked,Application,Desktop};
 constexpr unsigned MaxProbes=10;
+// An empty SBS frontmost identifier is also returned while Settings is visible
+// on 22H374. It is missing evidence, never positive Home confirmation.
+constexpr State classify(bool lockValid,bool locked,bool passcode,
+                         bool frontValid,bool frontHasIdentifier) {
+    if(!lockValid)return State::Unavailable;
+    if(locked)return passcode?State::Passcode:State::Locked;
+    return frontValid && frontHasIdentifier?State::Application:State::Unavailable;
+}
 // Observe before acting. A transient MIG failure repeats only the query. The
 // next Home needs a fresh, valid locked/app state; a failed pulse is never
 // replayed. After the second release, only confirmation queries remain.

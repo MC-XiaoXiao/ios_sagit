@@ -2529,13 +2529,11 @@ static int enterDesktop() {
         const auto *identifier=reinterpret_cast<const char *>(reply+11);
         const bool validFront=!front && reply[10]<=1024 && reply[1]==44+((reply[10]+3)&~3u) &&
             (!reply[10] || !identifier[reply[10]-1]);
-        const bool desktop=validFront && reply[10]<=1 && !identifier[0];
-        printf("UI_DESKTOP_QUERY pulses=%u probe=%u lock_result=0x%x locked=%u passcode=%u front_result=0x%x front_valid=%u home=%u\n",
-            issued,probe,status,locked,passcode,front,validFront,desktop);
-        using State=NativeDesktopFlow::State;
-        if(status || locked>1 || passcode>1 || !validFront)return State::Unavailable;
-        if(locked && passcode)return State::Passcode;
-        return locked?State::Locked:desktop?State::Desktop:State::Application;
+        const bool hasIdentifier=validFront && reply[10]>1 && identifier[0];
+        printf("UI_DESKTOP_QUERY pulses=%u probe=%u lock_result=0x%x locked=%u passcode=%u front_result=0x%x front_valid=%u identifier_present=%u home=0 home_verified=0\n",
+            issued,probe,status,locked,passcode,front,validFront,hasIdentifier);
+        return NativeDesktopFlow::classify(!status && locked<=1 && passcode<=1,
+            locked,passcode,validFront,hasIdentifier);
     },[&](unsigned issued) {
         if(!opened){opened=input.open();if(!opened)return false;}
         return input.pulse(true,issued,"desktop-home");
