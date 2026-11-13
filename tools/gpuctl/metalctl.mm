@@ -2593,6 +2593,16 @@ fragment RGColors rg32_write() {
 fragment float4 rg32_fetch(float2 previous [[color(1)]]) {
  return float4(1.0+previous.x,previous.y*0.4,0.25,1.0);
 }
+#include <metal_stdlib>
+using namespace metal;
+kernel void rg32_copy(texture2d<float,access::read> src [[texture(0)]],texture2d<float,access::write> dst [[texture(1)]],
+ device uint4 *out [[buffer(0)]],constant uint4 &c [[buffer(1)]],uint i [[thread_position_in_grid]]) {
+ if(i<(c.x+1u)*(c.y+1u)){uint2 p=uint2(i%(c.x+1u),i/(c.x+1u));float4 value=src.read(p,c.z);dst.write(value,p,c.z);out[i]=as_type<uint4>(value);}
+}
+kernel void rg32_array_copy(texture2d_array<float,access::read> src [[texture(0)]],texture2d_array<float,access::write> dst [[texture(1)]],
+ device uint4 *out [[buffer(0)]],constant uint4 &c [[buffer(1)]],uint i [[thread_position_in_grid]]) {
+ if(i<(c.x+1u)*(c.y+1u)){uint2 p=uint2(i%(c.x+1u),i/(c.x+1u));float4 value=src.read(p,c.w,c.z);dst.write(value,p,c.w,c.z);out[i]=as_type<uint4>(value);}
+}
 )SHADER";
     auto library=[device newLibraryWithSource:source options:nil error:&error];
     auto queue=[device newCommandQueue];
@@ -2656,6 +2666,156 @@ fragment float4 rg32_fetch(float2 previous [[color(1)]]) {
         if(!guards())return 1;
         printf("RG32_TEST phase=%u pixels=35 float32=pass padding=pass\n",phase);
     }
+    // Raw float2 copies exercise MSL and AIR without arithmetic that
+    // could canonicalize NaNs. Include the right/bottom OOB borders and verify
+    // every sibling after all writes, so mip/layer aliasing cannot hide.
+    static const char rawAIR[]=R"AIR(
+; SPDX-License-Identifier: BSD-2-Clause
+target datalayout = "e-p:64:64-i16:16-i32:32-i64:64-n8:16:32:64"
+target triple = "air64-apple-ios18.0.0"
+declare <4 x float> @air.read_texture_2d.v4f32(ptr addrspace(1), <2 x i32>, i32, i32)
+declare void @air.write_texture_2d.v4f32(ptr addrspace(1), <2 x i32>, <4 x float>, i32, i32)
+define void @rg32_copy_air(ptr addrspace(1) %src, ptr addrspace(1) %dst, ptr addrspace(1) %out, ptr addrspace(2) %params, i32 %i) {
+entry:
+ %c = load <4 x i32>, ptr addrspace(2) %params, align 16
+ %width = extractelement <4 x i32> %c, i32 0
+ %height = extractelement <4 x i32> %c, i32 1
+ %lod = extractelement <4 x i32> %c, i32 2
+ %slice = extractelement <4 x i32> %c, i32 3
+ %pitch = add i32 %width, 1
+ %rows = add i32 %height, 1
+ %count = mul i32 %pitch, %rows
+ %valid = icmp ult i32 %i, %count
+ br i1 %valid, label %copy, label %done
+copy:
+ %x = urem i32 %i, %pitch
+ %y = udiv i32 %i, %pitch
+ %coord0 = insertelement <2 x i32> poison, i32 %x, i32 0
+ %coord = insertelement <2 x i32> %coord0, i32 %y, i32 1
+ %value = call <4 x float> @air.read_texture_2d.v4f32(ptr addrspace(1) %src, <2 x i32> %coord, i32 %lod, i32 1)
+ call void @air.write_texture_2d.v4f32(ptr addrspace(1) %dst, <2 x i32> %coord, <4 x float> %value, i32 %lod, i32 2)
+ %bits = bitcast <4 x float> %value to <4 x i32>
+ %index = zext i32 %i to i64
+ %address = getelementptr <4 x i32>, ptr addrspace(1) %out, i64 %index
+ store <4 x i32> %bits, ptr addrspace(1) %address, align 16
+ br label %done
+done:
+ ret void
+}
+declare <4 x float> @air.read_texture_2d_array.v4f32(ptr addrspace(1), <2 x i32>, i32, i32, i32)
+declare void @air.write_texture_2d_array.v4f32(ptr addrspace(1), <2 x i32>, i32, <4 x float>, i32, i32)
+define void @rg32_array_copy_air(ptr addrspace(1) %src, ptr addrspace(1) %dst, ptr addrspace(1) %out, ptr addrspace(2) %params, i32 %i) {
+entry:
+ %c = load <4 x i32>, ptr addrspace(2) %params, align 16
+ %width = extractelement <4 x i32> %c, i32 0
+ %height = extractelement <4 x i32> %c, i32 1
+ %lod = extractelement <4 x i32> %c, i32 2
+ %slice = extractelement <4 x i32> %c, i32 3
+ %pitch = add i32 %width, 1
+ %rows = add i32 %height, 1
+ %count = mul i32 %pitch, %rows
+ %valid = icmp ult i32 %i, %count
+ br i1 %valid, label %copy, label %done
+copy:
+ %x = urem i32 %i, %pitch
+ %y = udiv i32 %i, %pitch
+ %coord0 = insertelement <2 x i32> poison, i32 %x, i32 0
+ %coord = insertelement <2 x i32> %coord0, i32 %y, i32 1
+ %value = call <4 x float> @air.read_texture_2d_array.v4f32(ptr addrspace(1) %src, <2 x i32> %coord, i32 %slice, i32 %lod, i32 1)
+ call void @air.write_texture_2d_array.v4f32(ptr addrspace(1) %dst, <2 x i32> %coord, i32 %slice, <4 x float> %value, i32 %lod, i32 2)
+ %bits = bitcast <4 x float> %value to <4 x i32>
+ %index = zext i32 %i to i64
+ %address = getelementptr <4 x i32>, ptr addrspace(1) %out, i64 %index
+ store <4 x i32> %bits, ptr addrspace(1) %address, align 16
+ br label %done
+done:
+ ret void
+}
+!air.version = !{!0}
+!air.kernel = !{!1, !10}
+!0 = !{i32 2, i32 7, i32 0}
+!1 = !{ptr @rg32_copy_air, !2, !3}
+!2 = !{}
+!3 = !{!4, !5, !6, !7, !8}
+!4 = !{i32 0, !"air.texture", !"air.location_index", i32 0, !"air.read", !"air.arg_type_name", !"texture2d<float, access::read>", !"air.arg_name", !"src"}
+!5 = !{i32 1, !"air.texture", !"air.location_index", i32 1, !"air.write", !"air.arg_type_name", !"texture2d<float, access::write>", !"air.arg_name", !"dst"}
+!6 = !{i32 2, !"air.buffer", !"air.location_index", i32 0, !"air.write", !"air.address_space", i32 1, !"air.arg_type_size", i32 16, !"air.arg_type_align_size", i32 16, !"air.arg_type_name", !"uint4", !"air.arg_name", !"out"}
+!7 = !{i32 3, !"air.buffer", !"air.location_index", i32 1, !"air.read", !"air.address_space", i32 2, !"air.arg_type_size", i32 16, !"air.arg_type_align_size", i32 16, !"air.arg_type_name", !"uint4", !"air.arg_name", !"params"}
+!8 = !{i32 4, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"i"}
+!10 = !{ptr @rg32_array_copy_air, !11, !12}
+!11 = !{}
+!12 = !{!13, !14, !15, !16, !17}
+!13 = !{i32 0, !"air.texture", !"air.location_index", i32 0, !"air.read", !"air.arg_type_name", !"texture2d_array<float, access::read>", !"air.arg_name", !"src"}
+!14 = !{i32 1, !"air.texture", !"air.location_index", i32 1, !"air.write", !"air.arg_type_name", !"texture2d_array<float, access::write>", !"air.arg_name", !"dst"}
+!15 = !{i32 2, !"air.buffer", !"air.location_index", i32 0, !"air.write", !"air.address_space", i32 1, !"air.arg_type_size", i32 16, !"air.arg_type_align_size", i32 16, !"air.arg_type_name", !"uint4", !"air.arg_name", !"out"}
+!16 = !{i32 3, !"air.buffer", !"air.location_index", i32 1, !"air.read", !"air.address_space", i32 2, !"air.arg_type_size", i32 16, !"air.arg_type_align_size", i32 16, !"air.arg_type_name", !"uint4", !"air.arg_name", !"params"}
+!17 = !{i32 4, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"i"}
+)AIR";
+    auto airData=dispatch_data_create(rawAIR,sizeof(rawAIR)-1,dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{});
+    auto airLibrary=[device newLibraryWithData:airData error:&error];
+    if(!airLibrary){fprintf(stderr,"RG32 AIR library failed: %s\n",error.localizedDescription.UTF8String);return 1;}
+    const uint32_t patterns[]={0x80000000u,0x3f800001u,0xbe800123u,0x7f800000u,
+        0xff800000u,0x7fc12345u,0x00000001u,0x3f000007u};
+    unsigned rawCases=0;uint64_t rawValues=0,rawGuards=0;
+    id<MTLComputePipelineState> copies[2];
+    for(unsigned route=0;route<2;++route)for(unsigned array=0;array<2;++array) {
+        auto copyLibrary=route?airLibrary:library;
+        NSString *name=array?@"rg32_array_copy":@"rg32_copy";if(route)name=[name stringByAppendingString:@"_air"];
+        copies[array]=[device newComputePipelineStateWithFunction:[copyLibrary newFunctionWithName:name] error:&error];
+        if(!copies[array]){fprintf(stderr,"RG32 compute compiler failed: %s\n",error.localizedDescription.UTF8String);return 1;}
+        auto d=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRG32Float width:65 height:17 mipmapped:YES];
+        d.storageMode=MTLStorageModePrivate;d.usage=MTLTextureUsageShaderRead|MTLTextureUsageShaderWrite|MTLTextureUsagePixelFormatView;
+        if(array){d.textureType=MTLTextureType2DArray;d.arrayLength=2;}
+        id<MTLTexture> raw[2]={[device newTextureWithDescriptor:d],[device newTextureWithDescriptor:d]};
+        if(!raw[0] || !raw[1])return 1;
+        auto pixels=[&](unsigned layer,unsigned level) {
+            unsigned w=std::max(1u,65u>>level),h=std::max(1u,17u>>level);std::vector<uint32_t> values(w*h*2);
+            for(unsigned y=0;y<h;++y)for(unsigned x=0;x<w;++x)for(unsigned lane=0;lane<2;++lane)
+                values[(y*w+x)*2+lane]=patterns[(x*3+y*5+layer*7+level+lane)&7];
+            return values;
+        };
+        auto transfer=[&](id<MTLTexture> texture,unsigned layer,unsigned level,const std::vector<uint32_t> &want,bool upload) {
+            const NSUInteger w=std::max(1u,65u>>level),h=std::max(1u,17u>>level),pitch=w*8+3,start=65,length=start+pitch*h+67;
+            auto buffer=[device newBufferWithLength:length options:MTLResourceStorageModeShared];if(!buffer.contents)return false;
+            memset(buffer.contents,0xa5,length);auto bytes=static_cast<uint8_t *>(buffer.contents);
+            if(upload)for(NSUInteger y=0;y<h;++y)memcpy(bytes+start+y*pitch,want.data()+y*w*2,w*8);
+            auto cb=[queue commandBuffer];auto b=[cb blitCommandEncoder];if(!b)return false;
+            if(upload)[b copyFromBuffer:buffer sourceOffset:start sourceBytesPerRow:pitch sourceBytesPerImage:pitch*h sourceSize:MTLSize{w,h,1}
+                toTexture:texture destinationSlice:layer destinationLevel:level destinationOrigin:MTLOrigin{0,0,0}];
+            else [b copyFromTexture:texture sourceSlice:layer sourceLevel:level sourceOrigin:MTLOrigin{0,0,0} sourceSize:MTLSize{w,h,1}
+                toBuffer:buffer destinationOffset:start destinationBytesPerRow:pitch destinationBytesPerImage:pitch*h];
+            [b endEncoding];if(!completed(cb))return false;
+            const auto *expected=reinterpret_cast<const uint8_t *>(want.data());
+            for(NSUInteger i=0;i<length;++i){bool active=i>=start && i<start+pitch*h && (i-start)%pitch<w*8;
+                uint8_t value=active?expected[((i-start)/pitch)*w*8+(i-start)%pitch]:0xa5;
+                if(bytes[i]!=value){fprintf(stderr,"RG32 transfer mismatch array=%u layer=%u mip=%u byte=%lu upload=%u\n",array,layer,level,(unsigned long)i,upload);return false;}}
+            rawGuards+=length-w*h*8;return true;
+        };
+        for(unsigned layer=0;layer<(array?2u:1u);++layer)for(unsigned level=0;level<raw[0].mipmapLevelCount;++level) {
+            auto want=pixels(layer,level);std::vector<uint32_t> blank(want.size(),0xdeadbeefu);
+            if(!transfer(raw[0],layer,level,want,true) || !transfer(raw[1],layer,level,blank,true))return 1;
+        }
+        for(unsigned layer=0;layer<(array?2u:1u);++layer)for(unsigned level=0;level<raw[0].mipmapLevelCount;++level) {
+            uint32_t c[]={std::max(1u,65u>>level),std::max(1u,17u>>level),level,layer};unsigned count=(c[0]+1)*(c[1]+1);
+            auto out=[device newBufferWithLength:(count+8)*16 options:MTLResourceStorageModeShared];if(!out.contents)return 1;
+            memset(out.contents,0xa5,out.length);auto cb=[queue commandBuffer];auto e=[cb computeCommandEncoder];if(!e)return 1;
+            [e setComputePipelineState:copies[array]];[e setTexture:raw[0] atIndex:0];[e setTexture:raw[1] atIndex:1];
+            [e setBuffer:out offset:64 atIndex:0];[e setBytes:c length:sizeof(c) atIndex:1];
+            [e dispatchThreadgroups:MTLSize{(count+63)/64,1,1} threadsPerThreadgroup:MTLSize{64,1,1}];[e endEncoding];if(!completed(cb))return 1;
+            auto want=pixels(layer,level);const auto *got=static_cast<const uint32_t *>(out.contents)+16;
+            for(unsigned y=0;y<=c[1];++y)for(unsigned x=0;x<=c[0];++x)for(unsigned lane=0;lane<4;++lane) {
+                uint32_t value=lane==3?0x3f800000u:lane<2 && x<c[0] && y<c[1]?want[(y*c[0]+x)*2+lane]:0;
+                if(got[(y*(c[0]+1)+x)*4+lane]!=value){fprintf(stderr,"RG32 compute mismatch array=%u layer=%u mip=%u x=%u y=%u lane=%u\n",array,layer,level,x,y,lane);return 1;}
+                ++rawValues;
+            }
+            const auto *bytes=static_cast<const uint8_t *>(out.contents);
+            for(NSUInteger i=0;i<out.length;++i)if((i<64 || i>=64+count*16) && bytes[i]!=0xa5)return 1;
+            rawGuards+=128;++rawCases;
+        }
+        for(unsigned layer=0;layer<(array?2u:1u);++layer)for(unsigned level=0;level<raw[0].mipmapLevelCount;++level)
+            if(!transfer(raw[0],layer,level,pixels(layer,level),false) || !transfer(raw[1],layer,level,pixels(layer,level),false))return 1;
+    }
+    printf("RG32_COMPUTE cases=%u raw_values=%llu guard_bytes=%llu msl_air=pass mips_arrays_oob=pass result=pass\n",rawCases,(unsigned long long)rawValues,(unsigned long long)rawGuards);
     // Match Mercury: an RG32 memoryless input, cleared then blended and
     // fetched within one pass. Encode both before committing either, in the
     // reverse order too. Same-queue reuse must preserve each clear; different
