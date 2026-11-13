@@ -257,7 +257,9 @@ struct EngineStartOptions {
 };
 // Kernel-only receipt for one retained profiling cell. Sequences never wrap
 // within an engine epoch; a successful restart invalidates every old receipt.
-struct ExecutionToken {uint64_t epoch=0;uint32_t sequence=0,slot=0;};
+// Owner identity separates independent completion channels with matching local
+// counters. These receipts are kernel-only and never outlive their GPU owner.
+struct ExecutionToken {uint64_t epoch=0;uint32_t sequence=0,slot=0;const void *owner=nullptr;};
 // A physical hazard may move from CPU retirement to device ordering only when
 // its owner proves that no CPU cache or external-surface transition is needed.
 // Earlier unsubmitted producers stay on the scheduler; never wait for one on
@@ -313,7 +315,7 @@ template <class Registers> class Engine {
         put(packet7(0x3d,3));put(uint32_t(fenceVA+offset));put(uint32_t((fenceVA+offset)>>32));put(sequence);
     }
     bool executionComplete(const ExecutionToken &token) {
-        if(!ready() || !token.epoch || token.epoch!=executionEpoch || !token.sequence ||
+        if(!ready() || token.owner!=this || !token.epoch || token.epoch!=executionEpoch || !token.sequence ||
             token.slot>=ExecutionSlots || executions[token.slot].sequence!=token.sequence ||
             token.sequence>completed)return false;
         r.acquire();const auto base=(ExecutionBase+token.slot*ExecutionStride)/4;
@@ -334,12 +336,14 @@ template <class Registers> class Engine {
     }
 public:
     explicit Engine(Registers &registers) : r(registers) {}
+    Engine(const Engine &)=delete;
+    Engine &operator=(const Engine &)=delete;
     bool ready() const { return online && !broken; }
     bool ownsHardware() const { return owned; }
     uint32_t lastIssued() const { return issued; }
     uint32_t lastCompleted() const { return completed; }
     bool executionSubmitted(const ExecutionToken &token) const {
-        return ready() && token.epoch && token.epoch==executionEpoch && token.sequence &&
+        return ready() && token.owner==this && token.epoch && token.epoch==executionEpoch && token.sequence &&
             token.sequence<=issued && token.slot<ExecutionSlots && executions[token.slot].sequence==token.sequence;
     }
     GPU::Result probePreemption(const PreemptionProbeMemory &,PreemptionProbeReport &);
@@ -481,7 +485,7 @@ public:
     GPU::Result postBatch(const IndirectBuffer *buffers,uint32_t count,uint32_t &sequence,const PageTableContext *context=nullptr,ExecutionToken *profile=nullptr,uint64_t phaseVA=0,
         const ExecutionToken *dependencies=nullptr,uint32_t dependencyCount=0) {
         if (!ready()) return GPU::Result::Offline;
-        if(profile && (profile->epoch || profile->sequence || profile->slot))return GPU::Result::Invalid;
+        if(profile && (profile->epoch || profile->sequence || profile->slot || profile->owner))return GPU::Result::Invalid;
         if(dependencyCount>ExecutionSlots || (dependencyCount && (!dependencies || !context || !profile)))return GPU::Result::Invalid;
         uint32_t waitReference=0,waitWords[7]{};Encoder waiting(waitWords,7);
         for(uint32_t i=0;i<dependencyCount;++i) {
@@ -556,7 +560,7 @@ public:
             put(packet7(0x12,0)); // retire all profiling writes before the global success event
         }
         sequence = ++issued;
-        if(profile){executions[slot]={sequence,core,busy};*profile={executionEpoch,sequence,slot};}
+        if(profile){executions[slot]={sequence,core,busy};*profile={executionEpoch,sequence,slot,this};}
         timestamp(sequence);
         r.publish(); r.write(RBWrite, write); return GPU::Result::Success;
     }
