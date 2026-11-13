@@ -18,6 +18,7 @@
 #include <DisplayTimeline.h>
 #include <DisplayBacklight.h>
 #include "NativeDesktopFlow.h"
+#include "ScanoutExport.h"
 #include <algorithm>
 #include <vector>
 #include <objc/message.h>
@@ -1454,15 +1455,14 @@ static int frameStatistics(bool raw) {
     if(prepareValue)CFRelease(prepareValue);if(cacheValue)CFRelease(cacheValue);
     if(value)CFRelease(value);return 0;
 }
-static int streamScanoutPNG(NSData *pixels, size_t width, size_t height, size_t stride,const char *imagePath=nullptr,
-                            const char *captureSource="scanout-buffer") {
+static NSData *encodeScanoutPNG(NSData *pixels,size_t width,size_t height,size_t stride) {
     // Encode the real scanout, ignoring its unused alpha byte. This lets the
     // UART console inspect native UI without rebooting into the UFS exporter.
     void *library = dlopen("/System/Library/Frameworks/ImageIO.framework/ImageIO", RTLD_LAZY);
     auto create = reinterpret_cast<decltype(&CGImageDestinationCreateWithData)>(library ? dlsym(library, "CGImageDestinationCreateWithData") : nullptr);
     auto add = reinterpret_cast<decltype(&CGImageDestinationAddImage)>(library ? dlsym(library, "CGImageDestinationAddImage") : nullptr);
     auto finish = reinterpret_cast<decltype(&CGImageDestinationFinalize)>(library ? dlsym(library, "CGImageDestinationFinalize") : nullptr);
-    if (!create || !add || !finish) return 1;
+    if (!create || !add || !finish) return nil;
     CGColorSpaceRef color = CGColorSpaceCreateDeviceRGB();
     CGDataProviderRef provider = CGDataProviderCreateWithCFData((__bridge CFDataRef)pixels);
     CGImageRef image = color && provider ? CGImageCreate(width, height, 8, 32, stride, color,
@@ -1474,7 +1474,11 @@ static int streamScanoutPNG(NSData *pixels, size_t width, size_t height, size_t 
     if (image) CGImageRelease(image);
     if (provider) CGDataProviderRelease(provider);
     if (color) CGColorSpaceRelease(color);
-    if (!encoded || !data.length || data.length > 4 * 1024 * 1024) return 1;
+    return encoded && data.length && data.length<=ScanoutExport::MaxBytes?data:nil;
+}
+static int streamScanoutPNG(NSData *pixels,size_t width,size_t height,size_t stride,const char *imagePath=nullptr,
+                            const char *captureSource="scanout-buffer") {
+    NSData *data=encodeScanoutPNG(pixels,width,height,stride);if(!data)return 1;
     if(imagePath) {
         NSError *error=nil;
         bool saved=[data writeToFile:[NSString stringWithUTF8String:imagePath] options:NSDataWritingWithoutOverwriting error:&error];
@@ -1491,6 +1495,57 @@ static int streamScanoutPNG(NSData *pixels, size_t width, size_t height, size_t 
         printf("SCANOUT_PNG_DATA offset=%zu data=%.*s\n", at, (int)(count - at < 128 ? count - at : 128), bytes + at);
     puts("SCANOUT_PNG_END");
     return 0;
+}
+// Re-read only the driver's immutable CPU copy. This does not arm another
+// capture, touch a live IOSurface, or retain its retired display read fence.
+static int exportCachedScanout(uint64_t expected=0,uint64_t offset=0,uint64_t count=0) {
+    mach_port_t iterator=0;
+    auto status=IOServiceGetMatchingServices(0,IOServiceMatching("QcomDisplay"),&iterator);
+    if(status)return 1;
+    auto service=IOIteratorNext(iterator),extra=IOIteratorNext(iterator);IOObjectRelease(iterator);
+    if(!service || extra){if(service)IOObjectRelease(service);if(extra)IOObjectRelease(extra);return 1;}
+    auto property=IORegistryEntryCreateCFProperty(service,CFSTR("DisplayScanoutSnapshot"),nullptr,0);IOObjectRelease(service);
+    NSDictionary *snapshot=property && CFGetTypeID(property)==CFDictionaryGetTypeID()?(__bridge NSDictionary *)property:nil;
+    // Keep the serialized snapshot owned after releasing the registry value.
+    if(snapshot)snapshot=[snapshot copy];if(property)CFRelease(property);
+    for(NSString *key in @[@"Version",@"Generation",@"Timestamp",@"Width",@"Height",@"RowBytes",@"PixelFormat",
+            @"SourceAddress",@"SourceAddressAfter",@"DirectScanout",@"DirectScanoutQuarantined",@"CompletedTransferReadLease"])
+        if(![snapshot[key] isKindOfClass:NSNumber.class]){puts("SCANOUT_EXPORT unavailable=1");return 1;}
+    NSData *pixels=[snapshot[@"Pixels"] isKindOfClass:NSData.class]?snapshot[@"Pixels"]:nil;
+    const auto width=[snapshot[@"Width"] unsignedIntegerValue],height=[snapshot[@"Height"] unsignedIntegerValue],stride=[snapshot[@"RowBytes"] unsignedIntegerValue];
+    const auto generation=[snapshot[@"Generation"] unsignedIntValue];const auto timestamp=[snapshot[@"Timestamp"] unsignedLongLongValue];
+    const auto direct=[snapshot[@"DirectScanout"] unsignedIntValue],lease=[snapshot[@"CompletedTransferReadLease"] unsignedIntValue];
+    if([snapshot[@"Version"] unsignedIntValue]!=1 || !generation || !timestamp || !width || !height || width>4096 || height>4096 ||
+       stride<width*4 || stride>65536 || pixels.length!=stride*height || pixels.length>16*1024*1024 ||
+       [snapshot[@"PixelFormat"] unsignedIntValue]!=0x42475241 || direct>1 || lease>1 || (direct && !lease) ||
+       [snapshot[@"DirectScanoutQuarantined"] unsignedIntValue] ||
+       [snapshot[@"SourceAddress"] unsignedIntValue]!=[snapshot[@"SourceAddressAfter"] unsignedIntValue] ||
+       (expected && expected!=generation)) {puts("SCANOUT_EXPORT invalid_or_changed=1");return 1;}
+    NSData *png=encodeScanoutPNG(pixels,width,height,stride);if(!png)return 1;
+    if(expected && !ScanoutExport::range(png.length,offset,count))return 2;
+    printf("SCANOUT_EXPORT version=1 generation=%u timestamp=%llu width=%lu height=%lu bytes=%lu crc32=%08x copied_read_lease=%u optical_verified=0\n",
+        generation,timestamp,(unsigned long)width,(unsigned long)height,(unsigned long)png.length,ScanoutExport::crc32(png.bytes,png.length),lease);
+    if(!expected)return 0;
+    auto *bytes=static_cast<const uint8_t *>(png.bytes);
+    const auto end=offset+count;
+    for(auto at=offset;at<end;at+=ScanoutExport::ChunkBytes) {
+        const auto n=std::min(uint64_t(ScanoutExport::ChunkBytes),end-at);
+        NSData *part=[NSData dataWithBytes:bytes+at length:n];NSString *base64=[part base64EncodedStringWithOptions:0];
+        printf("SCANOUT_EXPORT_DATA generation=%u offset=%llu bytes=%llu crc32=%08x data=%s\n",
+            generation,(unsigned long long)at,(unsigned long long)n,ScanoutExport::crc32(part.bytes,part.length),base64.UTF8String);
+    }
+    printf("SCANOUT_EXPORT_END generation=%u offset=%llu bytes=%llu\n",generation,(unsigned long long)offset,(unsigned long long)count);
+    return 0;
+}
+static int armScanoutCapture() {
+    mach_port_t iterator=0;
+    auto status=IOServiceGetMatchingServices(0,IOServiceMatching("QcomDisplay"),&iterator);
+    if(status)return 1;
+    auto service=IOIteratorNext(iterator),extra=IOIteratorNext(iterator);IOObjectRelease(iterator);
+    if(!service || extra){if(service)IOObjectRelease(service);if(extra)IOObjectRelease(extra);return 1;}
+    status=IORegistryEntrySetCFProperties(service,(__bridge CFTypeRef)@{@"DisplayScanoutCapture":@YES});IOObjectRelease(service);
+    printf("SCANOUT_ARM result=0x%x armed=%u completed=0 optical_verified=0\n",status,!status);
+    return status?1:0;
 }
 // An owned render-server destination verifies logical page content without
 // reading a DPU buffer whose single-transfer read lease has already ended.
@@ -2544,11 +2599,20 @@ static int setupCycles(unsigned count,const char *prefix) {
     }
     printf("SETUP_CYCLES_END count=%u absolute=%llu\n",count,mach_absolute_time());return 0;
 }
-static const char displayUsage[] = "displayctl timeline-binary | timeline | sample-display-state SECONDS | hold-display-on SECONDS | lease-history | frame-stats [raw] | wake-ui | display-on | display-off | backlight | brightness 0..4095 | native-brightness [NITS] | brightness-path | edr-state | gpu-state | setup-cycles COUNT driver [setup-NAME] | setup-button home|power | logical-image /private/var/tmp/setup-NAME.png | scanout-image /private/var/tmp/setup-NAME.png | diagnostic-file /private/var/tmp/setup-NAME.txt | diagnostic-image /private/var/tmp/setup-NAME.png | scanout|validate-scanout|validate-window|validate-retirement /private/var/tmp/PREFIX | stacks-pid PID | scanout-live | scanout-samples COUNT INTERVAL_MS | native-exception-window | registry | framebuffer | swap-test | swap-gpu | displays | displays-system | display-link | progress-ui | layer-test | layer-animation | identity | display-identities | display-apis | render-info | display-state | prepare-executable | bootstrap | screen-info | device-identity | invalidate-device-identity-cache | ui-scene | enter-desktop | keybag-state | invalidate-gestalt-cache | tasks | stacks | stacks-all | jobs | containers | initialize-persona | reboot\n";
+static const char displayUsage[] = "displayctl scanout-arm | scanout-export [GENERATION OFFSET BYTES] | timeline-binary | timeline | sample-display-state SECONDS | hold-display-on SECONDS | lease-history | frame-stats [raw] | wake-ui | display-on | display-off | backlight | brightness 0..4095 | native-brightness [NITS] | brightness-path | edr-state | gpu-state | setup-cycles COUNT driver [setup-NAME] | setup-button home|power | logical-image /private/var/tmp/setup-NAME.png | scanout-image /private/var/tmp/setup-NAME.png | diagnostic-file /private/var/tmp/setup-NAME.txt | diagnostic-image /private/var/tmp/setup-NAME.png | scanout|validate-scanout|validate-window|validate-retirement /private/var/tmp/PREFIX | stacks-pid PID | scanout-live | scanout-samples COUNT INTERVAL_MS | native-exception-window | registry | framebuffer | swap-test | swap-gpu | displays | displays-system | display-link | progress-ui | layer-test | layer-animation | identity | display-identities | display-apis | render-info | display-state | prepare-executable | bootstrap | screen-info | device-identity | invalidate-device-identity-cache | ui-scene | enter-desktop | keybag-state | invalidate-gestalt-cache | tasks | stacks | stacks-all | jobs | containers | initialize-persona | reboot\n";
 
 int main(int argc, char **argv) {
     setbuf(stdout, nullptr);
     @autoreleasepool {
+        if(argc==2 && !strcmp(argv[1],"scanout-arm"))return armScanoutCapture();
+        if(argc==2 && !strcmp(argv[1],"scanout-export"))return exportCachedScanout();
+        if(argc==5 && !strcmp(argv[1],"scanout-export")) {
+            uint64_t generation=0,offset=0,count=0;
+            if(!ScanoutExport::decimal(argv[2],generation) || !generation || generation>UINT32_MAX ||
+               !ScanoutExport::decimal(argv[3],offset) || !ScanoutExport::decimal(argv[4],count) ||
+               !ScanoutExport::range(ScanoutExport::MaxBytes,offset,count))return 2;
+            return exportCachedScanout(generation,offset,count);
+        }
         if (argc == 2 && !strcmp(argv[1], "edr-state")) return nativeEDRState();
         if (argc == 2 && !strcmp(argv[1], "gpu-state")) return gpuState();
         if(argc==3 && !strcmp(argv[1],"brightness"))return backlightControl(argv[2]);
