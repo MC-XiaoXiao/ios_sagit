@@ -3,13 +3,23 @@
 #include <GPURenderPass.h>
 
 namespace MetalClearElision {
+// Both672-byte V2 descriptions exist in source builds: the original has two
+// reserved words; the binning extension names word0 as flags (bit0) and keeps
+// word1 reserved. Do not require the uncommitted extension to build the
+// committed Metal adapter, or accept unknown words in either description.
+template<class Pass> inline auto validReserved(const Pass &p,int) -> decltype(p.flags,bool()) {
+    return !(p.flags&~uint32_t(1)) && !p.reserved;
+}
+template<class Pass> inline bool validReserved(const Pass &p,long) {
+    return !p.reserved[0] && !p.reserved[1];
+}
 // This only classifies unused clear operations. It does not make MSAA a
 // supported GMEM pass: the backend's RenderPass::valid stays single-sample.
 // Encoder construction already checked backing ownership, aliasing and clear
 // values. Keep its original operations for commit-time resource validation.
 inline bool multisampleColorPass(const GPU::RenderPass::Description &p) {
     using namespace GPU;
-    if(!p.registry || p.version!=RenderPass::Version || (p.flags&~RenderPass::HardwareBinning) || p.reserved ||
+    if(!p.registry || p.version!=RenderPass::Version || !validReserved(p,0) ||
        !p.width || !p.height || p.width>MaxTextureDimension || p.height>MaxTextureDimension ||
        !p.colorMask || p.colorMask>255)return false;
     uint32_t samples=0;
