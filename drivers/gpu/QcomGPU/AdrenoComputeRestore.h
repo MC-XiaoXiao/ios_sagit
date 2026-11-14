@@ -5,6 +5,10 @@
 namespace Adreno { namespace ComputeRestore {
 struct Span {const uint32_t *words;uint32_t count;};
 struct Target {uint32_t *words;uint32_t capacity,count;};
+// Two CP-only clocks in the existing private progress page. The helper
+// overwrites Last on every execution; its initial caller writes InitialEnd
+// after returning. Last>InitialEnd proves a later helper execution.
+constexpr uint32_t WitnessOffset=96,WitnessBytes=16;
 struct Registration {uint32_t streams=0,words=0,checkpoints=0;}; // Encoded descriptors, not helper executions.
 
 // A540 PFP 005ff112 calls the compute helpers through internal ME opcode8.

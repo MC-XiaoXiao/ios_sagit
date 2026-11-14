@@ -2376,7 +2376,7 @@ IOReturn QcomGPU::submitNative(QcomGPUCommandQueue *queue, IOGPUDevice *device,
                         if(status!=GPU::Result::Success)return status;
                         bindings.addresses[frozenSlot]=pipeline.address()+offset;
                     }
-                    return pipeline.dispatch(d,*program,bindings,nullptr,0,fComputeRestoreRegistration?&registered:nullptr,fComputeCheckpoint);
+                    return pipeline.dispatch(d,*program,bindings,nullptr,0,fComputeRestoreRegistration?&registered:nullptr,fComputeCheckpoint,fComputeCheckpoint && fOperationActivity);
                 });
             if(encoded==GPU::Result::Success) {
                 job.computeRestoreStreams+=registered.streams;job.computeRestoreWords+=registered.words;job.computeCheckpoints+=registered.checkpoints;

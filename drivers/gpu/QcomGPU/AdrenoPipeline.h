@@ -10,11 +10,15 @@
 #include <GPUShaderProtocol.h>
 #include <GPUShaderCounters.h>
 #include <GPUOperationActivity.h>
+#include <GPUHardwarePhases.h>
 #include <A5xxRegs.h>
 #include "AdrenoRasterState.h"
 #include "AdrenoTextureFormat.h"
 
 namespace Adreno {
+static_assert(GPU::HardwarePhases::ScratchOffset+GPU::HardwarePhases::ScratchBytes<=ComputeRestore::WitnessOffset &&
+    ComputeRestore::WitnessOffset+ComputeRestore::WitnessBytes<=GPU::OperationActivity::ScratchOffset,
+    "restore witness clocks must stay between hardware phases and operation timestamps");
 static_assert(GPU::OperationActivity::ScratchOffset+GPU::OperationActivity::CommandCapacity*16<=GPU::ShaderCounters::ScratchOffset &&
     GPU::ShaderCounters::ScratchOffset+GPU::ShaderCounters::Count*16<=ConstantWindowScratch &&
     ConstantWindowScratch+QGPU_MAX_CONSTANT_WINDOWS*QGPU_CONSTANT_WINDOW_BYTES<=GMEMOrigin &&
@@ -1063,8 +1067,10 @@ public:
         return status;
     }
     GPU::Result dispatch(const GPU::Shader::Dispatch &d, const GPU::Shader::Program &program, const ShaderBuffers &bindings,
-                         ComputeRestore::Target *restores=nullptr,uint32_t restoreCount=0,ComputeRestore::Registration *registration=nullptr,bool checkpoint=false) {
+                         ComputeRestore::Target *restores=nullptr,uint32_t restoreCount=0,ComputeRestore::Registration *registration=nullptr,bool checkpoint=false,bool restoreWitness=false) {
         if(registration)*registration={};
+        if(restoreWitness && (!checkpoint || scratchBytes<GPU::PageBytes ||
+            !deviceRange(completionScratch,GPU::PageBytes)))return GPU::Result::Invalid;
         if((!restores)!=(!restoreCount))return GPU::Result::Invalid;
         for(uint32_t i=0;i<restoreCount;++i)restores[i].count=0;
         if((restores && registration) || (checkpoint && !registration))return GPU::Result::Invalid;
@@ -1151,11 +1157,20 @@ public:
         uint32_t helperWords=0;
         if(registration && status==GPU::Result::Success) {
             const auto common=e.commandSpan(commonBegin,commonEnd),geometry=e.commandSpan(regionBegin,e.size());
-            status=ComputeRestore::measure(common,geometry,UINT32_MAX,helperWords);
+            status=ComputeRestore::measure(common,geometry,UINT32_MAX-(restoreWitness?4:0),helperWords);
+            const uint32_t stateWords=helperWords;if(restoreWitness)helperWords+=4;
             uint32_t offset=0,*storage=nullptr;
             if(status==GPU::Result::Success)status=e.reserveData(helperWords,offset,storage);
             if(status==GPU::Result::Success) {
-                ComputeRestore::Target target{storage,helperWords,0};status=ComputeRestore::capture(common,geometry,target);
+                // Keep the state whitelist unchanged. Only this trusted prefix
+                // writes the job's existing CP-only scratch timestamp cell.
+                const uint32_t prefix=restoreWitness?4:0;
+                ComputeRestore::Target target{storage+prefix,stateWords,0};status=ComputeRestore::capture(common,geometry,target);
+                if(restoreWitness && status==GPU::Result::Success) {
+                    const uint64_t address=completionScratch+ComputeRestore::WitnessOffset;
+                    storage[0]=packet7(0x3e,3);storage[1]=0x4d2u|(1u<<30)|(2u<<18);
+                    storage[2]=uint32_t(address);storage[3]=uint32_t(address>>32);
+                }
             }
             const uint64_t helper=ib+offset;
             if(status==GPU::Result::Success && !deviceRange(helper,uint64_t(helperWords)*4))status=GPU::Result::Invalid;
@@ -1174,6 +1189,7 @@ public:
                 // Replay must therefore include the complete immutable setup,
                 // not resume at EXEC_CS with another queue's shader state.
                 const uint32_t replay[]={uint32_t(helper),uint32_t(helper>>32),helperWords};p(0x3f,replay,3);
+                if(restoreWitness)timestamp(completionScratch+ComputeRestore::WitnessOffset+8);
                 const uint32_t allow=1;p(0x6a,&allow,1);
             }
         }
