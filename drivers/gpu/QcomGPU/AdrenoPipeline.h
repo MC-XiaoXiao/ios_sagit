@@ -1167,7 +1167,9 @@ public:
                 // PFP005ff112 09b3/0b70: four mandatory words, no optional
                 // external context cookie or pre-switch stream. The real
                 // compute restore descriptor above remains installed.
-                const uint32_t point[4]={};p(0x6e,point,4);
+                // PFP0d23..0d28 latches bit0;0dc1..0dc6 emits CP_SW
+                // only when set. A silent switch cannot transfer CPU ownership.
+                const uint32_t point[4]={0,0,0,1};p(0x6e,point,4);
                 // A switch before EXEC_CS has no active-CS restore callback.
                 // Replay must therefore include the complete immutable setup,
                 // not resume at EXEC_CS with another queue's shader state.
