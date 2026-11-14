@@ -10,6 +10,7 @@
 - (NSUInteger)getGPUPriority;
 - (void)setSubmissionQueue:(dispatch_queue_t)queue;
 - (BOOL)qcomObserveCompletion;
+- (BOOL)qcomUseGlobalTokenWaits;
 - (NSDictionary *)qcomCompletionObservation;
 @end
 
@@ -22,7 +23,7 @@ static uint32_t expected(uint32_t value,unsigned steps) {
     }
     return value;
 }
-static int run(id<MTLDevice> device,bool checkpoints=false,bool deadline=false,bool replay=false,bool duplicate=false,bool foregroundSubmissionQoS=false,bool completionObservation=false) {
+static int run(id<MTLDevice> device,bool checkpoints=false,bool deadline=false,bool replay=false,bool duplicate=false,bool foregroundSubmissionQoS=false,bool completionObservation=false,bool globalTokenWaits=false) {
     constexpr unsigned maxBackgrounds=16;
     const unsigned steps=deadline || replay?8192:1024;
     const unsigned backgrounds=checkpoints || deadline || replay?1:16,rounds=checkpoints || deadline || replay?8:24,warmup=checkpoints || deadline || replay?2:4;
@@ -62,6 +63,8 @@ kernel void priority_work(device uint *output [[buffer(0)]],constant uint2 &p [[
     if(![background respondsToSelector:@selector(setGPUPriority:)] || ![foreground respondsToSelector:@selector(setGPUPriority:)])return 1;
     auto bg=(id<QcomPriorityQueueDiagnostics>)background,fg=(id<QcomPriorityQueueDiagnostics>)foreground;
     if(![bg setGPUPriority:2] || ![fg setGPUPriority:0] || [bg getGPUPriority]!=2 || [fg getGPUPriority]!=0)return 1;
+    if(globalTokenWaits && (![background respondsToSelector:@selector(qcomUseGlobalTokenWaits)] ||
+       ![foreground respondsToSelector:@selector(qcomUseGlobalTokenWaits)] || ![bg qcomUseGlobalTokenWaits] || ![fg qcomUseGlobalTokenWaits]))return 1;
     if(completionObservation && (![foreground respondsToSelector:@selector(qcomObserveCompletion)] || ![fg qcomObserveCompletion]))return 1;
     if(foregroundSubmissionQoS) {
         if(![foreground respondsToSelector:@selector(setSubmissionQueue:)])return 1;
@@ -94,6 +97,7 @@ kernel void priority_work(device uint *output [[buffer(0)]],constant uint2 &p [[
         backgrounds,words,steps,rounds,warmup,ns(compileEnd-compileBegin));
     printf("GPU_SUBMISSION_TARGET_SETUP foreground=%s background=default gpu_priorities_unchanged=1\n",foregroundSubmissionQoS?"user_initiated":"default");
     if(completionObservation)puts("GPU_COMPLETION_OBSERVATION_SETUP foreground_only=1 cpu_clock=mach_ticks extra_reports=0 qos_unchanged=1");
+    if(completionObservation)printf("GPU_NATIVE_WAITERS_SETUP queue_local=%u global_admission_wakeups=1\n",!globalTokenWaits);
     if(checkpoints)printf("GPU_IB_CHECKPOINT_SETUP background_buffers=1 background_dispatches=%u words_per_dispatch=%u same_command_buffer=1 system_frames=0\n",dispatches,words);
     if(deadline)puts("GPU_PREEMPT_DEADLINE_SETUP background_buffers=1 background_dispatches=1 words=65536 iterations=8192 real_checkpoint_required=1 system_frames=0");
     if(replay)printf("GPU_PREEMPT_REPLAY_SETUP background_buffers=1 background_dispatches=1 words=65536 iterations=8192 atomic_entry_exit=1 duplicate_foreground=%u system_frames=0\n",duplicate);
@@ -195,9 +199,11 @@ kernel void priority_work(device uint *output [[buffer(0)]],constant uint2 &p [[
             const auto token=[observation[@"token"] unsignedLongLongValue],entered=[observation[@"poll_entered"] unsignedLongLongValue],
                 locked=[observation[@"poll_locked"] unsignedLongLongValue],read=[observation[@"timing_read"] unsignedLongLongValue],
                 completed=[observation[@"completed"] unsignedLongLongValue];
+            const auto wakes=[observation[@"wake_requests"] unsignedLongLongValue],waits=[observation[@"token_waits"] unsignedLongLongValue];
             if(!token || !entered || entered>locked || locked>read || read>completed || completed>frontObservedRetired)return 1;
-            printf("GPU_COMPLETION_OBSERVATION round=%u measured=%u token=%llu poll_entered_ticks=%llu poll_locked_ticks=%llu timing_read_ticks=%llu completed_ticks=%llu api_observed_ticks=%llu\n",
-                round,round>=warmup,token,entered,locked,read,completed,(unsigned long long)frontObservedRetired);
+            if(!observation[@"queue_local_waits"] || [observation[@"queue_local_waits"] boolValue]==globalTokenWaits)return 1;
+            printf("GPU_COMPLETION_OBSERVATION round=%u measured=%u token=%llu poll_entered_ticks=%llu poll_locked_ticks=%llu timing_read_ticks=%llu completed_ticks=%llu api_observed_ticks=%llu wake_requests=%llu token_waits=%llu queue_local_waits=%u\n",
+                round,round>=warmup,token,entered,locked,read,completed,(unsigned long long)frontObservedRetired,wakes,waits,!globalTokenWaits);
         }
         fflush(stdout);
     }}

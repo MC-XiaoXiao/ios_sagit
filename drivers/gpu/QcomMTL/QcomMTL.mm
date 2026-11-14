@@ -601,7 +601,8 @@ public:
     mach_timebase_info_data_t _gpuTimebase;
     BOOL _timingUnsupported;
     uint64_t _nativeProgress;
-    BOOL _pollScheduled,_retryScheduled,_markerOnly,_observeCompletion;
+    BOOL _pollScheduled,_retryScheduled,_markerOnly,_observeCompletion,_globalTokenWaits;
+    NSHashTable<QcomMTLCommandBuffer *> *_nativeTokenWaiters; // weak; transport lock; this queue's tokens only
     mach_port_t _completionPort;
     dispatch_source_t _completionSource;
     uint64_t _eventWakeups,_eventRetired,_watchdogRetired,_nextCompletionReport;
@@ -675,7 +676,7 @@ public:
     BOOL _awaitingRetirement,_inRetirement,_nativeAdmitted;
     BOOL _presentationsSubmitted,_writesDrawable;
     BOOL _cleanupStarted,_cleanupFinished;
-    uint64_t _completionToken,_timingIdentity,_completionPublished;
+    uint64_t _completionToken,_timingIdentity,_completionPublished,_nativeWakeRequests,_nativeTokenWaits;
     MetalExecutionTiming::Interval *_gpuTiming;
     uint64_t _localEventDeadline;
     NSUInteger _nextOperation;
@@ -4098,6 +4099,8 @@ static bool makeBlitDispatch(const GPU::Blit::ComputePlan &plan,GPU::Shader::Dis
     _executionLock=[NSLock new];_ready=[NSMutableArray new];_retiring=[NSMutableArray new];
     _fenceUpdates=[NSMutableArray new];
     _eventUpdates=[NSMutableArray new];
+    _nativeTokenWaiters=[NSHashTable weakObjectsHashTable];
+    if(!_nativeTokenWaiters)return nil;
     _worker = dispatch_queue_create("QcomMTL.submit", DISPATCH_QUEUE_SERIAL);
     _callbacks = dispatch_queue_create("QcomMTL.callbacks", DISPATCH_QUEUE_SERIAL);
     _cleanup = dispatch_queue_create("QcomMTL.retired-resources", DISPATCH_QUEUE_SERIAL);
@@ -4228,6 +4231,13 @@ static bool makeBlitDispatch(const GPU::Blit::ComputePlan &plan,GPU::Shader::Dis
     // timers, extra Family calls or change to submission/retirement policy.
     [_orderLock lock];BOOL allowed=!_hasSubmitted;
     if(allowed)_observeCompletion=YES;
+    [_orderLock unlock];return allowed;
+}
+- (BOOL)qcomUseGlobalTokenWaits {
+    // Matched project control only. Freeze before submission; ordinary queues
+    // keep own-token waits local and retain device-wide admission wakeups.
+    [_orderLock lock];BOOL allowed=!_hasSubmitted;
+    if(allowed)_globalTokenWaits=YES;
     [_orderLock unlock];return allowed;
 }
 - (id<MTLCommandBuffer>)commandBufferWithDescriptor:(MTLCommandBufferDescriptor *)descriptor {
@@ -4425,7 +4435,7 @@ static bool makeBlitDispatch(const GPU::Blit::ComputePlan &plan,GPU::Shader::Dis
     }
 }
 - (void)pollNative:(BOOL)watchdog {
-    NSArray *wakeups=nil,*failedQueues=nil;
+    NSArray *wakeups=nil,*tokenWakeups=nil,*failedQueues=nil;
     const auto entered=_observeCompletion?mach_absolute_time():0;
     [_owner->_transportLock lock];
     const auto locked=entered?mach_absolute_time():0;
@@ -4465,6 +4475,7 @@ static bool makeBlitDispatch(const GPU::Blit::ComputePlan &plan,GPU::Shader::Dis
         if(!status && _completions.pending() && (!now || now<_nativeProgress || now-_nativeProgress>=2000000000ULL))status=kIOReturnTimeout;
         if(status)[self failNative:status];
         if(retired || status) {
+            tokenWakeups=_nativeTokenWaiters.allObjects;[_nativeTokenWaiters removeAllObjects];
             wakeups=_owner->_nativeWaiters.allObjects;[_owner->_nativeWaiters removeAllObjects];
         }
         if(status)failedQueues=_owner->_nativeQueues.allObjects;
@@ -4472,14 +4483,21 @@ static bool makeBlitDispatch(const GPU::Blit::ComputePlan &plan,GPU::Shader::Dis
     } @finally {[_owner->_transportLock unlock];}
     // Never take a queue order/condition lock while holding the transport
     // lock on this callback path. Waiters recheck their own exact token.
+    for(QcomMTLCommandBuffer *buffer in tokenWakeups)[buffer wake];
     for(QcomMTLCommandBuffer *buffer in wakeups)[buffer wake];
     for(QcomMTLCommandQueue *queue in failedQueues)[queue wakeForNativeError];
 }
 - (kern_return_t)waitNative:(uint64_t)token buffer:(QcomMTLCommandBuffer *)buffer allQueues:(BOOL)all {
     if(_completionError)return _completionError;
     if(all?_owner->_nativeJobs!=0:_retiredToken<token) {
-        [buffer->_condition lock];buffer->_blocked=YES;[buffer->_condition unlock];
-        [_owner->_nativeWaiters addObject:buffer];return kIOReturnNotReady;
+        [buffer->_condition lock];buffer->_blocked=YES;
+        if(!all && _observeCompletion)++buffer->_nativeTokenWaits;
+        [buffer->_condition unlock];
+        // Registration and retirement use the same transport lock. An own
+        // completion cannot be missed between the token check and insertion.
+        // Device-wide admission/resource waits still need every producer.
+        NSHashTable *waiters=all || _globalTokenWaits?_owner->_nativeWaiters:_nativeTokenWaiters;
+        [waiters addObject:buffer];return kIOReturnNotReady;
     }
     return KERN_SUCCESS;
 }
@@ -4897,7 +4915,7 @@ static bool makeBlitDispatch(const GPU::Blit::ComputePlan &plan,GPU::Shader::Dis
 - (BOOL)blocked { [_condition lock];BOOL result=_blocked;[_condition unlock];return result; }
 - (void)wake {
     [_condition lock];BOOL active=_status<MTLCommandBufferStatusCompleted;
-    if(active){_blocked=NO;[_condition broadcast];}[_condition unlock];if(active)[_queue abandon];
+    if(active){if(_queue->_observeCompletion)++_nativeWakeRequests;_blocked=NO;[_condition broadcast];}[_condition unlock];if(active)[_queue abandon];
 }
 - (void)resumeEvent:(kern_return_t)status {
     [_condition lock];BOOL active=_status<MTLCommandBufferStatusCompleted;
@@ -5088,7 +5106,8 @@ static bool makeBlitDispatch(const GPU::Blit::ComputePlan &plan,GPU::Shader::Dis
         const auto observed=_gpuTiming->completion();
         if(observed.token && observed.token==_completionToken && observed.read<=_completionPublished)
             result=@{@"token":@(observed.token),@"poll_entered":@(observed.entered),
-                     @"poll_locked":@(observed.locked),@"timing_read":@(observed.read),@"completed":@(_completionPublished)};
+                     @"poll_locked":@(observed.locked),@"timing_read":@(observed.read),@"completed":@(_completionPublished),
+                     @"wake_requests":@(_nativeWakeRequests),@"token_waits":@(_nativeTokenWaits),@"queue_local_waits":@(!_queue->_globalTokenWaits)};
     }
     [_condition unlock];return result;
 }
