@@ -629,6 +629,7 @@ static int registryInfo(bool statisticsOnly=false,bool failuresOnly=false)
         "GPUPreemptionProbeSwitchStateV1","GPUPreemptionProbeRingStateV1",
         "GPUPreemptionProbePrivateRootPassed","GPUPreemptionProbeRootsV1",
         "GPUPriorityRingTimelinesV1","GPUPriorityRingVersion","GPUPriorityRingRequests","GPUPriorityRingSwitches","GPUPriorityRingTimeouts","GPUPriorityRingActive",
+        "GPUPriorityRingIdleWakeRequests","GPUPriorityRingIdleWakeVerified",
             "GPUIndexSnapshotReuseVersion","GPUIndexLastEncodedSnapshotReuseHits","GPUIndexLastEncodedSnapshotAvoidedBytes",
         "IOGPUNativeComputePrivateMemoryVersion","IOGPUNativeGraphicsPrivateMemoryVersion","GPUPrivateMemoryLiveBytes","GPUPrivateMemoryJobs","GPUPrivateMemorySubmittedBytes",
         "GPURecoveryAttempts","GPURecoveryCount","GPURecoveryStage","GPURecoveryResult",
