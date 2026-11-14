@@ -19,9 +19,10 @@ static uint32_t expected(uint32_t value,unsigned steps) {
     }
     return value;
 }
-static int run(id<MTLDevice> device,bool checkpoints=false) {
-    constexpr unsigned maxBackgrounds=16,steps=1024;
-    const unsigned backgrounds=checkpoints?1:16,rounds=checkpoints?8:24,warmup=checkpoints?2:4;
+static int run(id<MTLDevice> device,bool checkpoints=false,bool deadline=false) {
+    constexpr unsigned maxBackgrounds=16;
+    const unsigned steps=deadline?8192:1024;
+    const unsigned backgrounds=checkpoints || deadline?1:16,rounds=checkpoints || deadline?8:24,warmup=checkpoints || deadline?2:4;
     const unsigned dispatches=checkpoints?256:1,words=checkpoints?512:65536;
     NSError *error=nil;
     NSString *source=@R"MSL(
@@ -62,6 +63,7 @@ kernel void priority_work(device uint *output [[buffer(0)]],constant uint2 &p [[
     printf("GPU_CONTENTION_SETUP bg_priority=2 fg_priority=0 background_jobs=%u words=%u iterations=%u rounds=%u warmup=%u compile_cpu_ns=%.0f system_frames=0\n",
         backgrounds,words,steps,rounds,warmup,ns(compileEnd-compileBegin));
     if(checkpoints)printf("GPU_IB_CHECKPOINT_SETUP background_buffers=1 background_dispatches=%u words_per_dispatch=%u same_command_buffer=1 system_frames=0\n",dispatches,words);
+    if(deadline)puts("GPU_PREEMPT_DEADLINE_SETUP background_buffers=1 background_dispatches=1 words=65536 iterations=8192 real_checkpoint_required=1 system_frames=0");
     for(unsigned round=0;round<rounds;++round) {@autoreleasepool {
         id<MTLCommandBuffer> buffers[maxBackgrounds+1];
         uint32_t seeds[maxBackgrounds+1];const auto encodeBegin=mach_absolute_time();
