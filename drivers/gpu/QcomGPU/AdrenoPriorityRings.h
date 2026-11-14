@@ -189,6 +189,15 @@ template<class Registers> class PriorityEngine {
 public:
     uint64_t requests=0,switches=0,timeouts=0;
     uint32_t failureCode=0,failureValues[8]{};
+    void captureExternalFault() {
+        // Family restart and submission watchdogs can stop us before the CP
+        // switch deadline. Preserve that exact hardware state in the existing
+        // first-failure record; code13 identifies the external fault path.
+        if(!configured || failureCode)return;
+        r.acquire();
+        failed(13,{r.read(ContextSwitch),r.read(RBBase),r.read(RBBase+4),
+            r.read(RBRead),r.read(RBWrite),desired[current],record(target).read,record(target).write});
+    }
     explicit PriorityEngine(Registers &registers):r(registers){}
     PriorityEngine(const PriorityEngine &)=delete;PriorityEngine &operator=(const PriorityEngine &)=delete;
     bool ready() const{return !broken && channels[0].engine.ready();}
