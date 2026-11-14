@@ -361,7 +361,7 @@ class PipelineEncoder {
         r(REG_A5XX_UCHE_CACHE_INVALIDATE_MAX_LO,0); r(REG_A5XX_UCHE_CACHE_INVALIDATE_MAX_HI,0);
         r(REG_A5XX_UCHE_CACHE_INVALIDATE,0x12); idle();
     }
-    void restore(bool raster=false,bool preserveUCHE=false,bool preserveDirtyColor=false) {
+    uint32_t restore(bool raster=false,bool preserveUCHE=false,bool preserveDirtyColor=false) {
         if(!raster)drainPendingColor();
         if(!raster)colorMemoryPublished=false;
         rasterCache.valid=false;
@@ -369,7 +369,8 @@ class PipelineEncoder {
         rasterRegisterFiltering=false;
         if(!reuse)rasterState.invalidate();
         rasterBaselineValid=false;
-        idle(); uint32_t mode[] = {gmem?3u:1u,0,0,gmem?16u:0u,0};
+        idle();const uint32_t stateBegin=e.size();
+        uint32_t mode[] = {gmem?3u:1u,0,0,gmem?16u:0u,0};
         if(!preserveDirtyColor)p(0x6c,mode,5);
         // SP/RBCCU can lose non-context state in runtime power collapse.
         // Reassert the A5xx 64-bit addressing contract after domain resume,
@@ -380,7 +381,7 @@ class PipelineEncoder {
         uint32_t skip = 0; p(0x1d,&skip,1); // no inherited IB2 skip state
         if(!preserveUCHE)invalidateUCHE();
         r(REG_A5XX_HLSQ_UPDATE_CNTL,0xfffff);
-        if(reuse){rasterBaselineValid=status==GPU::Result::Success;return;}
+        if(reuse){rasterBaselineValid=status==GPU::Result::Success;return stateBegin;}
         r(REG_A5XX_PC_RESTART_INDEX,0xffffffff); r(REG_A5XX_PC_RASTER_CNTL,0x12);
         r(REG_A5XX_UNKNOWN_E292,0); r(REG_A5XX_UNKNOWN_E292+1,0);
         r(REG_A5XX_TPL1_TP_FS_ROTATION_CNTL,0); r(REG_A5XX_UNKNOWN_E004,0);
@@ -418,6 +419,7 @@ class PipelineEncoder {
         r(REG_A5XX_RB_CNTL,gmem?A5XX_RB_CNTL_WIDTH(gmem->width)|A5XX_RB_CNTL_HEIGHT(gmem->height):A5XX_RB_CNTL_BYPASS);
         rasterBaselineValid=raster && !gmem && status==GPU::Result::Success;
         rasterBaselineIB=ib;
+        return stateBegin;
     }
     void snapshot2D(uint64_t source,uint64_t destination,const Framebuffer2DRegion (&regions)[Framebuffer2DRegionCount]) {
         // Mesa24.3.4 fd5_blitter.c emit_setup/emit_blit, linear R8_UNORM.
@@ -1060,11 +1062,15 @@ public:
         flush(29,0); // Publish color writes before compute or texture reads.
         return status;
     }
-    GPU::Result dispatch(const GPU::Shader::Dispatch &d, const GPU::Shader::Program &program, const ShaderBuffers &bindings) {
+    GPU::Result dispatch(const GPU::Shader::Dispatch &d, const GPU::Shader::Program &program, const ShaderBuffers &bindings,
+                         ComputeRestore::Target *restores=nullptr,uint32_t restoreCount=0) {
+        if((!restores)!=(!restoreCount))return GPU::Result::Invalid;
+        for(uint32_t i=0;i<restoreCount;++i)restores[i].count=0;
         uint64_t elements=0;unsigned dimensions=0;
         if (!GPU::Shader::validInterface(program) || !GPU::Shader::dispatchFootprint(d,program,elements,dimensions)) return GPU::Result::Invalid;
         GPU::Shader::DispatchTile tiles[8];uint32_t tileCount=0;
         if (!GPU::Shader::dispatchTiles(d,tiles,tileCount)) return GPU::Result::Invalid;
+        if(restores && restoreCount<tileCount)return GPU::Result::NoResources;
         auto &memory=workspace.computeMemory;__builtin_memset(memory,0,sizeof(memory));
         uint32_t group[QGPU_THREADGROUP_CONSTANT_WORDS],images[QGPU_IMAGE_CONSTANT_WORDS],total;
         for(unsigned i=0;i<QGPU_BUFFER_SIZE_CONSTANT_WORDS;++i)memory[QGPU_BUFFER_SIZE_CONSTANT_BASE+i]=bindings.bytes[i];
@@ -1078,7 +1084,7 @@ public:
         }
         for(unsigned i=0;i<QGPU_COMPUTE_IMAGE_COUNT;++i)if(program.samplerMask&(1u<<i))memory[QGPU_SAMPLER_CONSTANT_BASE+i]=GPU::Shader::samplerInfoFlags(d.samplers[i]);
         prepareUniforms(program,bindings);
-        restore(); r(REG_A5XX_SP_SP_CNTL,0);
+        const uint32_t commonBegin=restore(); r(REG_A5XX_SP_SP_CNTL,0);
         r(REG_A5XX_HLSQ_CONTROL_0_REG,A5XX_HLSQ_CONTROL_0_REG_CSTHREADSIZE(program.threadSize)|0x880);
         r(REG_A5XX_SP_VS_CONFIG,0); r(REG_A5XX_SP_FS_CONFIG,0);
         r(REG_A5XX_HLSQ_VS_CONFIG,0); r(REG_A5XX_HLSQ_FS_CONFIG,0);
@@ -1114,9 +1120,11 @@ public:
         }
         constantSamplers(program,5);
         r(REG_A5XX_TPL1_CS_TEX_COUNT,program.textureCount);
+        const uint32_t commonEnd=e.size();
         // Code, descriptors and resources are shared by all regions. Each
         // region launches only real threads, so barriers need no masked lanes.
         for (uint32_t region=0;region<tileCount;++region) {
+        const uint32_t regionBegin=e.size();
         const auto &tile=tiles[region];uint32_t geometry[QGPU_DISPATCH_CONSTANT_WORDS];
         GPU::Shader::dispatchConstants(d,tile,geometry);
         for (unsigned i=0;i<QGPU_DISPATCH_CONSTANT_WORDS;++i) memory[QGPU_DISPATCH_CONSTANT_BASE+i]=geometry[i];
@@ -1131,6 +1139,13 @@ public:
         r(REG_A5XX_HLSQ_CS_NDRANGE_3,tile.groups[1]*tile.local[1]); r(REG_A5XX_HLSQ_CS_NDRANGE_4,0);
         r(REG_A5XX_HLSQ_CS_NDRANGE_5,tile.groups[2]*tile.local[2]); r(REG_A5XX_HLSQ_CS_NDRANGE_6,0);
         r(REG_A5XX_HLSQ_CS_KERNEL_GROUP_X,1); r(REG_A5XX_HLSQ_CS_KERNEL_GROUP_Y,1); r(REG_A5XX_HLSQ_CS_KERNEL_GROUP_Z,1);
+        if(restores) {
+            if(status==GPU::Result::Success)status=ComputeRestore::capture(e.commandSpan(commonBegin,commonEnd),e.commandSpan(regionBegin,e.size()),restores[region]);
+            if(status!=GPU::Result::Success) {
+                for(uint32_t i=0;i<restoreCount;++i)restores[i].count=0;
+                return status;
+            }
+        }
         uint32_t exec[] = {0,tile.groups[0],tile.groups[1],tile.groups[2]}; p(0x33,exec,4); idle();
         if(program.writeMask || program.imageWriteMask)shaderMemoryPublished=false;
         }

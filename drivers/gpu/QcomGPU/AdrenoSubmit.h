@@ -2,6 +2,7 @@
 #pragma once
 #include "AdrenoBackend.h"
 #include "AdrenoAddressSpace.h"
+#include "AdrenoComputeRestore.h"
 
 namespace Adreno {
 // XML registers are DWORD indices; all offsets exported here are bytes.
@@ -67,6 +68,9 @@ public:
     void rewind(const Checkpoint &point) {count=point.count;capacity=point.capacity;reserved=point.reserved;}
     bool reserveTail(uint32_t n) {if(count>capacity || n>capacity-count)return false;reserved=n;return true;}
     uint32_t size() const { return count; }
+    ComputeRestore::Span commandSpan(uint32_t first,uint32_t end) const {
+        return first<=end && end<=count?ComputeRestore::Span{words+first,end-first}:ComputeRestore::Span{nullptr,0};
+    }
     // Trusted CP accesses only. The caller owns the mapping and must publish
     // prior shader/cache writes before using a store as an event signal.
     GPU::Result writeMemory32(uint64_t address,uint32_t value) {
