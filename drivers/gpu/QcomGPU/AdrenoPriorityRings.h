@@ -16,7 +16,9 @@ constexpr unsigned ring(unsigned i){return (71+(i-1)*9)*Page;}
 constexpr unsigned cursor(unsigned i){return Roots+i*16;}
 constexpr unsigned counter(unsigned i){return Control+i*64;}
 constexpr unsigned readPointer(unsigned i){return Control+256+i*8;}
+constexpr unsigned idleGate(unsigned i){return Control+320+i*8;}
 constexpr unsigned fence(unsigned i){return Fence+(i-1)*Page;}
+static_assert(readPointer(3)+8<=idleGate(0) && idleGate(3)+8<=Control+Page,"idle gates use the existing control page");
 static_assert(record(3)+65536<Roots && ring(3)+RingDwords*4<Fence && fence(3)+Page<Bytes,"disjoint priority banks and guards");
 // KGSL d152ec623891d141ad5231ef5033c068e82ba1b1: separate privileged
 // pagetable_desc, written by CP after TABLE_UPDATE, not CPU submission state.
@@ -47,6 +49,7 @@ template<class Registers> class PriorityEngine {
     uint64_t requestedAt=0;uint32_t outgoingWrite=0;
     uint32_t desired[PriorityRings::Count]{},heldRead[PriorityRings::Count]{};
     uint32_t acknowledged[PriorityRings::Count]{},lastProgress[PriorityRings::Count]{};
+    uint32_t wakeSequence[PriorityRings::Count]{};
     struct View {
         PriorityEngine &owner;unsigned id;
         uint32_t read(uint32_t reg){return owner.read(id,reg);}
@@ -112,7 +115,8 @@ template<class Registers> class PriorityEngine {
             const auto &p=record(i);
             if(p.magic!=PreemptionProbe::Magic || p.control!=RingControl || p.base!=base(i) ||
                 p.counter!=arenaVA+counter(i) || p.readAddress!=(i?arenaVA+readPointer(i):primaryReadVA) ||
-                p.read>=RingDwords || p.write>=RingDwords || arena[(cursor(i)+12)/4]!=Guard)return false;
+                p.read>=RingDwords || p.write>=RingDwords || arena[(cursor(i)+12)/4]!=Guard ||
+                arena[idleGate(i)/4]!=wakeSequence[i] || arena[idleGate(i)/4+1]!=Guard)return false;
             if(guardPages)for(unsigned n=PriorityRings::record(i)+65536;n<PriorityRings::record(i)+RecordPages*Page;n+=4)if(arena[n/4]!=Guard)return false;
         }
         if(guardPages) {
@@ -151,6 +155,14 @@ template<class Registers> class PriorityEngine {
             if(saved.write!=outgoingWrite || ((saved.read-heldRead[current])&(RingDwords-1))>
                 ((outgoingWrite-heldRead[current])&(RingDwords-1)))
                 return failed(5,{saved.read,heldRead[current],saved.write,outgoingWrite,desired[current],incoming.write,restoredRead,irq});
+            if(saved.read==outgoingWrite) {
+                // The saved resume PC, unlike MMIO fetch lookahead, proves the
+                // outgoing tail was consumed. Acquire its real fence and ME
+                // marker before advancing the CPU floor past that last marker.
+                uint32_t completed=0;const auto status=channels[current].engine.poll(completed);
+                if(status!=GPU::Result::Success){broken=true;return status;}
+                if(completed==channels[current].engine.lastIssued())acknowledged[current]=outgoingWrite;
+            }
             r.write(InterruptClear,SwitchIRQ);current=target;pending=false;++switches;
             r.write(RBWrite,desired[current]);
         }
@@ -178,13 +190,34 @@ template<class Registers> class PriorityEngine {
         const uint64_t ttbr=root[0]|(uint64_t(root[1])<<32);
         const PageTableContext context{ttbr,kernelRoot};
         if((ttbr!=kernelRoot && !context.valid()) || root[2] || root[3]!=PriorityRings::Guard)return failed(9,{next,root[0],root[1],root[2],root[3]});
+        bool wake=false;
+        // A late request can arrive after the old ring consumed its last yield.
+        // Only an actually completed, empty kernel-root ring can be awakened;
+        // a running IB continues to its existing checkpoint without extra work.
+        if(channels[current].engine.lastIssued()==channels[current].engine.lastCompleted() &&
+            r.read(RBRead)==desired[current] && r.read(RBWrite)==desired[current]) {
+            const auto *out=arena+PriorityRings::cursor(current)/4;
+            if((out[0]|(uint64_t(out[1])<<32))!=kernelRoot || out[2] || wakeSequence[current]==UINT32_MAX)
+                return failed(14,{current,out[0],out[1],out[2],wakeSequence[current]});
+            const auto result=channels[current].engine.wakeForPreemption(arenaVA+PriorityRings::idleGate(current),wakeSequence[current]+1);
+            if(result==GPU::Result::Busy)return GPU::Result::Success;
+            if(result!=GPU::Result::Success)return failed(14,{current,uint32_t(result)});
+            ++wakeSequence[current];wake=true;
+        }
         auto *mmu=arena+PriorityRings::MMU/4;
         mmu[2]=uint32_t(ttbr);mmu[3]=uint32_t(ttbr>>32);mmu[5]=root[2];
         record(next).write=desired[next];r.publish();
         const uint64_t address=arenaVA+PriorityRings::record(next);
         r.write(RestoreAddress,uint32_t(address));r.write(RestoreAddress+4,uint32_t(address>>32));
         target=next;outgoingWrite=desired[current];requestedAt=r.nanoseconds();pending=true;++requests;
-        r.write(ContextSwitch,1);return GPU::Result::Success;
+        r.write(ContextSwitch,1);
+        if(wake) {
+            // Publish the request before releasing the CPU-owned gate. The
+            // outgoing WPTR was written before the request; do not touch it
+            // after hardware may have restored a different ring.
+            r.publish();arena[PriorityRings::idleGate(current)/4]=wakeSequence[current];r.publish();
+        }
+        return GPU::Result::Success;
     }
 public:
     uint64_t requests=0,switches=0,timeouts=0;
@@ -237,6 +270,7 @@ public:
             for(unsigned n=0;n<64/4;++n)arena[counter(i)/4+n]=0;
             auto *cursor=arena+PriorityRings::cursor(i)/4;cursor[0]=uint32_t(root);cursor[1]=uint32_t(root>>32);cursor[2]=0;
             arena[readPointer(i)/4]=p.read;arena[readPointer(i)/4+1]=0;
+            wakeSequence[i]=0;arena[idleGate(i)/4]=0;
             desired[i]=p.write;heldRead[i]=acknowledged[i]=lastProgress[i]=p.read;
         }
         auto *mmu=arena+MMU/4;mmu[0]=0x3618cda3;mmu[1]=0;mmu[2]=uint32_t(root);mmu[3]=uint32_t(root>>32);mmu[4]=0xdecafbad;mmu[5]=0;

@@ -401,6 +401,24 @@ public:
         broken=true;return GPU::Result::Timeout;
     }
     GPU::Result probePreemption(const PreemptionProbeMemory &,PreemptionProbeReport &);
+    GPU::Result wakeForPreemption(uint64_t gate,uint32_t value) {
+        if(!ready() || !saveVA || !progressVA || !value || (gate&3) || !deviceRange(gate,4) || issued!=completed)
+            return GPU::Result::Invalid;
+        if(!refreshRead())return GPU::Result::Fault;
+        if(read!=write)return GPU::Result::Busy;
+        uint32_t words[16]{};Encoder e(words,16);
+        // PFP must not reach the fresh yield before the CPU has requested the
+        // switch. WAIT_FOR_ME orders its parser behind the ME memory wait.
+        if(e.waitMemoryGTE(gate,value)!=GPU::Result::Success || e.packet(0x13,nullptr,0)!=GPU::Result::Success)
+            return GPU::Result::Invalid;
+        if(((read-write-1)&(RingDwords-1))<e.size()+10)return GPU::Result::Busy;
+        for(unsigned i=0;i<e.size();++i)put(words[i]);
+        publishProgress();put(packet7(0x1c,1));put(1);
+        const uint32_t yield[]={0,0,1,1};put(packet7(0x6b,4));for(auto word:yield)put(word);
+        // No user job, execution receipt or completion fence is manufactured.
+        // The controller releases gate only AFTER writing ContextSwitch=1.
+        r.publish();r.write(RBWrite,write);return GPU::Result::Success;
+    }
     // Optional startup proof, under the GPU gate and kernel page table. All
     // cells stay in the CPU-NC kernel fence page, which no user job maps.
     // This proves the CP primitive only; it does not enable native events.
