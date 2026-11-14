@@ -26,7 +26,7 @@ static uint32_t expected(uint32_t value,unsigned steps) {
     }
     return value;
 }
-static int run(id<MTLDevice> device,bool checkpoints=false,bool deadline=false,bool replay=false,bool duplicate=false,bool foregroundSubmissionQoS=false,bool completionObservation=false,bool globalTokenWaits=false,bool stateReplay=false) {
+static int run(id<MTLDevice> device,bool checkpoints=false,bool deadline=false,bool replay=false,bool duplicate=false,bool foregroundSubmissionQoS=false,bool completionObservation=false,bool globalTokenWaits=false,bool stateReplay=false,unsigned foregroundDelayUS=0) {
     constexpr unsigned maxBackgrounds=16;
     const unsigned steps=deadline || replay?8192:1024;
     const unsigned backgrounds=checkpoints || deadline || replay?1:16,rounds=checkpoints || deadline || replay?8:24,warmup=checkpoints || deadline || replay?2:4;
@@ -155,6 +155,7 @@ kernel void priority_work(device uint *output [[buffer(0)]],constant uint2 &p [[
     if(checkpoints)printf("GPU_IB_CHECKPOINT_SETUP background_buffers=1 background_dispatches=%u words_per_dispatch=%u same_command_buffer=1 system_frames=0\n",dispatches,words);
     if(deadline)puts("GPU_PREEMPT_DEADLINE_SETUP background_buffers=1 background_dispatches=1 words=65536 iterations=8192 real_checkpoint_required=1 system_frames=0");
     if(replay)printf("GPU_PREEMPT_REPLAY_SETUP background_buffers=1 background_dispatches=1 words=65536 iterations=8192 atomic_entry_exit=1 duplicate_foreground=%u system_frames=0\n",duplicate);
+    if(foregroundDelayUS)printf("GPU_PREEMPT_DELAY_SETUP after_scheduled_us=%u cpu_delay_is_not_execution_proof=1\n",foregroundDelayUS);
     for(unsigned round=0;round<rounds;++round) {@autoreleasepool {
         id<MTLCommandBuffer> buffers[maxBackgrounds+1];
         uint32_t seeds[maxBackgrounds+1];const auto encodeBegin=mach_absolute_time();
@@ -202,6 +203,7 @@ kernel void priority_work(device uint *output [[buffer(0)]],constant uint2 &p [[
         const auto bgCommitEnd=mach_absolute_time();
         [buffers[0] waitUntilScheduled];
         unsigned scheduled=0;for(unsigned n=0;n<backgrounds;++n)if(buffers[n].status>=MTLCommandBufferStatusScheduled)++scheduled;
+        if(foregroundDelayUS)usleep(foregroundDelayUS);
         const auto frontCommitBegin=mach_absolute_time();[buffers[backgrounds] commit];
         const auto frontCommitEnd=mach_absolute_time();[buffers[backgrounds] waitUntilCompleted];
         const auto frontObservedRetired=mach_absolute_time();
