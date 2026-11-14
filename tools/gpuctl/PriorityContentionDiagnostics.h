@@ -12,6 +12,9 @@
 - (BOOL)qcomObserveCompletion;
 - (BOOL)qcomUseGlobalTokenWaits;
 - (NSDictionary *)qcomCompletionObservation;
+- (NSDictionary *)qcomComputePrivateMemoryStatistics;
+- (NSDictionary *)qcomComputeAuxiliaryConstantStatistics;
+- (NSDictionary *)qcomUniformBufferLayout;
 @end
 
 namespace PriorityContention {
@@ -23,7 +26,7 @@ static uint32_t expected(uint32_t value,unsigned steps) {
     }
     return value;
 }
-static int run(id<MTLDevice> device,bool checkpoints=false,bool deadline=false,bool replay=false,bool duplicate=false,bool foregroundSubmissionQoS=false,bool completionObservation=false,bool globalTokenWaits=false) {
+static int run(id<MTLDevice> device,bool checkpoints=false,bool deadline=false,bool replay=false,bool duplicate=false,bool foregroundSubmissionQoS=false,bool completionObservation=false,bool globalTokenWaits=false,bool stateReplay=false) {
     constexpr unsigned maxBackgrounds=16;
     const unsigned steps=deadline || replay?8192:1024;
     const unsigned backgrounds=checkpoints || deadline || replay?1:16,rounds=checkpoints || deadline || replay?8:24,warmup=checkpoints || deadline || replay?2:4;
@@ -52,12 +55,53 @@ kernel void priority_work(device uint *output [[buffer(0)]],constant uint2 &p [[
     atomic_fetch_add_explicit(&visits[i*2+1],1u,memory_order_relaxed);
 }
 )MSL";
+    if(stateReplay) {
+        NSMutableString *rich=[NSMutableString stringWithString:@R"MSL(
+#include <metal_stdlib>
+using namespace metal;
+kernel void priority_work(device uint *output [[buffer(0)]],constant uint2 &p [[buffer(1)]],
+    device atomic_uint *visits [[buffer(2)]],constant uint *uniforms [[buffer(3)]],
+    texture2d<uint,access::read> image [[texture(0)]],uint i [[thread_position_in_grid]],
+    uint lane [[thread_index_in_threadgroup]]) {
+    atomic_fetch_add_explicit(&visits[i*2],1u,memory_order_relaxed);
+    uint a[128];for(uint j=0;j<128u;++j)a[j]=(j*1664525u)^p.y^(i*1013904223u);
+    threadgroup uint sharedValues[64];sharedValues[lane]=(i*747796405u)^p.y;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint value=i^p.y;
+    for(uint j=0;j<p.x;++j)value=value*1664525u+1013904223u;
+)MSL"];
+        [rich appendString:@"const uint table[512]={"];
+        for(unsigned i=0;i<512;++i)[rich appendFormat:@"%s%uu",i?",":"",(i*1664525u+1013904223u)^(i*i*17u)];
+        [rich appendString:@R"MSL(};
+    uint k=(value^p.y)&127u;
+    output[i]=value+a[k]*3u+sharedValues[(lane+17u)&63u]*5u+uniforms[(i*17u)&31u]*7u+
+        image.read(uint2(i&63u,(i>>6u)&63u)).x*11u+table[(value+i)&511u]*13u;
+    atomic_fetch_add_explicit(&visits[i*2+1],1u,memory_order_relaxed);
+}
+)MSL"];
+        source=rich;
+    }
     const auto compileBegin=mach_absolute_time();
     auto library=[device newLibraryWithSource:source options:nil error:&error];
     auto function=library?[library newFunctionWithName:@"priority_work"]:nil;
     auto pipeline=function?[device newComputePipelineStateWithFunction:function error:&error]:nil;
     const auto compileEnd=mach_absolute_time();
     if(!pipeline){fprintf(stderr,"Priority workload compilation: %s\n",error.localizedDescription.UTF8String);return 1;}
+    if(stateReplay) {
+        auto diagnostic=(id<QcomPriorityQueueDiagnostics>)pipeline;
+        if(![pipeline respondsToSelector:@selector(qcomComputePrivateMemoryStatistics)] ||
+           ![pipeline respondsToSelector:@selector(qcomComputeAuxiliaryConstantStatistics)] ||
+           ![pipeline respondsToSelector:@selector(qcomUniformBufferLayout)])return 1;
+        auto memory=[diagnostic qcomComputePrivateMemoryStatistics],aux=[diagnostic qcomComputeAuxiliaryConstantStatistics],ubo=[diagnostic qcomUniformBufferLayout];
+        if([memory[@"per_fiber"] unsignedIntValue]!=512 || pipeline.staticThreadgroupMemoryLength!=256 ||
+           [aux[@"bytes"] unsignedIntValue]!=8192 || ![aux[@"pointers"] unsignedIntValue] ||
+           [ubo[@"mask"] unsignedIntValue]!=((1u<<1)|(1u<<3)) || ![ubo[@"ranges"] unsignedIntValue]) {
+            fprintf(stderr,"GPU_PREEMPT_STATE_LAYOUT private=%u shared=%lu aux=%u pointers=%u ubo_mask=%u ranges=%u\n",
+                [memory[@"per_fiber"] unsignedIntValue],(unsigned long)pipeline.staticThreadgroupMemoryLength,
+                [aux[@"bytes"] unsignedIntValue],[aux[@"pointers"] unsignedIntValue],[ubo[@"mask"] unsignedIntValue],[ubo[@"ranges"] unsignedIntValue]);return 1;
+        }
+        puts("GPU_PREEMPT_STATE_LAYOUT private_per_fiber=512 shared_bytes=256 aux_bytes=8192 ubo_mask=10 image_r32uint=1 verified=1");
+    }
     auto background=[device newCommandQueueWithMaxCommandBufferCount:backgrounds];
     auto foreground=[device newCommandQueue];
     if(![background respondsToSelector:@selector(setGPUPriority:)] || ![foreground respondsToSelector:@selector(setGPUPriority:)])return 1;
@@ -86,6 +130,16 @@ kernel void priority_work(device uint *output [[buffer(0)]],constant uint2 &p [[
             visits[n]=[device newBufferWithLength:count*8+guard*2 options:MTLResourceStorageModeShared];
             if(!visits[n].contents)return 1;
         }
+    }
+    id<MTLBuffer> uniforms[maxBackgrounds+1]{},imageBacking[maxBackgrounds+1]{};
+    id<MTLTexture> images[maxBackgrounds+1]{};
+    if(stateReplay)for(unsigned n=0;n<=backgrounds;++n) {
+        uniforms[n]=[device newBufferWithLength:128+guard*2 options:MTLResourceStorageModeShared];
+        imageBacking[n]=[device newBufferWithLength:16384+guard*2 options:MTLResourceStorageModeShared];
+        auto td=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR32Uint width:64 height:64 mipmapped:NO];
+        td.storageMode=MTLStorageModeShared;td.usage=MTLTextureUsageShaderRead;
+        images[n]=[imageBacking[n] newTextureWithDescriptor:td offset:guard bytesPerRow:256];
+        if(!uniforms[n].contents || !imageBacking[n].contents || !images[n])return 1;
     }
     id<MTLBuffer> parametersBuffer=nil;
     if(checkpoints) {
@@ -119,10 +173,18 @@ kernel void priority_work(device uint *output [[buffer(0)]],constant uint2 &p [[
                 memset(static_cast<uint8_t *>(visits[n].contents)+guard,0,(front?256u:words*dispatches)*8);
             }
             seeds[n]=0x601a0033u+round*0x131u+n;
+            if(stateReplay) {
+                memset(uniforms[n].contents,0xa5,uniforms[n].length);memset(imageBacking[n].contents,0xa5,imageBacking[n].length);
+                auto *u=static_cast<uint32_t *>(uniforms[n].contents)+guard/4;
+                auto *pixels=static_cast<uint32_t *>(imageBacking[n].contents)+guard/4;
+                for(unsigned i=0;i<32;++i)u[i]=(i*1664525u)^seeds[n]^0x24ace731u;
+                for(unsigned i=0;i<4096;++i)pixels[i]=(i*747796405u)^seeds[n]^0x7bc19a53u;
+            }
             buffers[n]=[(front?foreground:background) commandBuffer];
             auto encoder=[buffers[n] computeCommandEncoder];if(!encoder)return 1;
             [encoder setComputePipelineState:pipeline];
             if(replay)[encoder setBuffer:visits[n] offset:guard atIndex:2];
+            if(stateReplay){[encoder setBuffer:uniforms[n] offset:guard atIndex:3];[encoder setTexture:images[n] atIndex:0];}
             for(unsigned dispatch=0;dispatch<(front?1:dispatches);++dispatch) {
                 const uint32_t parameters[]={front?8u:steps,seeds[n]+dispatch*0x1701u};
                 [encoder setBuffer:outputs[n] offset:guard+dispatch*words*4 atIndex:0];
@@ -156,9 +218,27 @@ kernel void priority_work(device uint *output [[buffer(0)]],constant uint2 &p [[
                 const bool payload=at>=guard/4 && at<guard/4+count;
                 const unsigned index=payload?at-guard/4:0;
                 const unsigned dispatch=n==backgrounds?0:index/words;
-                const uint32_t wanted=payload?expected((n==backgrounds?index:index%words)^(seeds[n]+dispatch*0x1701u),n==backgrounds?8u:steps):0xa5a5a5a5u;
+                uint32_t wanted=payload?expected((n==backgrounds?index:index%words)^(seeds[n]+dispatch*0x1701u),n==backgrounds?8u:steps):0xa5a5a5a5u;
+                if(stateReplay && payload) {
+                    const uint32_t v=wanted,seed=seeds[n],k=(v^seed)&127u,t=(v+index)&511u;
+                    wanted+=((k*1664525u)^seed^(index*1013904223u))*3u;
+                    wanted+=((((index&~63u)+((index+17u)&63u))*747796405u)^seed)*5u;
+                    wanted+=((((index*17u)&31u)*1664525u)^seed^0x24ace731u)*7u;
+                    wanted+=(((index&4095u)*747796405u)^seed^0x7bc19a53u)*11u;
+                    wanted+=((t*1664525u+1013904223u)^(t*t*17u))*13u;
+                }
                 if(data[at]!=wanted){fprintf(stderr,"Priority readback mismatch round=%u job=%u word=%u\n",round,n,at);return 1;}
                 if(payload)++checkedWords;else checkedGuards+=4;
+            }
+            if(stateReplay)for(unsigned resource=0;resource<2;++resource) {
+                auto input=resource?imageBacking[n]:uniforms[n];const unsigned length=resource?4096:32;
+                const auto *values=static_cast<const uint32_t *>(input.contents);
+                for(unsigned at=0;at<input.length/4;++at) {
+                    const bool payload=at>=guard/4 && at<guard/4+length;const unsigned i=at-guard/4;
+                    const uint32_t wanted=payload?(i*(resource?747796405u:1664525u))^seeds[n]^(resource?0x7bc19a53u:0x24ace731u):0xa5a5a5a5u;
+                    if(values[at]!=wanted){fprintf(stderr,"GPU_PREEMPT_STATE_INPUT_MISMATCH round=%u job=%u resource=%u word=%u\n",round,n,resource,at);return 1;}
+                    if(!payload)checkedGuards+=4;
+                }
             }
             if(replay) {
                 const auto *counts=static_cast<const uint32_t *>(visits[n].contents);
@@ -213,6 +293,7 @@ kernel void priority_work(device uint *output [[buffer(0)]],constant uint2 &p [[
         latency.size(),quantile(50),quantile(95),quantile(99),longFrames,bracketed,(unsigned long long)checkedWords,(unsigned long long)checkedGuards);
     if(checkpoints)printf("GPU_IB_CHECKPOINT_DONE samples=%zu bracketed=%u full_readback=pass result=pass in_job_native_switch_requires_history=1\n",latency.size(),bracketed);
     if(replay)printf("GPU_PREEMPT_REPLAY_DONE invocations=%llu entries=1 exits=1 full_readback=pass result=pass in_dispatch_switch_requires_history=1\n",(unsigned long long)checkedInvocations);
+    if(stateReplay)puts("GPU_PREEMPT_STATE_DONE private_shared_aux_ubo_image=pass input_guards=pass result=pass interrupted_state_requires_native_history=1");
     return 0;
 }
 }
