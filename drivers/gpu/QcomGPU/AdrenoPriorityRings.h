@@ -109,6 +109,17 @@ template<class Registers> class PriorityEngine {
         }
         broken=true;if(timeout)++timeouts;return timeout?GPU::Result::Timeout:GPU::Result::Fault;
     }
+    bool guardPage(unsigned offset) const {
+        // enable() requires an 8-byte aligned CPU arena; every guard starts on
+        // a 4KiB boundary. The backing is ordinary CPU-NC RAM, not MMIO. Read
+        // both 32-bit guard words in one aligned load without changing coverage
+        // or the acquire/barrier and switch-boundary validation points.
+        using Pair=uint64_t __attribute__((__may_alias__));
+        constexpr uint64_t expected=uint64_t(PriorityRings::Guard)|(uint64_t(PriorityRings::Guard)<<32);
+        const auto *pairs=reinterpret_cast<const volatile Pair *>(arena+offset/4);
+        for(unsigned i=0;i<PriorityRings::Page/sizeof(Pair);++i)if(pairs[i]!=expected)return false;
+        return true;
+    }
     bool intact(bool guardPages=true) {
         using namespace PriorityRings;
         for(unsigned i=0;i<Count;++i) {
@@ -117,12 +128,11 @@ template<class Registers> class PriorityEngine {
                 p.counter!=arenaVA+counter(i) || p.readAddress!=(i?arenaVA+readPointer(i):primaryReadVA) ||
                 p.read>=RingDwords || p.write>=RingDwords || arena[(cursor(i)+12)/4]!=Guard ||
                 arena[idleGate(i)/4]!=wakeSequence[i] || arena[idleGate(i)/4+1]!=Guard)return false;
-            if(guardPages)for(unsigned n=PriorityRings::record(i)+65536;n<PriorityRings::record(i)+RecordPages*Page;n+=4)if(arena[n/4]!=Guard)return false;
+            if(guardPages && !guardPage(PriorityRings::record(i)+65536))return false;
         }
         if(guardPages) {
-            for(unsigned i=1;i<Count;++i)for(unsigned n=ring(i)+RingDwords*4;n<ring(i)+RingDwords*4+Page;n+=4)
-                if(arena[n/4]!=Guard)return false;
-            for(unsigned n=Bytes-Page;n<Bytes;n+=4)if(arena[n/4]!=Guard)return false;
+            for(unsigned i=1;i<Count;++i)if(!guardPage(ring(i)+RingDwords*4))return false;
+            if(!guardPage(Bytes-Page))return false;
         }
         return true;
     }
