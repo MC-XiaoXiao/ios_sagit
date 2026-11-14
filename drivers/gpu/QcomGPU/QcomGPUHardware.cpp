@@ -1107,7 +1107,7 @@ bool QcomGPU::finishJob(Job &job, bool success)
         __asm__ volatile("dmb oshld" ::: "memory");
         const UInt64 last=cells[0]|(UInt64(cells[1])<<32),initialEnd=cells[2]|(UInt64(cells[3])<<32);
         const bool valid=job.gpuBegin && last>=job.gpuBegin && initialEnd>=job.gpuBegin && last<=job.gpuEnd && initialEnd<=job.gpuEnd;
-        kprintf("GPU_COMPUTE_RESTORE_WITNESS pid=%u seq=%u stamp=%u checkpoints=%u gpu_begin=%llu initial_replay_end=%llu helper_last=%llu gpu_end=%llu repeated=%u in_bounds=%u\n",
+        printf("GPU_COMPUTE_RESTORE_WITNESS pid=%u seq=%u stamp=%u checkpoints=%u gpu_begin=%llu initial_replay_end=%llu helper_last=%llu gpu_end=%llu repeated=%u in_bounds=%u\n",
             job.diagnosticPID,job.sequence,native->stamp,job.computeCheckpoints,job.gpuBegin,initialEnd,last,job.gpuEnd,unsigned(valid && last>initialEnd),unsigned(valid));
     }
     UInt64 gmemTicks[3]{};UInt32 gmemSamples=0;
