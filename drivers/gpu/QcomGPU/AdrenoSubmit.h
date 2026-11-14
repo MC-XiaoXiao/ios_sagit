@@ -308,13 +308,20 @@ struct PreemptionProbeReport;
 template <class Registers> class Engine {
     Registers &r;
     volatile uint32_t *ring = nullptr, *fence = nullptr;
-    uint64_t fenceVA = 0,saveVA=0,rootCursorVA=0;
+    uint64_t fenceVA = 0,saveVA=0,rootCursorVA=0,progressVA=0;
     uint32_t read = 0, write = 0, issued = 0, completed = 0;
     uint64_t executionEpoch=0;
     struct ExecutionRecord {uint32_t sequence=0;bool core=false,busy=false;} executions[ExecutionSlots]{};
     bool owned = false, online = false, broken = false;
     uint64_t read64(uint32_t reg) { return r.read(reg) | (uint64_t(r.read(reg + 4)) << 32); }
     void put(uint32_t value) { ring[write] = value; write = (write + 1) & (RingDwords - 1); }
+    void publishProgress() {
+        if(!progressVA)return;
+        // A540 PFP0x005ff112 WHERE_AM_I emits an ordered ME memory write,
+        // then WAIT_MEM_WRITES. The sampled fetch position becomes reclaimable
+        // only when this write retires, before a later yield can save its PC.
+        put(packet7(0x62,2));put(uint32_t(progressVA));put(uint32_t(progressVA>>32));
+    }
     void timestamp(uint32_t sequence) {
         put(packet7(0x46, 4)); put(4 | (1u << 31)); // CACHE_FLUSH_TS + IRQ
         put(uint32_t(fenceVA)); put(uint32_t(fenceVA >> 32)); put(sequence);
@@ -372,19 +379,19 @@ public:
             ((ringVA|completionVA)&4095) || !deviceRange(ringVA,RingDwords*4) ||
             !deviceRange(completionVA,4096))return GPU::Result::Invalid;
         ring=ringCPU;fence=fenceCPU;fenceVA=completionVA;read=write=issued=completed=0;
-        saveVA=rootCursorVA=0;++executionEpoch;for(auto &record:executions)record={};
+        saveVA=rootCursorVA=progressVA=0;++executionEpoch;for(auto &record:executions)record={};
         *fence=0;broken=false;online=true;return GPU::Result::Success;
     }
-    GPU::Result armPreemption(uint64_t record,uint64_t cursor,bool prime=false) {
+    GPU::Result armPreemption(uint64_t record,uint64_t cursor,bool prime=false,uint64_t progress=0) {
         if(!ready() || saveVA || rootCursorVA || ((record&4095) || (cursor&15)) ||
-            !deviceRange(record,65536) || !deviceRange(cursor,16) || issued!=completed || !refreshRead() || read!=write)
+            !deviceRange(record,65536) || !deviceRange(cursor,16) || (progress && ((progress&3) || !deviceRange(progress,4))) || issued!=completed || !refreshRead() || read!=write)
             return GPU::Result::Invalid;
-        saveVA=record;rootCursorVA=cursor;
+        saveVA=record;rootCursorVA=cursor;progressVA=progress;
         if(!prime)return GPU::Result::Success;
         uint32_t words[32]{};Encoder e(words,32);
         if(e.preemption(record,true)!=GPU::Result::Success || issued==UINT32_MAX)return GPU::Result::Invalid;
         for(unsigned i=0;i<e.size();++i)put(words[i]);
-        timestamp(++issued);e=Encoder(words,32);if(e.yield()!=GPU::Result::Success)return GPU::Result::Invalid;
+        publishProgress();timestamp(++issued);e=Encoder(words,32);if(e.yield()!=GPU::Result::Success)return GPU::Result::Invalid;
         for(unsigned i=0;i<e.size();++i)put(words[i]);r.publish();r.write(RBWrite,write);
         for(unsigned us=0;us<100000;us+=10) {
             uint32_t done=0;const auto status=poll(done);if(status!=GPU::Result::Success)return status;
@@ -483,7 +490,7 @@ public:
         read = r.read(RBRead);
         if (read >= RingDwords || read != r.read(RBWrite)) return GPU::Result::Busy;
         ring = ringCPU; fence = fenceCPU; fenceVA = completionVA; write = read;
-        issued = completed = 0;saveVA=rootCursorVA=0;++executionEpoch;
+        issued = completed = 0;saveVA=rootCursorVA=progressVA=0;++executionEpoch;
         for(auto &record:executions)record={};
         broken = false; owned = true;
         r.write(InterruptMask, 0);
@@ -527,7 +534,7 @@ public:
         }
         // Includes the maximum context switch, timestamps, counter packets and
         // one coalesced dependency wait. The caller reserves this until post.
-        return ((read-write-1)&(RingDwords-1))>=(saveVA?22u:4u)*count+(saveVA?192:128);
+        return ((read-write-1)&(RingDwords-1))>=(saveVA?25u:4u)*count+(saveVA?192:128);
     }
     GPU::Result postBatch(const IndirectBuffer *buffers,uint32_t count,uint32_t &sequence,const PageTableContext *context=nullptr,ExecutionToken *profile=nullptr,uint64_t phaseVA=0,
         const ExecutionToken *dependencies=nullptr,uint32_t dependencyCount=0,bool independentIBs=false) {
@@ -570,8 +577,8 @@ public:
         const bool core=profile && r.read(0x0bb0*4)==0 && (r.read(0x0464*4)&1);
         const bool busy=profile && r.read(0x046b*4)==6 && (r.read(0x0464*4)&1);
         if(issued==UINT32_MAX)return GPU::Result::NoResources;
-        const uint32_t checkpointWords=saveVA && independentIBs?18*(count-1):0;
-        if (((read - write - 1) & (RingDwords - 1)) < 4*count+checkpointWords+5+enter.size()+leave.size()+waiting.size()+preempt.size()+(profile?21:0)+(core?8:0)+(busy?8:0)+(phaseVA?8:0)+(saveVA?13:0))
+        const uint32_t checkpointWords=saveVA && independentIBs?(18+(progressVA?3:0))*(count-1):0;
+        if (((read - write - 1) & (RingDwords - 1)) < 4*count+checkpointWords+(progressVA?3:0)+5+enter.size()+leave.size()+waiting.size()+preempt.size()+(profile?21:0)+(core?8:0)+(busy?8:0)+(phaseVA?8:0)+(saveVA?13:0))
             return GPU::Result::Busy;
         const uint32_t next=issued+1,offset=ExecutionBase+slot*ExecutionStride;
         // Every preceding job exits to the kernel tree before signaling its
@@ -601,6 +608,7 @@ public:
                 // Keep the private root selected and the real job fence pending.
                 put(packet7(0x12,0));put(packet7(0x26,0));put(packet7(0x13,0));
                 put(packet7(0x6c,5));for(unsigned n=0;n<5;++n)put(0);
+                publishProgress();
                 put(packet7(0x1c,1));put(1);
                 put(packet7(0x6b,4));put(0);put(0);put(1);put(1);
                 put(packet7(0x1c,1));put(0);
@@ -623,7 +631,9 @@ public:
         }
         sequence = ++issued;
         if(profile){executions[slot]={sequence,core,busy};*profile={executionEpoch,sequence,slot,this};}
-        timestamp(sequence);
+        // The real completion fence orders this marker as well. A fully
+        // completed empty ring can then retire its final NULL/yield tail.
+        publishProgress();timestamp(sequence);
         if(saveVA) {
             // Native raster/GMEM IBs set a non-NULL render mode. After their
             // real fence, mark the job finished before the ring checkpoint,

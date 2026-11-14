@@ -40,9 +40,10 @@ template<class Tables,class Pages> MMUStatus mapPrivate(Tables &tables,uint64_t 
 template<class Registers> class PriorityEngine {
     Registers &r;
     uint32_t *arena=nullptr;uint64_t arenaVA=0,kernelRoot=0,primaryVA=0,primaryReadVA=0;
-    unsigned current=0,target=0;bool configured=false,pending=false,broken=false;
+    unsigned current=0,target=0;bool configured=false,pending=false,broken=false,progressReady=false;
     uint64_t requestedAt=0;uint32_t outgoingWrite=0;
     uint32_t desired[PriorityRings::Count]{},heldRead[PriorityRings::Count]{};
+    uint32_t acknowledged[PriorityRings::Count]{},lastProgress[PriorityRings::Count]{};
     struct View {
         PriorityEngine &owner;unsigned id;
         uint32_t read(uint32_t reg){return owner.read(id,reg);}
@@ -58,7 +59,26 @@ template<class Registers> class PriorityEngine {
     uint64_t pair(uint32_t reg){return r.read(reg)|(uint64_t(r.read(reg+4))<<32);}
     PreemptionRecord &record(unsigned id){return *reinterpret_cast<PreemptionRecord *>(arena+PriorityRings::record(id)/4);}
     uint64_t base(unsigned id) const{return id?arenaVA+PriorityRings::ring(id):primaryVA;}
+    uint32_t progress(unsigned id) {
+        r.acquire();const auto marker=*reinterpret_cast<volatile uint32_t *>(arena+PriorityRings::readPointer(id)/4);
+        if(marker!=lastProgress[id]) {
+            if(marker>=RingDwords || ((marker-acknowledged[id])&(RingDwords-1))>((desired[id]-acknowledged[id])&(RingDwords-1))) {
+                failed(12,{id,marker,acknowledged[id],desired[id],lastProgress[id]});return RingDwords;
+            }
+            acknowledged[id]=lastProgress[id]=marker;
+        }
+        // Every marker precedes its protected completion fence. Once ALL
+        // posted jobs completed and the owned MMIO ring is empty, its final
+        // NULL/yield tail has no earlier live resume point. Keep that CPU floor
+        // separate from the unchanged last ME marker across subsequent posts.
+        if(!pending && id==current && channels[id].engine.lastIssued()==channels[id].engine.lastCompleted() &&
+            r.read(RBRead)==desired[id] && r.read(RBWrite)==desired[id])acknowledged[id]=desired[id];
+        return acknowledged[id];
+    }
     uint32_t read(unsigned id,uint32_t reg) {
+        // MMIO can run ahead of the saved resume PC. Use only ME-retired
+        // WHERE_AM_I markers for ring reuse, even on the active channel.
+        if(configured && progressReady && reg==RBRead)return progress(id);
         if(configured && reg==RBRead && (pending || id!=current))return pending?heldRead[id]:record(id).read;
         if(configured && reg==RBWrite)return desired[id];
         return r.read(reg);
@@ -141,7 +161,7 @@ template<class Registers> class PriorityEngine {
         if(!configured || pending)return GPU::Result::Success;
         unsigned next=PriorityRings::Count;
         for(unsigned i=0;i<PriorityRings::Count;++i) {
-            const auto readPointer=i==current?r.read(RBRead):record(i).read;
+            const auto readPointer=progressReady?progress(i):(i==current?r.read(RBRead):record(i).read);
             if(readPointer>=RingDwords)return failed(7,{i,readPointer});
             heldRead[i]=readPointer;
             if(next==PriorityRings::Count && readPointer!=desired[i])next=i;
@@ -185,7 +205,7 @@ public:
     bool executionSubmitted(const ExecutionToken &t) const{const auto i=owner(t);return ready() && i<PriorityRings::Count && channels[i].engine.executionSubmitted(t);}
     bool executionDone(const ExecutionToken &t) const{const auto i=owner(t);return executionSubmitted(t) && t.sequence<=lastCompleted(i);}
     GPU::Result start(const PlatformContract &p,volatile uint32_t *ring,uint64_t ringVA,volatile uint32_t *fence,uint64_t fenceVA,EngineStartOptions o={}) {
-        if(configured)return GPU::Result::Invalid;broken=false;current=target=0;pending=false;primaryVA=ringVA;
+        if(configured)return GPU::Result::Invalid;broken=false;current=target=0;pending=false;progressReady=false;primaryVA=ringVA;
         failureCode=0;for(auto &value:failureValues)value=0;
         return channels[0].engine.start(p,ring,ringVA,fence,fenceVA,o);
     }
@@ -202,18 +222,23 @@ public:
                 i?address+readPointer(i):primaryReadVA,base(i),address+counter(i)};
             for(unsigned n=0;n<64/4;++n)arena[counter(i)/4+n]=0;
             auto *cursor=arena+PriorityRings::cursor(i)/4;cursor[0]=uint32_t(root);cursor[1]=uint32_t(root>>32);cursor[2]=0;
-            desired[i]=p.write;heldRead[i]=p.read;
+            arena[readPointer(i)/4]=p.read;arena[readPointer(i)/4+1]=0;
+            desired[i]=p.write;heldRead[i]=acknowledged[i]=lastProgress[i]=p.read;
         }
         auto *mmu=arena+MMU/4;mmu[0]=0x3618cda3;mmu[1]=0;mmu[2]=uint32_t(root);mmu[3]=uint32_t(root>>32);mmu[4]=0xdecafbad;mmu[5]=0;
         configured=true;
         for(unsigned i=1;i<Count;++i) {
             const auto attached=channels[i].engine.attachParked(arena+ring(i)/4,address+ring(i),arena+fence(i)/4,address+fence(i));
             if(attached!=GPU::Result::Success)return failed(10,{i,uint32_t(attached)});
-            if(channels[i].engine.armPreemption(address+PriorityRings::record(i),address+PriorityRings::cursor(i))!=GPU::Result::Success)return failed(10,{i});
+            if(channels[i].engine.armPreemption(address+PriorityRings::record(i),address+PriorityRings::cursor(i),false,address+readPointer(i))!=GPU::Result::Success)return failed(10,{i});
         }
         r.publish();r.write(PreemptionProbe::SMMUInfo,uint32_t(address+MMU));r.write(PreemptionProbe::SMMUInfo+4,uint32_t((address+MMU)>>32));
-        const auto primed=channels[0].engine.armPreemption(address+PriorityRings::record(0),address+PriorityRings::cursor(0),true);
+        const auto primed=channels[0].engine.armPreemption(address+PriorityRings::record(0),address+PriorityRings::cursor(0),true,address+readPointer(0));
         if(primed!=GPU::Result::Success){broken=true;return primed;}
+        // Priming proved its protected fence and empty MMIO ring. Its marker
+        // is ordered before that fence; the final yield remains the last packet.
+        r.acquire();lastProgress[0]=arena[readPointer(0)/4];acknowledged[0]=desired[0];
+        progressReady=true;
         r.write(InterruptMask,r.read(InterruptMask)|PreemptionProbe::SwitchIRQ);
         return intact()?GPU::Result::Success:failed(2);
     }
@@ -252,7 +277,7 @@ public:
         const bool stopped=channels[0].engine.stop();if(!stopped)return false;
         for(unsigned i=1;i<PriorityRings::Count;++i)if(!channels[i].engine.stop())return false;
         if(configured){r.write(PreemptionProbe::SMMUInfo,0);r.write(PreemptionProbe::SMMUInfo+4,0);}
-        configured=pending=false;return true;
+        configured=pending=progressReady=false;return true;
     }
 };
 }
