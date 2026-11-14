@@ -1063,9 +1063,11 @@ public:
         return status;
     }
     GPU::Result dispatch(const GPU::Shader::Dispatch &d, const GPU::Shader::Program &program, const ShaderBuffers &bindings,
-                         ComputeRestore::Target *restores=nullptr,uint32_t restoreCount=0) {
+                         ComputeRestore::Target *restores=nullptr,uint32_t restoreCount=0,ComputeRestore::Registration *registration=nullptr) {
+        if(registration)*registration={};
         if((!restores)!=(!restoreCount))return GPU::Result::Invalid;
         for(uint32_t i=0;i<restoreCount;++i)restores[i].count=0;
+        if(restores && registration)return GPU::Result::Invalid;
         uint64_t elements=0;unsigned dimensions=0;
         if (!GPU::Shader::validInterface(program) || !GPU::Shader::dispatchFootprint(d,program,elements,dimensions)) return GPU::Result::Invalid;
         GPU::Shader::DispatchTile tiles[8];uint32_t tileCount=0;
@@ -1146,7 +1148,33 @@ public:
                 return status;
             }
         }
+        uint32_t helperWords=0;
+        if(registration && status==GPU::Result::Success) {
+            const auto common=e.commandSpan(commonBegin,commonEnd),geometry=e.commandSpan(regionBegin,e.size());
+            status=ComputeRestore::measure(common,geometry,UINT32_MAX,helperWords);
+            uint32_t offset=0,*storage=nullptr;
+            if(status==GPU::Result::Success)status=e.reserveData(helperWords,offset,storage);
+            if(status==GPU::Result::Success) {
+                ComputeRestore::Target target{storage,helperWords,0};status=ComputeRestore::capture(common,geometry,target);
+            }
+            const uint64_t helper=ib+offset;
+            if(status==GPU::Result::Success && !deviceRange(helper,uint64_t(helperWords)*4))status=GPU::Result::Invalid;
+            // Restore-only registration bringup. Do not enable GLOBAL/LOCAL
+            // finegrain or claim wave save/progress preservation from this IB.
+            uint32_t descriptor[]={0,0,0,uint32_t(helper),uint32_t(helper>>32),helperWords};
+            p(0x67,descriptor,6);
+        }
         uint32_t exec[] = {0,tile.groups[0],tile.groups[1],tile.groups[2]}; p(0x33,exec,4); idle();
+        if(registration) {
+            // WAIT_FOR_IDLE is only forwarded by PFP. WAIT_FOR_ME drains its
+            // ME stream before PFP can clear the internal helper registers.
+            p(0x13,nullptr,0);
+            // Clear PFP helper pointers before leaving this completed region.
+            // The backing is the existing immutable, RO-mapped current IB.
+            const uint32_t empty[6]={};p(0x67,empty,6);
+            if(status!=GPU::Result::Success){*registration={};return status;}
+            ++registration->streams;registration->words+=helperWords;
+        }
         if(program.writeMask || program.imageWriteMask)shaderMemoryPublished=false;
         }
         return status;

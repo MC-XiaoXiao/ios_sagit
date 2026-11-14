@@ -5,6 +5,7 @@
 namespace Adreno { namespace ComputeRestore {
 struct Span {const uint32_t *words;uint32_t count;};
 struct Target {uint32_t *words;uint32_t capacity,count;};
+struct Registration {uint32_t streams=0,words=0;}; // Encoded descriptors, not helper executions.
 
 // A540 PFP 005ff112 calls the compute helpers through internal ME opcode8.
 // ME 005ff066 does not implement the PFP-only mode/skip/draw-state packets.
@@ -42,8 +43,8 @@ inline bool overlaps(const uint32_t *a,uint32_t ac,const uint32_t *b,uint32_t bc
 // launch a second dispatch. This does not save waves or workgroup progress.
 // Captured loads still reference the original IB's uploaded shader objects;
 // its owner must retain that IB and every bound mapping at the same IOVAs.
-inline GPU::Result capture(Span common,Span region,Target &out) {
-    out.count=0;
+inline GPU::Result measure(Span common,Span region,uint32_t capacity,uint32_t &count) {
+    count=0;
     if(!common.count || !region.count)return GPU::Result::Invalid;
     const Span parts[]={common,region};uint32_t total=0;
     for(const auto &part:parts) {
@@ -53,13 +54,21 @@ inline GPU::Result capture(Span common,Span region,Target &out) {
             auto result=packet(part.words+at,part.count-at,size,keep);
             if(result!=GPU::Result::Success)return result;
             if(keep) {
-                if(size>out.capacity-total)return GPU::Result::NoResources;
+                if(size>capacity-total)return GPU::Result::NoResources;
                 total+=size;
             }
             at+=size;
         }
     }
-    if(!total || !out.words)return GPU::Result::Invalid;
+    if(!total)return GPU::Result::Invalid;
+    count=total;return GPU::Result::Success;
+}
+inline GPU::Result capture(Span common,Span region,Target &out) {
+    out.count=0;uint32_t total=0;
+    auto result=measure(common,region,out.capacity,total);
+    if(result!=GPU::Result::Success)return result;
+    if(!out.words)return GPU::Result::Invalid;
+    const Span parts[]={common,region};
     for(const auto &part:parts)if(overlaps(out.words,total,part.words,part.count))return GPU::Result::Invalid;
     // Validate every packet and capacity before changing any destination word.
     uint32_t written=0;

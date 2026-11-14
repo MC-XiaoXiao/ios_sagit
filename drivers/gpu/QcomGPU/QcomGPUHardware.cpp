@@ -413,6 +413,10 @@ void QcomGPU::publishStatistics()
     uint64_t priorityTimelines[Adreno::PriorityRings::Count][4]{};fEngine.copyTimelines(priorityTimelines);
     setProperty("GPUPriorityRingTimelinesV1",priorityTimelines,sizeof(priorityTimelines));
     setProperty("GPUPriorityRingVersion",fEngine.enabled()?1:0,32);
+    setProperty("GPUComputeRestoreRegistrationEnabled",fComputeRestoreRegistration);
+    setProperty("GPUComputeRestoreRegisteredJobs",fComputeRestoreRegisteredJobs,64);
+    setProperty("GPUComputeRestoreRegisteredStreams",fComputeRestoreRegisteredStreams,64);
+    setProperty("GPUComputeRestoreRegisteredWords",fComputeRestoreRegisteredWords,64);
     setProperty("GPUPriorityRingRequests",fEngine.requests,64);
     setProperty("GPUPriorityRingSwitches",fEngine.switches,64);
     setProperty("GPUPriorityRingTimeouts",fEngine.timeouts,64);
@@ -711,6 +715,8 @@ IOReturn QcomGPU::configureHardware(IOService *provider)
     fFence = QcomGPUBuffer::allocate(GPU::PageBytes, fMapper);
     if (!fRing || !fFence) return kIOReturnIOError;
     UInt32 priorityRings=0;PE_parse_boot_argn("gpu-priority-rings",&priorityRings,sizeof(priorityRings));
+    UInt32 registerRestore=0;PE_parse_boot_argn("gpu-compute-restore-register",&registerRestore,sizeof(registerRestore));
+    fComputeRestoreRegistration=priorityRings==1 && registerRestore==1;
     if(priorityRings==1) {
         if(!fRingPipeline || fDomainResumeEnabled)return kIOReturnBadArgument; // domain-resume integration remains separate
         fPriorityArena=QcomGPUBuffer::allocate(Adreno::PriorityRings::Bytes,fMapper);
@@ -1146,6 +1152,13 @@ bool QcomGPU::finishJob(Job &job, bool success)
     // on the stack used by the Family's synchronous completion notification.
     static const Job emptyJob{};
     static_assert(__is_trivially_copyable(Job),"constant empty job reset");
+    if(native && issued && success && coherent && job.hardwareDone && job.computeRestoreStreams) {
+        // Real completion of a job containing SET_COMPUTE_SAVE_RESTORE. These
+        // counters prove registration/lifetime, not execution of its helper.
+        ++fComputeRestoreRegisteredJobs;
+        fComputeRestoreRegisteredStreams+=job.computeRestoreStreams;
+        fComputeRestoreRegisteredWords+=job.computeRestoreWords;
+    }
     job=emptyJob; // Clear the FIFO before releasing a client which may enter free.
     if (native) {
         if(!success && issued && native->queue)native->queue->fail();

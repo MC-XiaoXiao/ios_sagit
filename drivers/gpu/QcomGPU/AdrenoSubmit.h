@@ -123,12 +123,21 @@ public:
         count+=n+1;
         return GPU::Result::Success;
     }
-    GPU::Result data(const uint32_t *source, uint32_t n, uint32_t &offset,uint32_t alignment=32) {
-        if (!source || !n || n > capacity || alignment<32 || (alignment&(alignment-1))) return GPU::Result::NoResources;
+    GPU::Result reserveData(uint32_t n,uint32_t &offset,uint32_t *&storage,uint32_t alignment=32) {
+        storage=nullptr;
+        if (!n || n > capacity || alignment<32 || (alignment&(alignment-1))) return GPU::Result::NoResources;
         uint32_t start = (capacity-n)&~(alignment-1); // 128-byte shader objects; larger state tables may request more.
         if (start < count || reserved>start-count) return GPU::Result::NoResources;
-        for (uint32_t i=0;i<n;++i) words[start+i] = source[i];
-        capacity = start; offset = start*4; return GPU::Result::Success;
+        capacity=start;offset=start*4;storage=words+start;return GPU::Result::Success;
+    }
+    GPU::Result data(const uint32_t *source, uint32_t n, uint32_t &offset,uint32_t alignment=32) {
+        if(!source)return GPU::Result::NoResources;
+        uint32_t allocationOffset=0,*storage=nullptr;auto result=reserveData(n,allocationOffset,storage,alignment);
+        if(result==GPU::Result::Success) {
+            for(uint32_t i=0;i<n;++i)storage[i]=source[i];
+            offset=allocationOffset; // Preserve source bytes when offset aliases an input word.
+        }
+        return result;
     }
     GPU::Result fill(uint64_t address, uint32_t bytes, uint32_t value) {
         if ((address & 3) || (bytes & 3) || !deviceRange(address, bytes)) return GPU::Result::Invalid;

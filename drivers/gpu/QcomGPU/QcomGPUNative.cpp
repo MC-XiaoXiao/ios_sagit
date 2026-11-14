@@ -2367,6 +2367,7 @@ IOReturn QcomGPU::submitNative(QcomGPUCommandQueue *queue, IOGPUDevice *device,
             }
             const bool hardwareClear=vectorFill && freezeParameters &&
                 Adreno::hardwareClearEligible(bindings.addresses[0],bindings.bytes[0],frozenParameters,pairFill);
+            Adreno::ComputeRestore::Registration registered;
             encoded = pipeline.operation(job.commandBuffers?&allocator:nullptr,fCompactIndirectBuffers,
                 [&](Adreno::IndirectBufferAllocator *) {
                     if(hardwareClear)return pipeline.clearRows(bindings.addresses[0],bindings.bytes[0],frozenParameters,pairFill);
@@ -2375,8 +2376,11 @@ IOReturn QcomGPU::submitNative(QcomGPUCommandQueue *queue, IOGPUDevice *device,
                         if(status!=GPU::Result::Success)return status;
                         bindings.addresses[frozenSlot]=pipeline.address()+offset;
                     }
-                    return pipeline.dispatch(d,*program,bindings);
+                    return pipeline.dispatch(d,*program,bindings,nullptr,0,fComputeRestoreRegistration?&registered:nullptr);
                 });
+            if(encoded==GPU::Result::Success) {
+                job.computeRestoreStreams+=registered.streams;job.computeRestoreWords+=registered.words;
+            }
             if(operation) {
                 auto &info=operation->description;encodingBindings.programDescriptions.describe(info.first,*program);
                 info.firstID=d.program;info.count=uint32_t(elements);info.instances=1;
