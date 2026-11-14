@@ -601,7 +601,7 @@ public:
     mach_timebase_info_data_t _gpuTimebase;
     BOOL _timingUnsupported;
     uint64_t _nativeProgress;
-    BOOL _pollScheduled,_retryScheduled,_markerOnly;
+    BOOL _pollScheduled,_retryScheduled,_markerOnly,_observeCompletion;
     mach_port_t _completionPort;
     dispatch_source_t _completionSource;
     uint64_t _eventWakeups,_eventRetired,_watchdogRetired,_nextCompletionReport;
@@ -638,7 +638,7 @@ public:
 - (void)notificationReady;
 - (void)failNative:(kern_return_t)status;
 - (void)recordTimingToken:(uint64_t)token;
-- (void)retireTimingTokens;
+- (void)retireTimingTokensEntered:(uint64_t)entered locked:(uint64_t)locked;
 - (kern_return_t)admitNative;
 - (kern_return_t)deferNativeForBuffer:(QcomMTLCommandBuffer *)buffer;
 - (kern_return_t)waitNative:(uint64_t)token buffer:(QcomMTLCommandBuffer *)buffer allQueues:(BOOL)all;
@@ -675,7 +675,7 @@ public:
     BOOL _awaitingRetirement,_inRetirement,_nativeAdmitted;
     BOOL _presentationsSubmitted,_writesDrawable;
     BOOL _cleanupStarted,_cleanupFinished;
-    uint64_t _completionToken,_timingIdentity;
+    uint64_t _completionToken,_timingIdentity,_completionPublished;
     MetalExecutionTiming::Interval *_gpuTiming;
     uint64_t _localEventDeadline;
     NSUInteger _nextOperation;
@@ -4223,6 +4223,13 @@ static bool makeBlitDispatch(const GPU::Blit::ComputePlan &plan,GPU::Shader::Dis
     if(queue)dispatch_set_target_queue(callbacks,queue);
     dispatch_activate(callbacks);_callbacks=callbacks;[_orderLock unlock];
 }
+- (BOOL)qcomObserveCompletion {
+    // Project workload only. Freeze before submission; no reporting queue,
+    // timers, extra Family calls or change to submission/retirement policy.
+    [_orderLock lock];BOOL allowed=!_hasSubmitted;
+    if(allowed)_observeCompletion=YES;
+    [_orderLock unlock];return allowed;
+}
 - (id<MTLCommandBuffer>)commandBufferWithDescriptor:(MTLCommandBufferDescriptor *)descriptor {
     if(!descriptor || descriptor.errorOptions || descriptor.logState)return nil;
     return [self commandBufferWithRetainedReferences:descriptor.retainedReferences];
@@ -4404,19 +4411,24 @@ static bool makeBlitDispatch(const GPU::Blit::ComputePlan &plan,GPU::Shader::Dis
     }
     interval->invalidate(); // Profiling capacity never fails or retires GPU work.
 }
-- (void)retireTimingTokens {
+- (void)retireTimingTokensEntered:(uint64_t)entered locked:(uint64_t)locked {
     for(unsigned i=0;i<GPU::MaxJobs;++i) {
         auto *interval=_timingOwners[i];if(!interval || _timingTokens[i]>_completions.retired())continue;
         GPU::Native::Timing::Sample sample;
         const auto result=_owner->_connection.retiredTiming(_queue,_timingTokens[i],sample);
         if(result==kIOReturnUnsupported)_timingUnsupported=YES;
-        if(result)interval->invalidate();else interval->append(sample,_gpuTimebase.numer,_gpuTimebase.denom);
+        if(result)interval->invalidate();else {
+            interval->append(sample,_gpuTimebase.numer,_gpuTimebase.denom);
+            if(entered)interval->observeCompletion(_timingTokens[i],entered,locked,mach_absolute_time());
+        }
         _timingOwners[i]=nullptr;_timingTokens[i]=0;interval->release();
     }
 }
 - (void)pollNative:(BOOL)watchdog {
     NSArray *wakeups=nil,*failedQueues=nil;
+    const auto entered=_observeCompletion?mach_absolute_time():0;
     [_owner->_transportLock lock];
+    const auto locked=entered?mach_absolute_time():0;
     @try {
         // An event must not clear a still-outstanding watchdog; otherwise
         // every event would create another timer and keep the queue alive.
@@ -4430,7 +4442,7 @@ static bool makeBlitDispatch(const GPU::Blit::ComputePlan &plan,GPU::Shader::Dis
         if(retired>_owner->_nativeJobs)status=kIOReturnIOError;
         else _owner->_nativeJobs-=retired;
         _retiredToken=_completions.retired();
-        if(!status)[self retireTimingTokens];
+        if(!status)[self retireTimingTokensEntered:entered locked:locked];
         for(NSUInteger i=_fenceUpdates.count;i;--i)
             if([_fenceUpdates[i-1] retireThrough:_retiredToken])[_fenceUpdates removeObjectAtIndex:i-1];
         for(NSUInteger i=_eventUpdates.count;i;--i) {
@@ -5069,6 +5081,17 @@ static bool makeBlitDispatch(const GPU::Blit::ComputePlan &plan,GPU::Shader::Dis
 - (void)waitUntilCompleted {
     [_condition lock];while(_status<MTLCommandBufferStatusCompleted || _scheduledCallbacks || _completedCallbacks)[_condition wait];[_condition unlock];
 }
+- (NSDictionary *)qcomCompletionObservation {
+    [_condition lock];
+    NSDictionary *result=nil;
+    if(_queue->_observeCompletion && _status==MTLCommandBufferStatusCompleted && !_error && _gpuTiming) {
+        const auto observed=_gpuTiming->completion();
+        if(observed.token && observed.token==_completionToken && observed.read<=_completionPublished)
+            result=@{@"token":@(observed.token),@"poll_entered":@(observed.entered),
+                     @"poll_locked":@(observed.locked),@"timing_read":@(observed.read),@"completed":@(_completionPublished)};
+    }
+    [_condition unlock];return result;
+}
 - (void)dispatchHandlers:(NSArray *)handlers scheduled:(BOOL)scheduled {
     // Called with the condition held. Public waits include registered handler
     // delivery, while native retirement itself stays off the submission target.
@@ -5424,6 +5447,7 @@ static bool makeBlitDispatch(const GPU::Blit::ComputePlan &plan,GPU::Shader::Dis
     [_scheduledHandlers removeAllObjects];
     NSArray *completed = [_completedHandlers copy]; [_completedHandlers removeAllObjects];
     if (_hasCapacity) { _hasCapacity = NO; dispatch_semaphore_signal(_queue->_capacity); }
+    if(_queue->_observeCompletion)_completionPublished=mach_absolute_time();
     [_condition broadcast];
     [self dispatchHandlers:completed scheduled:NO];
     [_condition unlock];
