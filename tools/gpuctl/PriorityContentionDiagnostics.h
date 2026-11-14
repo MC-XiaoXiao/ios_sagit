@@ -8,6 +8,7 @@
 @protocol QcomPriorityQueueDiagnostics
 - (BOOL)setGPUPriority:(NSUInteger)priority;
 - (NSUInteger)getGPUPriority;
+- (void)setSubmissionQueue:(dispatch_queue_t)queue;
 @end
 
 namespace PriorityContention {
@@ -19,7 +20,7 @@ static uint32_t expected(uint32_t value,unsigned steps) {
     }
     return value;
 }
-static int run(id<MTLDevice> device,bool checkpoints=false,bool deadline=false,bool replay=false,bool duplicate=false) {
+static int run(id<MTLDevice> device,bool checkpoints=false,bool deadline=false,bool replay=false,bool duplicate=false,bool foregroundSubmissionQoS=false) {
     constexpr unsigned maxBackgrounds=16;
     const unsigned steps=deadline || replay?8192:1024;
     const unsigned backgrounds=checkpoints || deadline || replay?1:16,rounds=checkpoints || deadline || replay?8:24,warmup=checkpoints || deadline || replay?2:4;
@@ -59,6 +60,13 @@ kernel void priority_work(device uint *output [[buffer(0)]],constant uint2 &p [[
     if(![background respondsToSelector:@selector(setGPUPriority:)] || ![foreground respondsToSelector:@selector(setGPUPriority:)])return 1;
     auto bg=(id<QcomPriorityQueueDiagnostics>)background,fg=(id<QcomPriorityQueueDiagnostics>)foreground;
     if(![bg setGPUPriority:2] || ![fg setGPUPriority:0] || [bg getGPUPriority]!=2 || [fg getGPUPriority]!=0)return 1;
+    if(foregroundSubmissionQoS) {
+        if(![foreground respondsToSelector:@selector(setSubmissionQueue:)])return 1;
+        auto attributes=dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL,QOS_CLASS_USER_INITIATED,0);
+        auto target=dispatch_queue_create("metalctl.priority.foreground",attributes);
+        if(!target)return 1;
+        [fg setSubmissionQueue:target];
+    }
     mach_timebase_info_data_t clock{};if(mach_timebase_info(&clock) || !clock.denom)return 1;
     auto ns=[&](uint64_t ticks){return double(ticks)*clock.numer/clock.denom;};
     const unsigned guard=getpagesize();
@@ -81,6 +89,7 @@ kernel void priority_work(device uint *output [[buffer(0)]],constant uint2 &p [[
     std::vector<double> latency;unsigned bracketed=0,longFrames=0;uint64_t checkedWords=0,checkedGuards=0,checkedInvocations=0;
     printf("GPU_CONTENTION_SETUP bg_priority=2 fg_priority=0 background_jobs=%u words=%u iterations=%u rounds=%u warmup=%u compile_cpu_ns=%.0f system_frames=0\n",
         backgrounds,words,steps,rounds,warmup,ns(compileEnd-compileBegin));
+    printf("GPU_SUBMISSION_TARGET_SETUP foreground=%s background=default gpu_priorities_unchanged=1\n",foregroundSubmissionQoS?"user_initiated":"default");
     if(checkpoints)printf("GPU_IB_CHECKPOINT_SETUP background_buffers=1 background_dispatches=%u words_per_dispatch=%u same_command_buffer=1 system_frames=0\n",dispatches,words);
     if(deadline)puts("GPU_PREEMPT_DEADLINE_SETUP background_buffers=1 background_dispatches=1 words=65536 iterations=8192 real_checkpoint_required=1 system_frames=0");
     if(replay)printf("GPU_PREEMPT_REPLAY_SETUP background_buffers=1 background_dispatches=1 words=65536 iterations=8192 atomic_entry_exit=1 duplicate_foreground=%u system_frames=0\n",duplicate);
