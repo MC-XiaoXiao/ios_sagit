@@ -8,6 +8,9 @@ constexpr unsigned Count=4,Page=4096,RecordPages=17;
 constexpr unsigned Roots=68*Page,MMU=69*Page,Control=70*Page;
 constexpr unsigned Fence=98*Page,Bytes=102*Page;
 constexpr uint32_t Guard=0x7b19a3d5;
+// Linux A5xx arms its production preemption watchdog for 10000 ms. The
+// CP-only boot probe's 100 ms budget cannot bound an executing user IB.
+constexpr uint64_t SwitchTimeoutNS=10000000000ull;
 constexpr unsigned record(unsigned i){return i*RecordPages*Page;}
 constexpr unsigned ring(unsigned i){return (71+(i-1)*9)*Page;}
 constexpr unsigned cursor(unsigned i){return Roots+i*16;}
@@ -152,7 +155,9 @@ template<class Registers> class PriorityEngine {
             r.write(RBWrite,desired[current]);
         }
         if(pending) {
-            const auto now=r.nanoseconds();if(now<requestedAt || now-requestedAt>=TimeoutNS)return failed(6,{uint32_t(requestedAt),uint32_t(requestedAt>>32),uint32_t(now),uint32_t(now>>32)},true);
+            const auto now=r.nanoseconds();if(now<requestedAt || now-requestedAt>=PriorityRings::SwitchTimeoutNS)
+                return failed(6,{uint32_t(requestedAt),uint32_t(requestedAt>>32),uint32_t(now),uint32_t(now>>32),
+                    record(target).read,record(target).write,r.read(ContextSwitch),r.read(RBBase)},true);
         }
         return GPU::Result::Success;
     }
