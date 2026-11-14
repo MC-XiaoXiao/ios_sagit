@@ -45,7 +45,7 @@ template<class Tables,class Pages> MMUStatus mapPrivate(Tables &tables,uint64_t 
 template<class Registers> class PriorityEngine {
     Registers &r;
     uint32_t *arena=nullptr;uint64_t arenaVA=0,kernelRoot=0,primaryVA=0,primaryReadVA=0;
-    unsigned current=0,target=0;bool configured=false,pending=false,broken=false,progressReady=false;
+    unsigned current=0,target=0;bool configured=false,pending=false,broken=false,progressReady=false,pendingWake=false;
     uint64_t requestedAt=0;uint32_t outgoingWrite=0;
     uint32_t desired[PriorityRings::Count]{},heldRead[PriorityRings::Count]{};
     uint32_t acknowledged[PriorityRings::Count]{},lastProgress[PriorityRings::Count]{};
@@ -161,9 +161,15 @@ template<class Registers> class PriorityEngine {
                 // marker before advancing the CPU floor past that last marker.
                 uint32_t completed=0;const auto status=channels[current].engine.poll(completed);
                 if(status!=GPU::Result::Success){broken=true;return status;}
-                if(completed==channels[current].engine.lastIssued())acknowledged[current]=outgoingWrite;
+                if(completed==channels[current].engine.lastIssued()) {
+                    acknowledged[current]=outgoingWrite;
+                    // A CPU request is not execution proof. Count only a wake
+                    // tail consumed through its saved end PC, after a real
+                    // switch IRQ and the protected fence/ME marker checks.
+                    if(pendingWake)++idleWakeVerified;
+                }
             }
-            r.write(InterruptClear,SwitchIRQ);current=target;pending=false;++switches;
+            r.write(InterruptClear,SwitchIRQ);current=target;pending=false;pendingWake=false;++switches;
             r.write(RBWrite,desired[current]);
         }
         if(pending) {
@@ -209,18 +215,19 @@ template<class Registers> class PriorityEngine {
         record(next).write=desired[next];r.publish();
         const uint64_t address=arenaVA+PriorityRings::record(next);
         r.write(RestoreAddress,uint32_t(address));r.write(RestoreAddress+4,uint32_t(address>>32));
-        target=next;outgoingWrite=desired[current];requestedAt=r.nanoseconds();pending=true;++requests;
+        target=next;outgoingWrite=desired[current];requestedAt=r.nanoseconds();pending=true;pendingWake=wake;++requests;
         r.write(ContextSwitch,1);
         if(wake) {
             // Publish the request before releasing the CPU-owned gate. The
             // outgoing WPTR was written before the request; do not touch it
             // after hardware may have restored a different ring.
-            r.publish();arena[PriorityRings::idleGate(current)/4]=wakeSequence[current];r.publish();
+            r.publish();arena[PriorityRings::idleGate(current)/4]=wakeSequence[current];r.publish();++idleWakeRequests;
         }
         return GPU::Result::Success;
     }
 public:
     uint64_t requests=0,switches=0,timeouts=0;
+    uint64_t idleWakeRequests=0,idleWakeVerified=0;
     uint32_t failureCode=0,failureValues[8]{};
     void captureExternalFault() {
         // Family restart and submission watchdogs can stop us before the CP
@@ -252,7 +259,7 @@ public:
     bool executionSubmitted(const ExecutionToken &t) const{const auto i=owner(t);return ready() && i<PriorityRings::Count && channels[i].engine.executionSubmitted(t);}
     bool executionDone(const ExecutionToken &t) const{const auto i=owner(t);return executionSubmitted(t) && t.sequence<=lastCompleted(i);}
     GPU::Result start(const PlatformContract &p,volatile uint32_t *ring,uint64_t ringVA,volatile uint32_t *fence,uint64_t fenceVA,EngineStartOptions o={}) {
-        if(configured)return GPU::Result::Invalid;broken=false;current=target=0;pending=false;progressReady=false;primaryVA=ringVA;
+        if(configured)return GPU::Result::Invalid;broken=false;current=target=0;pending=false;progressReady=false;pendingWake=false;primaryVA=ringVA;
         failureCode=0;for(auto &value:failureValues)value=0;
         return channels[0].engine.start(p,ring,ringVA,fence,fenceVA,o);
     }

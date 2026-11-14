@@ -417,6 +417,8 @@ void QcomGPU::publishStatistics()
     setProperty("GPUPriorityRingSwitches",fEngine.switches,64);
     setProperty("GPUPriorityRingTimeouts",fEngine.timeouts,64);
     setProperty("GPUPriorityRingActive",fEngine.activeRing(),32);
+    setProperty("GPUPriorityRingIdleWakeRequests",fEngine.idleWakeRequests,64);
+    setProperty("GPUPriorityRingIdleWakeVerified",fEngine.idleWakeVerified,64);
     setProperty("GPUFenceDependencyBarriers",fFenceDependencyBarriers,64);
     setProperty("GPUFenceDependencyGPUWaits",fFenceDependencyGPUWaits,64);
     setProperty("GPUPrivateMemoryLiveBytes",fPrivateMemoryBytes,64);
