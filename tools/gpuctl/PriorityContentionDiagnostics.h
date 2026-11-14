@@ -19,10 +19,10 @@ static uint32_t expected(uint32_t value,unsigned steps) {
     }
     return value;
 }
-static int run(id<MTLDevice> device,bool checkpoints=false,bool deadline=false) {
+static int run(id<MTLDevice> device,bool checkpoints=false,bool deadline=false,bool replay=false,bool duplicate=false) {
     constexpr unsigned maxBackgrounds=16;
-    const unsigned steps=deadline?8192:1024;
-    const unsigned backgrounds=checkpoints || deadline?1:16,rounds=checkpoints || deadline?8:24,warmup=checkpoints || deadline?2:4;
+    const unsigned steps=deadline || replay?8192:1024;
+    const unsigned backgrounds=checkpoints || deadline || replay?1:16,rounds=checkpoints || deadline || replay?8:24,warmup=checkpoints || deadline || replay?2:4;
     const unsigned dispatches=checkpoints?256:1,words=checkpoints?512:65536;
     NSError *error=nil;
     NSString *source=@R"MSL(
@@ -32,6 +32,20 @@ kernel void priority_work(device uint *output [[buffer(0)]],constant uint2 &p [[
     uint value=i^p.y;
     for(uint j=0;j<p.x;++j)value=value*1664525u+1013904223u;
     output[i]=value;
+}
+)MSL";
+    // The original matched workloads remain byte exact. This separate shader
+    // detects skipped/replayed invocations even when their output is idempotent.
+    if(replay)source=@R"MSL(
+#include <metal_stdlib>
+using namespace metal;
+kernel void priority_work(device uint *output [[buffer(0)]],constant uint2 &p [[buffer(1)]],
+    device atomic_uint *visits [[buffer(2)]],uint i [[thread_position_in_grid]]) {
+    atomic_fetch_add_explicit(&visits[i*2],1u,memory_order_relaxed);
+    uint value=i^p.y;
+    for(uint j=0;j<p.x;++j)value=value*1664525u+1013904223u;
+    output[i]=value;
+    atomic_fetch_add_explicit(&visits[i*2+1],1u,memory_order_relaxed);
 }
 )MSL";
     const auto compileBegin=mach_absolute_time();
@@ -49,21 +63,27 @@ kernel void priority_work(device uint *output [[buffer(0)]],constant uint2 &p [[
     auto ns=[&](uint64_t ticks){return double(ticks)*clock.numer/clock.denom;};
     const unsigned guard=getpagesize();
     id<MTLBuffer> outputs[maxBackgrounds+1];
+    id<MTLBuffer> visits[maxBackgrounds+1]{};
     for(unsigned n=0;n<=backgrounds;++n) {
         const auto count=n==backgrounds?256u:words*dispatches;
         outputs[n]=[device newBufferWithLength:count*4+guard*2 options:MTLResourceStorageModeShared];
         if(!outputs[n].contents)return 1;
+        if(replay) {
+            visits[n]=[device newBufferWithLength:count*8+guard*2 options:MTLResourceStorageModeShared];
+            if(!visits[n].contents)return 1;
+        }
     }
     id<MTLBuffer> parametersBuffer=nil;
     if(checkpoints) {
         parametersBuffer=[device newBufferWithLength:dispatches*8+guard*2 options:MTLResourceStorageModeShared];
         if(!parametersBuffer.contents)return 1;
     }
-    std::vector<double> latency;unsigned bracketed=0,longFrames=0;uint64_t checkedWords=0,checkedGuards=0;
+    std::vector<double> latency;unsigned bracketed=0,longFrames=0;uint64_t checkedWords=0,checkedGuards=0,checkedInvocations=0;
     printf("GPU_CONTENTION_SETUP bg_priority=2 fg_priority=0 background_jobs=%u words=%u iterations=%u rounds=%u warmup=%u compile_cpu_ns=%.0f system_frames=0\n",
         backgrounds,words,steps,rounds,warmup,ns(compileEnd-compileBegin));
     if(checkpoints)printf("GPU_IB_CHECKPOINT_SETUP background_buffers=1 background_dispatches=%u words_per_dispatch=%u same_command_buffer=1 system_frames=0\n",dispatches,words);
     if(deadline)puts("GPU_PREEMPT_DEADLINE_SETUP background_buffers=1 background_dispatches=1 words=65536 iterations=8192 real_checkpoint_required=1 system_frames=0");
+    if(replay)printf("GPU_PREEMPT_REPLAY_SETUP background_buffers=1 background_dispatches=1 words=65536 iterations=8192 atomic_entry_exit=1 duplicate_foreground=%u system_frames=0\n",duplicate);
     for(unsigned round=0;round<rounds;++round) {@autoreleasepool {
         id<MTLCommandBuffer> buffers[maxBackgrounds+1];
         uint32_t seeds[maxBackgrounds+1];const auto encodeBegin=mach_absolute_time();
@@ -77,16 +97,24 @@ kernel void priority_work(device uint *output [[buffer(0)]],constant uint2 &p [[
         for(unsigned n=0;n<=backgrounds;++n) {
             const bool front=n==backgrounds;
             memset(outputs[n].contents,0xa5,outputs[n].length);
+            if(replay) {
+                memset(visits[n].contents,0xa5,visits[n].length);
+                memset(static_cast<uint8_t *>(visits[n].contents)+guard,0,(front?256u:words*dispatches)*8);
+            }
             seeds[n]=0x601a0033u+round*0x131u+n;
             buffers[n]=[(front?foreground:background) commandBuffer];
             auto encoder=[buffers[n] computeCommandEncoder];if(!encoder)return 1;
             [encoder setComputePipelineState:pipeline];
+            if(replay)[encoder setBuffer:visits[n] offset:guard atIndex:2];
             for(unsigned dispatch=0;dispatch<(front?1:dispatches);++dispatch) {
                 const uint32_t parameters[]={front?8u:steps,seeds[n]+dispatch*0x1701u};
                 [encoder setBuffer:outputs[n] offset:guard+dispatch*words*4 atIndex:0];
                 if(checkpoints && !front)[encoder setBuffer:parametersBuffer offset:guard+dispatch*8 atIndex:1];
                 else [encoder setBytes:parameters length:sizeof(parameters) atIndex:1];
                 [encoder dispatchThreads:MTLSizeMake(front?256u:words,1,1) threadsPerThreadgroup:MTLSizeMake(64,1,1)];
+                // Deliberately repeat only the short foreground dispatch. The
+                // negative control must fail after both real jobs retire.
+                if(replay && duplicate && front)[encoder dispatchThreads:MTLSizeMake(256,1,1) threadsPerThreadgroup:MTLSizeMake(64,1,1)];
             }
             [encoder endEncoding];
         }
@@ -115,6 +143,18 @@ kernel void priority_work(device uint *output [[buffer(0)]],constant uint2 &p [[
                 if(data[at]!=wanted){fprintf(stderr,"Priority readback mismatch round=%u job=%u word=%u\n",round,n,at);return 1;}
                 if(payload)++checkedWords;else checkedGuards+=4;
             }
+            if(replay) {
+                const auto *counts=static_cast<const uint32_t *>(visits[n].contents);
+                for(unsigned at=0;at<visits[n].length/4;++at) {
+                    const bool payload=at>=guard/4 && at<guard/4+count*2;
+                    const uint32_t wanted=payload?1u:0xa5a5a5a5u;
+                    if(counts[at]!=wanted) {
+                        fprintf(stderr,"GPU_PREEMPT_REPLAY_MISMATCH round=%u job=%u word=%u expected=%u actual=%u payload=%u output_verified=1\n",round,n,at,wanted,counts[at],payload);
+                        return 1;
+                    }
+                    if(payload){if(!((at-guard/4)&1))++checkedInvocations;}else checkedGuards+=4;
+                }
+            }
         }
         if(checkpoints) {
             const auto *parameters=static_cast<const uint32_t *>(parametersBuffer.contents);
@@ -142,6 +182,7 @@ kernel void priority_work(device uint *output [[buffer(0)]],constant uint2 &p [[
     printf("GPU_CONTENTION_DONE samples=%zu p50_ns=%.0f p95_ns=%.0f p99_ns=%.0f over_16_67ms=%u bracketed=%u checked_words=%llu guard_bytes=%llu result=pass system_frame_acceptance=0\n",
         latency.size(),quantile(50),quantile(95),quantile(99),longFrames,bracketed,(unsigned long long)checkedWords,(unsigned long long)checkedGuards);
     if(checkpoints)printf("GPU_IB_CHECKPOINT_DONE samples=%zu bracketed=%u full_readback=pass result=pass in_job_native_switch_requires_history=1\n",latency.size(),bracketed);
+    if(replay)printf("GPU_PREEMPT_REPLAY_DONE invocations=%llu entries=1 exits=1 full_readback=pass result=pass in_dispatch_switch_requires_history=1\n",(unsigned long long)checkedInvocations);
     return 0;
 }
 }
