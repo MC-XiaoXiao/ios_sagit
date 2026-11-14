@@ -1063,11 +1063,11 @@ public:
         return status;
     }
     GPU::Result dispatch(const GPU::Shader::Dispatch &d, const GPU::Shader::Program &program, const ShaderBuffers &bindings,
-                         ComputeRestore::Target *restores=nullptr,uint32_t restoreCount=0,ComputeRestore::Registration *registration=nullptr) {
+                         ComputeRestore::Target *restores=nullptr,uint32_t restoreCount=0,ComputeRestore::Registration *registration=nullptr,bool checkpoint=false) {
         if(registration)*registration={};
         if((!restores)!=(!restoreCount))return GPU::Result::Invalid;
         for(uint32_t i=0;i<restoreCount;++i)restores[i].count=0;
-        if(restores && registration)return GPU::Result::Invalid;
+        if((restores && registration) || (checkpoint && !registration))return GPU::Result::Invalid;
         uint64_t elements=0;unsigned dimensions=0;
         if (!GPU::Shader::validInterface(program) || !GPU::Shader::dispatchFootprint(d,program,elements,dimensions)) return GPU::Result::Invalid;
         GPU::Shader::DispatchTile tiles[8];uint32_t tileCount=0;
@@ -1159,21 +1159,36 @@ public:
             }
             const uint64_t helper=ib+offset;
             if(status==GPU::Result::Success && !deviceRange(helper,uint64_t(helperWords)*4))status=GPU::Result::Invalid;
-            // Restore-only registration bringup. Do not enable GLOBAL/LOCAL
-            // finegrain or claim wave save/progress preservation from this IB.
+            // Registration alone never enables preemption. The separately gated
+            // checkpoint trial below still needs actual state/replay proof.
             uint32_t descriptor[]={0,0,0,uint32_t(helper),uint32_t(helper>>32),helperWords};
             p(0x67,descriptor,6);
+            if(checkpoint) {
+                // PFP005ff112 09b3/0b70: four mandatory words, no optional
+                // external context cookie or pre-switch stream. The real
+                // compute restore descriptor above remains installed.
+                const uint32_t point[4]={};p(0x6e,point,4);
+                // A switch before EXEC_CS has no active-CS restore callback.
+                // Replay must therefore include the complete immutable setup,
+                // not resume at EXEC_CS with another queue's shader state.
+                const uint32_t replay[]={uint32_t(helper),uint32_t(helper>>32),helperWords};p(0x3f,replay,3);
+                const uint32_t allow=1;p(0x6a,&allow,1);
+            }
         }
         uint32_t exec[] = {0,tile.groups[0],tile.groups[1],tile.groups[2]}; p(0x33,exec,4); idle();
         if(registration) {
             // WAIT_FOR_IDLE is only forwarded by PFP. WAIT_FOR_ME drains its
             // ME stream before PFP can clear the internal helper registers.
             p(0x13,nullptr,0);
+            if(checkpoint) {
+                const uint32_t deny=0;p(0x6a,&deny,1);
+                const uint32_t mode[5]={};p(0x6c,mode,5);
+            }
             // Clear PFP helper pointers before leaving this completed region.
             // The backing is the existing immutable, RO-mapped current IB.
             const uint32_t empty[6]={};p(0x67,empty,6);
             if(status!=GPU::Result::Success){*registration={};return status;}
-            ++registration->streams;registration->words+=helperWords;
+            ++registration->streams;registration->words+=helperWords;if(checkpoint)++registration->checkpoints;
         }
         if(program.writeMask || program.imageWriteMask)shaderMemoryPublished=false;
         }

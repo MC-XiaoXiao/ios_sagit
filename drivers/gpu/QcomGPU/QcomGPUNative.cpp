@@ -2376,10 +2376,10 @@ IOReturn QcomGPU::submitNative(QcomGPUCommandQueue *queue, IOGPUDevice *device,
                         if(status!=GPU::Result::Success)return status;
                         bindings.addresses[frozenSlot]=pipeline.address()+offset;
                     }
-                    return pipeline.dispatch(d,*program,bindings,nullptr,0,fComputeRestoreRegistration?&registered:nullptr);
+                    return pipeline.dispatch(d,*program,bindings,nullptr,0,fComputeRestoreRegistration?&registered:nullptr,fComputeCheckpoint);
                 });
             if(encoded==GPU::Result::Success) {
-                job.computeRestoreStreams+=registered.streams;job.computeRestoreWords+=registered.words;
+                job.computeRestoreStreams+=registered.streams;job.computeRestoreWords+=registered.words;job.computeCheckpoints+=registered.checkpoints;
             }
             if(operation) {
                 auto &info=operation->description;encodingBindings.programDescriptions.describe(info.first,*program);

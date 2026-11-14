@@ -5,7 +5,7 @@
 namespace Adreno { namespace ComputeRestore {
 struct Span {const uint32_t *words;uint32_t count;};
 struct Target {uint32_t *words;uint32_t capacity,count;};
-struct Registration {uint32_t streams=0,words=0;}; // Encoded descriptors, not helper executions.
+struct Registration {uint32_t streams=0,words=0,checkpoints=0;}; // Encoded descriptors, not helper executions.
 
 // A540 PFP 005ff112 calls the compute helpers through internal ME opcode8.
 // ME 005ff066 does not implement the PFP-only mode/skip/draw-state packets.

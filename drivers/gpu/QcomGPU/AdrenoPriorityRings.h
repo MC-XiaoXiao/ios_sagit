@@ -319,17 +319,17 @@ public:
     }
     bool submissionSpace(uint32_t n,bool profile,unsigned id=0){return ready() && id<(configured?PriorityRings::Count:1) && channels[id].engine.submissionSpace(n,profile);}
     GPU::Result postBatch(const IndirectBuffer *b,uint32_t n,uint32_t &s,const PageTableContext *c=nullptr,ExecutionToken *t=nullptr,uint64_t phase=0,
-        const ExecutionToken *deps=nullptr,uint32_t depCount=0,unsigned id=0,bool independentIBs=false) {
+        const ExecutionToken *deps=nullptr,uint32_t depCount=0,unsigned id=0,bool independentIBs=false,bool computeCheckpoint=false) {
         if(!ready())return GPU::Result::Offline;
         if(id>=(configured?PriorityRings::Count:1) || (configured && !t))return GPU::Result::Invalid;
-        const auto result=channels[id].engine.postBatch(b,n,s,c,t,phase,deps,depCount,independentIBs);
+        const auto result=channels[id].engine.postBatch(b,n,s,c,t,phase,deps,depCount,independentIBs,computeCheckpoint);
         // Posting owns the receipt even if scheduling subsequently faults. The
         // driver records this post before poll/stop drains the entire graph.
         return result;
     }
     GPU::Result post(uint64_t a,uint32_t n,uint32_t &s,const PageTableContext *c=nullptr,ExecutionToken *t=nullptr,uint64_t phase=0,
-        const ExecutionToken *deps=nullptr,uint32_t depCount=0,unsigned id=0) {
-        const IndirectBuffer ib{a,n,0};return postBatch(&ib,1,s,c,t,phase,deps,depCount,id);
+        const ExecutionToken *deps=nullptr,uint32_t depCount=0,unsigned id=0,bool computeCheckpoint=false) {
+        const IndirectBuffer ib{a,n,0};return postBatch(&ib,1,s,c,t,phase,deps,depCount,id,false,computeCheckpoint);
     }
     bool executionInterval(const ExecutionToken &t,uint64_t &a,uint64_t &b){const auto i=owner(t);return ready() && i<PriorityRings::Count && channels[i].engine.executionInterval(t,a,b);}
     bool executionCoreInterval(const ExecutionToken &t,uint64_t &a,uint64_t &b){const auto i=owner(t);return ready() && i<PriorityRings::Count && channels[i].engine.executionCoreInterval(t,a,b);}

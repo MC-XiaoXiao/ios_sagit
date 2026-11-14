@@ -632,6 +632,7 @@ static int registryInfo(bool statisticsOnly=false,bool failuresOnly=false)
         "GPUPriorityRingIdleWakeRequests","GPUPriorityRingIdleWakeVerified",
         "GPUComputeRestoreRegistrationEnabled","GPUComputeRestoreRegisteredJobs",
         "GPUComputeRestoreRegisteredStreams","GPUComputeRestoreRegisteredWords",
+        "GPUComputeCheckpointEnabled","GPUComputeCheckpointJobs","GPUComputeCheckpointRegions",
             "GPUIndexSnapshotReuseVersion","GPUIndexLastEncodedSnapshotReuseHits","GPUIndexLastEncodedSnapshotAvoidedBytes",
         "IOGPUNativeComputePrivateMemoryVersion","IOGPUNativeGraphicsPrivateMemoryVersion","GPUPrivateMemoryLiveBytes","GPUPrivateMemoryJobs","GPUPrivateMemorySubmittedBytes",
         "GPURecoveryAttempts","GPURecoveryCount","GPURecoveryStage","GPURecoveryResult",

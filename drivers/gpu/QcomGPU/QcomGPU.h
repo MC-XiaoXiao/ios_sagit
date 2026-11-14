@@ -61,8 +61,9 @@ class QcomGPU : public IOGPU {
     QcomGPUBuffer *fFaultSnapshot = nullptr;
     QcomGPUBuffer *fPreemptionProbe = nullptr;
     QcomGPUBuffer *fPriorityArena = nullptr;
-    bool fComputeRestoreRegistration=false;
+    bool fComputeRestoreRegistration=false,fComputeCheckpoint=false;
     UInt64 fComputeRestoreRegisteredJobs=0,fComputeRestoreRegisteredStreams=0,fComputeRestoreRegisteredWords=0;
+    UInt64 fComputeCheckpointJobs=0,fComputeCheckpointRegions=0;
     QcomGPUAddressSpace *fPreemptionProbeSpace = nullptr;
     bool fPreemptionPrivateProbe = false;
     bool fFaultSnapshotAttempted = false;
@@ -80,7 +81,7 @@ class QcomGPU : public IOGPU {
         uint32_t queue = 0, sequence = 0, bufferCount = 0,commandWords=0;
         Adreno::ExecutionToken execution;
         uint32_t shaderOperations=0;
-        uint32_t computeRestoreStreams=0,computeRestoreWords=0;
+        uint32_t computeRestoreStreams=0,computeRestoreWords=0,computeCheckpoints=0;
         uint32_t admissionDepth=0;
         uint32_t ringDepth=0,hardwareRing=0;
         uint64_t copiedFramebufferBytes=0,framebufferPrimitives=0,copiedFramebuffer2DBytes=0,uncroppedFramebufferBytes=0,inplaceFramebufferPrimitives=0;

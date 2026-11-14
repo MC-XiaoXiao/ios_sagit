@@ -171,10 +171,10 @@ public:
         count+=n*6;
         return GPU::Result::Success;
     }
-    GPU::Result preemption(uint64_t record,bool enabled) {
+    GPU::Result preemption(uint64_t record,bool enabled,bool computeCheckpoint=false) {
         const uint32_t zero=0,one=1,address[]={uint32_t(record),uint32_t(record>>32)},mode[5]={};
-        const uint32_t allow=enabled?1:0;
-        if(packet(0x69,&zero,1)!=GPU::Result::Success || packet(0x5f,&zero,1)!=GPU::Result::Success ||
+        const uint32_t allow=computeCheckpoint?2:enabled?1:0,global=computeCheckpoint?2:0;
+        if(packet(0x69,&global,1)!=GPU::Result::Success || packet(0x5f,&zero,1)!=GPU::Result::Success ||
             regs(0x83e,address,2)!=GPU::Result::Success || packet(0x5f,&one,1)!=GPU::Result::Success ||
             packet(0x6a,&zero,1)!=GPU::Result::Success || packet(0x6c,mode,5)!=GPU::Result::Success ||
             packet(0x1c,&allow,1)!=GPU::Result::Success)return GPU::Result::NoResources;
@@ -568,8 +568,9 @@ public:
         return ((read-write-1)&(RingDwords-1))>=(saveVA?25u:4u)*count+(saveVA?192:128);
     }
     GPU::Result postBatch(const IndirectBuffer *buffers,uint32_t count,uint32_t &sequence,const PageTableContext *context=nullptr,ExecutionToken *profile=nullptr,uint64_t phaseVA=0,
-        const ExecutionToken *dependencies=nullptr,uint32_t dependencyCount=0,bool independentIBs=false) {
+        const ExecutionToken *dependencies=nullptr,uint32_t dependencyCount=0,bool independentIBs=false,bool computeCheckpoint=false) {
         if (!ready()) return GPU::Result::Offline;
+        if(computeCheckpoint && (!saveVA || !context || !profile))return GPU::Result::Invalid;
         if(profile && (profile->epoch || profile->sequence || profile->slot || profile->owner))return GPU::Result::Invalid;
         if(dependencyCount>ExecutionSlots || (dependencyCount && (!dependencies || !context || !profile)))return GPU::Result::Invalid;
         uint32_t waitReference=0,waitWords[7]{};Encoder waiting(waitWords,7);
@@ -588,7 +589,7 @@ public:
             if(b.reserved || !b.words || b.words>IBDwords || (b.address&3) || !deviceRange(b.address,uint64_t(b.words)*4))return GPU::Result::Invalid;
         }
         uint32_t before[32]={},after[32]={},preemptWords[32]={};Encoder enter(before,32),leave(after,32),preempt(preemptWords,32);
-        if(saveVA && preempt.preemption(saveVA,false)!=GPU::Result::Success)return GPU::Result::Invalid;
+        if(saveVA && preempt.preemption(saveVA,false,computeCheckpoint)!=GPU::Result::Success)return GPU::Result::Invalid;
         if (context && (!context->valid() || enter.pageTable(context->job,rootCursorVA)!=GPU::Result::Success ||
             leave.pageTable(context->kernel,rootCursorVA)!=GPU::Result::Success)) return GPU::Result::Invalid;
         // Reuse the existing leave barrier; do not add an extra idle/drain to
@@ -642,7 +643,7 @@ public:
                 publishProgress();
                 put(packet7(0x1c,1));put(1);
                 put(packet7(0x6b,4));put(0);put(0);put(1);put(1);
-                put(packet7(0x1c,1));put(0);
+                put(packet7(0x1c,1));put(computeCheckpoint?2:0);
             }
             const auto &b=buffers[i];put(packet7(0x3f,3));put(uint32_t(b.address));put(uint32_t(b.address>>32));put(b.words);
         }

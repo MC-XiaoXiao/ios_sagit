@@ -413,6 +413,9 @@ void QcomGPU::publishStatistics()
     uint64_t priorityTimelines[Adreno::PriorityRings::Count][4]{};fEngine.copyTimelines(priorityTimelines);
     setProperty("GPUPriorityRingTimelinesV1",priorityTimelines,sizeof(priorityTimelines));
     setProperty("GPUPriorityRingVersion",fEngine.enabled()?1:0,32);
+    setProperty("GPUComputeCheckpointEnabled",fComputeCheckpoint);
+    setProperty("GPUComputeCheckpointJobs",fComputeCheckpointJobs,64);
+    setProperty("GPUComputeCheckpointRegions",fComputeCheckpointRegions,64);
     setProperty("GPUComputeRestoreRegistrationEnabled",fComputeRestoreRegistration);
     setProperty("GPUComputeRestoreRegisteredJobs",fComputeRestoreRegisteredJobs,64);
     setProperty("GPUComputeRestoreRegisteredStreams",fComputeRestoreRegisteredStreams,64);
@@ -717,6 +720,9 @@ IOReturn QcomGPU::configureHardware(IOService *provider)
     UInt32 priorityRings=0;PE_parse_boot_argn("gpu-priority-rings",&priorityRings,sizeof(priorityRings));
     UInt32 registerRestore=0;PE_parse_boot_argn("gpu-compute-restore-register",&registerRestore,sizeof(registerRestore));
     fComputeRestoreRegistration=priorityRings==1 && registerRestore==1;
+    UInt32 computeCheckpoint=0;PE_parse_boot_argn("gpu-compute-checkpoint",&computeCheckpoint,sizeof(computeCheckpoint));
+    // Experimental RAM-boot path. No Metal capability is promoted here.
+    fComputeCheckpoint=fComputeRestoreRegistration && computeCheckpoint==1;
     if(priorityRings==1) {
         if(!fRingPipeline || fDomainResumeEnabled)return kIOReturnBadArgument; // domain-resume integration remains separate
         fPriorityArena=QcomGPUBuffer::allocate(Adreno::PriorityRings::Bytes,fMapper);
@@ -1158,6 +1164,7 @@ bool QcomGPU::finishJob(Job &job, bool success)
         ++fComputeRestoreRegisteredJobs;
         fComputeRestoreRegisteredStreams+=job.computeRestoreStreams;
         fComputeRestoreRegisteredWords+=job.computeRestoreWords;
+        if(job.computeCheckpoints){++fComputeCheckpointJobs;fComputeCheckpointRegions+=job.computeCheckpoints;}
     }
     job=emptyJob; // Clear the FIFO before releasing a client which may enter free.
     if (native) {
@@ -1741,8 +1748,8 @@ bool QcomGPU::dispatchNextJob(QcomGPUNativeSubmission *selected)
             job.scratch->bytes() && job.scratch->length>=128 ? job.scratch->address+GPU::HardwarePhases::ScratchOffset:0;
         const auto postBegin=mach_absolute_time();
         auto status=job.commandList?fEngine.postBatch(static_cast<const Adreno::IndirectBuffer *>(job.commandList->getBytesNoCopy()),
-            job.commandList->getLength()/sizeof(Adreno::IndirectBuffer),job.sequence,addressSpace,profile?&job.execution:nullptr,phaseVA,dependencies,dependencyCount,job.hardwareRing,job.native && !job.gmemTiles):
-            fEngine.post(job.ib->address,job.commandWords,job.sequence,addressSpace,profile?&job.execution:nullptr,phaseVA,dependencies,dependencyCount,job.hardwareRing);
+            job.commandList->getLength()/sizeof(Adreno::IndirectBuffer),job.sequence,addressSpace,profile?&job.execution:nullptr,phaseVA,dependencies,dependencyCount,job.hardwareRing,job.native && !job.gmemTiles,job.computeCheckpoints!=0):
+            fEngine.post(job.ib->address,job.commandWords,job.sequence,addressSpace,profile?&job.execution:nullptr,phaseVA,dependencies,dependencyCount,job.hardwareRing,job.computeCheckpoints!=0);
         // Include Busy attempts as CPU work without reposting anything here.
         GPU::Diagnostics::add(job.cpuPhases.postTicks,mach_absolute_time()-postBegin);
         if(status==GPU::Result::Busy && !selected && fRingPipeline && fActiveJob<GPU::MaxJobs)return true;
