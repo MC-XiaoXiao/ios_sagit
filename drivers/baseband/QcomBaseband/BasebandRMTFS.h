@@ -53,6 +53,8 @@ struct Handle {
 struct ResponseStats {
     uint64_t count = 0;
     uint16_t command = 0, error = 0;
+    uint64_t readWrites = 0;
+    bool relative = false; // Address mode of the node receiving the last reply.
 };
 
 // Backend methods are real storage/shared-memory operations. The engine never
@@ -65,12 +67,17 @@ template<class IO> class Engine {
     uint32_t nextID = 0, node = 0, port = 0;
     bool active = false, pending = false, pinned = false;
     Handle handles[MaxHandles]{};
+    uint32_t relativeNodes[MaxHandles]{};
     uint8_t requestBytes[QRTR::ServiceRequestBytes]{}, responseBytes[64]{}, scratch[TransferBytes]{};
     size_t requestSize = 0, responseSize = 0;
     uint16_t responseError = 0;
     ResponseStats responses{};
     Handle *find(uint32_t peer, uint32_t id) {
         for (auto &h : handles) if (h.used && h.node == peer && h.id == id) return &h;
+        return nullptr;
+    }
+    uint32_t *findRelativeNode(uint32_t peer) {
+        for (auto &relativeNode : relativeNodes) if (relativeNode == peer) return &relativeNode;
         return nullptr;
     }
     bool storageResult(Result r, Handle *h) {
@@ -111,14 +118,28 @@ template<class IO> class Engine {
         }
         if (m.id == Allocate) {
             if (f.bytes[2] != 4) return Malformed;
-            // Sagit clients also query the existing shared buffer with size zero.
-            if (!io.ready() || read32(f.value[2]) > shared.bytes) return Internal;
+            const auto requested = read32(f.value[2]);
+            if (!io.ready() || requested > shared.bytes) return Internal;
+            auto *relativeNode = findRelativeNode(peer);
+            // Sagit negotiates offsets with a zero-size allocation. The
+            // setting applies across the modem node's handles and sockets.
+            if (!requested) {
+                if (!relativeNode) relativeNode = findRelativeNode(QRTR::Broadcast);
+                if (!relativeNode) return Internal;
+                *relativeNode = peer;
+            } else if (relativeNode) {
+                *relativeNode = QRTR::Broadcast;
+            }
             extraTag = 0x10; extra = shared.address; extraBytes = 8; return 0;
         }
         if (f.bytes[2] != 1 || f.bytes[4] != 1 ||
             !f.bytes[3] || f.bytes[3] != 1 + uint32_t(f.value[3][0]) * 12) return Malformed;
-        const bool write = f.value[2][0] != 0;
+        const bool relative = findRelativeNode(peer) != nullptr;
+        const auto direction = f.value[2][0];
+        if (relative && direction > 1) return Malformed;
+        const bool write = direction != 0;
         const unsigned count = f.value[3][0];
+        const uint64_t addressBias = relative ? shared.address : 0;
         uint64_t capacity = 0;
         if (!storageResult(io.size(h->part, capacity), h)) return Internal;
         uint64_t total = 0;
@@ -127,7 +148,8 @@ template<class IO> class Engine {
         for (unsigned i = 0; i < count; ++i) {
             const auto *entry = f.value[3] + 1 + 12 * i;
             const uint64_t sector = uint64_t(read32(entry)) * SectorBytes;
-            const uint64_t physical = read32(entry + 4), bytes = uint64_t(read32(entry + 8)) * SectorBytes;
+            const uint64_t physical = addressBias + read32(entry + 4);
+            const uint64_t bytes = uint64_t(read32(entry + 8)) * SectorBytes;
             if (!bytes || physical < shared.address || !range(physical - shared.address, bytes, shared.bytes) ||
                 !range(sector, bytes, capacity) || bytes > shared.bytes - total) return Malformed;
             total += bytes;
@@ -135,7 +157,7 @@ template<class IO> class Engine {
         bool failed = false;
         for (unsigned i = 0; i < count && !failed; ++i) {
             const auto *entry = f.value[3] + 1 + 12 * i;
-            uint64_t sector = uint64_t(read32(entry)) * SectorBytes, physical = read32(entry + 4);
+            uint64_t sector = uint64_t(read32(entry)) * SectorBytes, physical = addressBias + read32(entry + 4);
             uint64_t bytes = uint64_t(read32(entry + 8)) * SectorBytes;
             while (bytes) {
                 const auto n = size_t(bytes > sizeof(scratch) ? sizeof(scratch) : bytes);
@@ -169,6 +191,7 @@ public:
         if (!io.ready()) return Result::NotReady;
         shared = region; responses = {}; epoch = generation; active = true; pending = false;
         for (auto &h : handles) h = {};
+        for (auto &relativeNode : relativeNodes) relativeNode = QRTR::Broadcast;
         return Result::OK;
     }
     bool quarantined() const { return pinned; }
@@ -221,6 +244,8 @@ public:
         ++responses.count;
         responses.command = read16(requestBytes + 3);
         responses.error = responseError;
+        if (responses.command == ReadWrite && !responseError) ++responses.readWrites;
+        responses.relative = findRelativeNode(node) != nullptr;
         pending = false; return Result::OK;
     }
     Result removed(uint64_t generation, const QRTR::PeerRemoved &peer) {
@@ -230,7 +255,9 @@ public:
         if (pending && node == peer.node && (peer.wholeNode || port == peer.port)) pending = false;
         // Handles are node-scoped. A single client socket may close while
         // other sockets on the same node still use them. BYE retires the node.
-        if (peer.wholeNode) for (auto &h : handles) if (h.used && h.node == peer.node) {
+        if (!peer.wholeNode) return Result::OK;
+        if (auto *relativeNode = findRelativeNode(peer.node)) *relativeNode = QRTR::Broadcast;
+        for (auto &h : handles) if (h.used && h.node == peer.node) {
             const auto r = io.close(h.part);
             if (!storageResult(r, &h)) return pinned ? Result::Quarantined : r;
             h.used = false;
