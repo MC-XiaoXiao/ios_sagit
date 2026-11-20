@@ -1916,9 +1916,9 @@ void Direct::call(LLVMValueRef i) {
             set(i, result);
             return;
         }
-        if (tc.face != UINT32_MAX && !isInt(tc.face, 32))
+        if (tc.face != UINT32_MAX && !isInt(tc.face, tc.indexBits))
             fail("NIR texture face type");
-        if (tc.layer != UINT32_MAX && !isInt(tc.layer, 32))
+        if (tc.layer != UINT32_MAX && !isInt(tc.layer, tc.indexBits))
             fail("NIR texture layer type");
         nir_def *offset = nullptr;
         if (tc.offsetFlag != UINT32_MAX &&
@@ -1926,7 +1926,8 @@ void Direct::call(LLVMValueRef i) {
             fail("NIR texture offset flag");
         if (tc.offset != UINT32_MAX) {
             auto type = LLVMTypeOf(operand(tc.offset));
-            if (lanes(type) != (binding.shape==8?3u:2u) || !integer(scalar(type), 32))
+            if (lanes(type) != (binding.shape==8?3u:2u) || LLVMGetTypeKind(scalar(type))!=LLVMIntegerTypeKind ||
+                !tc.validOffsetWidth(LLVMGetIntTypeWidth(scalar(type))))
                 fail("NIR texture offset type");
             if (!zero(tc.offset)) {
                 if (!sampleOp || !LLVMIsAConstant(operand(tc.offset)) || tc.offsetFlag == UINT32_MAX ||
@@ -1978,8 +1979,8 @@ void Direct::call(LLVMValueRef i) {
             if (write && !tc.unsignedInteger)
                 value = nir_f2f32(&b, value);
             auto r = imageReadWrite(binding, nir_u2u32(&b, arg(i, tc.coord)), nir_u2u32(&b, arg(i, tc.lod)),
-                                    tc.layer == UINT32_MAX ? nullptr : arg(i, tc.layer),
-                                    tc.face == UINT32_MAX ? nullptr : arg(i, tc.face), value);
+                                    tc.layer == UINT32_MAX ? nullptr : nir_u2u32(&b, arg(i, tc.layer)),
+                                    tc.face == UINT32_MAX ? nullptr : nir_u2u32(&b, arg(i, tc.face)), value);
             if (!write)
                 result(r);
             return;

@@ -452,13 +452,15 @@ class Lower {
                 if(!integer(LLVMTypeOf(i),32) || (t.lod!=UINT32_MAX && !isInt(t.lod,32)))fail("invalid texture query type");
                 assign(i,airTextureQuery(binding,stage,t.op,t.lod==UINT32_MAX?"0u":expr(arg(t.lod))));return;
             }
-            if(t.face!=UINT32_MAX && !isInt(t.face,32))fail("texture face requires int32");
-            if(t.layer!=UINT32_MAX && !isInt(t.layer,32))fail("texture layer requires int32");
+            if(t.face!=UINT32_MAX && !isInt(t.face,t.indexBits))fail("texture face width disagrees with intrinsic");
+            if(t.layer!=UINT32_MAX && !isInt(t.layer,t.indexBits))fail("texture layer width disagrees with intrinsic");
             if(t.offsetFlag!=UINT32_MAX && (!isInt(t.offsetFlag,1) || !LLVMIsAConstantInt(arg(t.offsetFlag))))fail("texture offset mode requires a constant bool");
             std::string offset;
             if(t.offset!=UINT32_MAX) {
                 auto value=arg(t.offset);auto valueType=LLVMTypeOf(value);
-                if(LLVMGetTypeKind(valueType)!=LLVMVectorTypeKind || lanes(valueType)!=2 || !integer(scalar(valueType),32))fail("texture offset requires int2");
+                if(LLVMGetTypeKind(valueType)!=LLVMVectorTypeKind || lanes(valueType)!=2 ||
+                    LLVMGetTypeKind(scalar(valueType))!=LLVMIntegerTypeKind || !t.validOffsetWidth(LLVMGetIntTypeWidth(scalar(valueType))))
+                    fail("invalid planar texture offset type");
                 if(!zero(t.offset)) {
                     auto context=LLVMGetTypeContext(valueType);
                     auto component=[&](unsigned lane) {return LLVMIsAConstant(value)?LLVMConstExtractElement(value,LLVMConstInt(LLVMInt32TypeInContext(context),lane,false)):nullptr;};
@@ -482,8 +484,8 @@ class Lower {
                 auto call=airTextureFunction(binding,stage)+(read?"_read(":"_write(");
                 if(write) {auto valueType=LLVMTypeOf(arg(t.value));if(!texelTypeMatches(valueType) || LLVMGetTypeKind(LLVMTypeOf(i))!=LLVMVoidTypeKind)fail("texture write requires matching float4/half4/uint4 and void");call+=(t.half?"vec4("+expr(arg(t.value))+")":expr(arg(t.value)))+",";}
                 call+="uvec2("+airIntegerMask(expr(arg(t.coord)),t.indexBits,2)+"),";
-                if(t.face!=UINT32_MAX)call+=expr(arg(t.face))+",";
-                if(t.layer!=UINT32_MAX)call+=expr(arg(t.layer))+",";
+                if(t.face!=UINT32_MAX)call+=airIntegerMask(expr(arg(t.face)),t.indexBits,1)+",";
+                if(t.layer!=UINT32_MAX)call+=airIntegerMask(expr(arg(t.layer)),t.indexBits,1)+",";
                 call+=airIntegerMask(expr(arg(t.lod)),t.indexBits,1)+")";
                 if(write)body+=call+";\n";else result(call);return;
             }

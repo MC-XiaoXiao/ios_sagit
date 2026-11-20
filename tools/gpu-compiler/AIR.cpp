@@ -610,12 +610,15 @@ class Lower {
         if(!i.getType()->isIntegerTy(32) || (t.lod!=UINT32_MAX && !isInt(t.lod,32)))fail("invalid texture query type");
         assign(i,GPU::Compiler::airTextureQuery(binding,stage,t.op,t.lod==UINT32_MAX?"0u":expr(arg(t.lod))));return;
       }
-      if(t.face!=UINT32_MAX && !isInt(t.face,32))fail("texture face requires int32");
-      if(t.layer!=UINT32_MAX && !isInt(t.layer,32))fail("texture layer requires int32");
+      if(t.face!=UINT32_MAX && !isInt(t.face,t.indexBits))fail("texture face width disagrees with intrinsic");
+      if(t.layer!=UINT32_MAX && !isInt(t.layer,t.indexBits))fail("texture layer width disagrees with intrinsic");
       if(t.offsetFlag!=UINT32_MAX && (!isInt(t.offsetFlag,1) || !isa<ConstantInt>(arg(t.offsetFlag))))fail("texture offset mode requires a constant bool");
       std::string offset;
       if(t.offset!=UINT32_MAX) {
-        if(arg(t.offset)->getType()!=FixedVectorType::get(i32,2))fail("texture offset requires int2");
+        auto *offsetType=dyn_cast<FixedVectorType>(arg(t.offset)->getType());
+        if(!offsetType || offsetType->getNumElements()!=2 || !offsetType->getElementType()->isIntegerTy() ||
+            !t.validOffsetWidth(offsetType->getElementType()->getIntegerBitWidth()))
+          fail("invalid planar texture offset type");
         if(!zero(t.offset)) {
           auto *constant=dyn_cast<Constant>(arg(t.offset));
           auto *x=constant?dyn_cast_or_null<ConstantInt>(constant->getAggregateElement(0u)):nullptr;
@@ -638,8 +641,8 @@ class Lower {
         auto call=GPU::Compiler::airTextureFunction(binding,stage)+(read?"_read(":"_write(");
         if(write) {auto *valueType=arg(t.value)->getType();if(!texelTypeMatches(valueType) || !i.getType()->isVoidTy())fail("texture write requires matching float4/half4/uint4 and void");call+=(t.half?"vec4("+expr(arg(t.value))+")":expr(arg(t.value)))+",";}
         call+="uvec2("+GPU::Compiler::airIntegerMask(expr(arg(t.coord)),t.indexBits,2)+"),";
-        if(t.face!=UINT32_MAX)call+=expr(arg(t.face))+",";
-        if(t.layer!=UINT32_MAX)call+=expr(arg(t.layer))+",";
+        if(t.face!=UINT32_MAX)call+=GPU::Compiler::airIntegerMask(expr(arg(t.face)),t.indexBits,1)+",";
+        if(t.layer!=UINT32_MAX)call+=GPU::Compiler::airIntegerMask(expr(arg(t.layer)),t.indexBits,1)+",";
         call+=GPU::Compiler::airIntegerMask(expr(arg(t.lod)),t.indexBits,1)+")";
         if(write)body+=call+";\n";else result(call);return;
       }

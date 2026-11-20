@@ -216,6 +216,11 @@ struct AIRTextureCall {
         lod=UINT32_MAX,access=UINT32_MAX,offset=UINT32_MAX,offsetFlag=UINT32_MAX,
         levelFlag=UINT32_MAX,minLod=UINT32_MAX,dx=UINT32_MAX,dy=UINT32_MAX,indexBits=32;
     bool currentRead=false,half=false,unsignedInteger=false;
+    bool validOffsetWidth(unsigned bits) const {
+        if(!currentRead || indexBits==32)return bits==32;
+        // Existing 2D float/half AIR also accepts a wide zero offset.
+        return bits==16 || (bits==32 && shape==0 && !unsignedInteger);
+    }
 };
 inline bool airTextureOperation(const std::string &name,AIRTextureCall &out) {
     static const char *shapes[]={"2d","2d_array","cube","cube_array","3d"};
@@ -225,8 +230,9 @@ inline bool airTextureOperation(const std::string &name,AIRTextureCall &out) {
         if(op==AIRTextureCall::Depth && shape!=4)continue;
         std::string candidate=std::string("air.")+operations[op]+"_texture_"+shapes[shape];
         if(op==AIRTextureCall::Gradient)candidate+="_grad";
-        bool narrow=shape==0 && op<=AIRTextureCall::Write &&
-            (name==candidate+".i16.v4f16" || name==candidate+".i16.v4f32");
+        // .i16 qualifies the unsigned coordinates, face, slice and mip level.
+        // The texel type and access operand keep their own widths.
+        bool narrow=op<=AIRTextureCall::Write && name.rfind(candidate+".i16.",0)==0;
         if(narrow)candidate+=".i16";
         bool texel=op==AIRTextureCall::Read || op==AIRTextureCall::Write || op>=AIRTextureCall::Sample;
         bool unsignedInteger=(op==AIRTextureCall::Read || op==AIRTextureCall::Write) && name==candidate+".u.v4i32";
