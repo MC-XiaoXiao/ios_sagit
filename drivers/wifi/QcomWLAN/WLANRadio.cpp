@@ -203,10 +203,14 @@ Result Radio::receiveControl(Span payload) {
     const auto id = read16(payload.data);
     if (id == HTCTargetReady && boot == Boot::TargetReady) {
         if (payload.size < 8) return Result::Fault;
-        creditLimit = read16(payload.data + 2); creditSize = read16(payload.data + 4);
-        diagnostics.creditLimit = creditLimit;
+        diagnostics.advertisedCredits = read16(payload.data + 2);
+        creditSize = read16(payload.data + 4);
         diagnostics.creditSize = creditSize;
-        if (!creditLimit || creditLimit > 255 || !creditSize) return Result::Unsupported;
+        if (!diagnostics.advertisedCredits || !creditSize) return Result::Unsupported;
+        // WCN3990 can advance its CE source read index before the first DMA
+        // has finished. Wait for the peer's credit before a second WMI command.
+        creditLimit = 1;
+        diagnostics.creditLimit = creditLimit;
         boot = Boot::ConnectHTT;
     } else if (id == HTCConnected && (boot == Boot::WaitHTT || boot == Boot::WaitWMI)) {
         if (payload.size < 8 || payload.data[4] || !payload.data[5] || payload.data[5] >= EndpointCount) return Result::Fault;
@@ -290,6 +294,8 @@ Result Radio::receiveHTT(Span packet) {
     if (kind == 0 && boot == Boot::WaitHTTVersion) {
         if (packet.size < 4 || (packet.data[2] != 2 && packet.data[2] != 3)) return Result::Unsupported;
         httVersion = packet.data[2];
+        diagnostics.httMajor = httVersion;
+        diagnostics.httMinor = packet.data[1];
         boot = Boot::AllocateHTT;
         return Result::Success;
     }
@@ -816,6 +822,7 @@ Result Radio::receiveWMI(uint32_t id,Span packet) {
         }
         if (boot != Boot::ServiceReady) return Result::Success;
         if (!serviceReady(packet,service)) return Result::Unsupported;
+        diagnostics.fullRXReorder = service.reorder;
         serviceReadyValid = true;
         const auto result = allocateHostMemory();
         if (result != Result::Success) return result;
@@ -856,6 +863,7 @@ Result Radio::receiveWMI(uint32_t id,Span packet) {
     }
     if (id == WMIEcho && fixed.size >= 4 && read32(fixed.data) == ChannelEchoToken && boot == Boot::WaitChannels) {
         boot = Boot::Ready;
+        diagnostics.readyTimeMS = lastPoll;
     } else if (id == WMIServiceAvailable && fixed.size >= 12 && read32(fixed.data) == 128) {
         service.wideAddress = (read32(fixed.data + 8) & (1u << 19)) != 0;
     } else if (receivingReady) {
@@ -947,7 +955,8 @@ Result Radio::advanceBoot() {
     }
     case Boot::ConfigureHTTAggregation: {
         uint8_t limits[4] = {5, 1, 1, 0};
-        result = send(HTTTX,htt,0,{limits,httVersion == 3 ? size_t(4) : size_t(3)});
+        // WCN3990 uses the 64-bit target's four-byte AGGR_CFG v2 command.
+        result = send(HTTTX,htt,0,{limits,sizeof(limits)});
         if (result == Result::Success) boot = Boot::CreateStation;
         break;
     }

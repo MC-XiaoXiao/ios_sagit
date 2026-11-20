@@ -15,7 +15,10 @@ public:
         bool readyAddressValid = false;
         RadioWire::AddressSource stationAddressSource = RadioWire::AddressSource::None;
         uint32_t readyStatus = 0;
-        uint32_t creditLimit = 0, creditSize = 0, controlCreditsReturned = 0;
+        uint32_t advertisedCredits = 0, creditLimit = 0, creditSize = 0, controlCreditsReturned = 0;
+        uint32_t httMajor = 0, httMinor = 0;
+        bool fullRXReorder = false;
+        uint64_t readyTimeMS = 0;
         uint32_t txCommand = 0, txBytes = 0, txCreditsNeeded = 0, txCreditsAvailable = 0, txInFlight = 0;
         uint64_t failureTimeMS = 0;
         uint32_t scanID = 0, scanEvents = 0, scanReason = 0;
