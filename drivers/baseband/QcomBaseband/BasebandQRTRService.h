@@ -74,7 +74,7 @@ public:
         if (p.type == ResumeTX) {
             if (legacyResume(p)) {
                 auto *f = legacyResumeFlow(flows, p, local); if (!f) return Result::NotReady;
-                f->resume(); return Result::OK;
+                f->resume(p.sourcePort); return Result::OK;
             }
             if (p.destinationNode != local || p.destinationPort != port) return Result::NotReady;
             if (p.confirm || p.bytes != 20 || read32(p.payload) != ResumeTX ||
@@ -144,8 +144,7 @@ public:
         if (!resume && !announce) return Result::NotReady;
         uint8_t payload[20]{};
         if (resume) {
-            write32(payload, ResumeTX); write32(payload + 4, local); write32(payload + 8, port);
-            r = send({ResumeTX, local, port, resumeNode, resumePort, false, payload, sizeof(payload)}, now);
+            r = send(resumePacket(payload, local, port, resumeNode, resumePort, flow(resumeNode, resumePort, false)), now);
             if (r == Result::OK) resume = false;
         } else {
             if (controlPeer && controlPeer->replyPending()) return Result::Busy;
@@ -159,7 +158,7 @@ public:
     }
 };
 
-// The legacy header omits the local port. Route it only when one live
+// The control-to-control header omits the local port. Route it only when one live
 // endpoint has sent a confirmation request for that named peer.
 template<class Endpoint, class... Services> Result feedLegacyResume(Router<Endpoint> &router,
     const Packet &packet, uint64_t generation, const void *data, size_t bytes, uint64_t now,
@@ -186,6 +185,7 @@ template<class Endpoint, class Service> Result feedService(Router<Endpoint> &rou
     uint64_t generation, const void *data, size_t bytes, uint64_t now, Event &event) {
     event = {}; Packet packet;
     auto r = parse(data, bytes, packet); if (r != Result::OK) return r;
+    if (legacyResume(packet)) return feedLegacyResume(router, packet, generation, data, bytes, now, event, &service);
     if (service.owns(packet)) return service.feed(generation, data, bytes, now);
     if (packet.type != Data && packet.type != ResumeTX) {
         r = service.feed(generation, data, bytes, now);
@@ -207,6 +207,7 @@ template<class Endpoint, class A, class B> Result feedServices(Router<Endpoint> 
     uint64_t generation, const void *data, size_t bytes, uint64_t now, Event &event) {
     event = {}; Packet packet;
     auto r = parse(data, bytes, packet); if (r != Result::OK) return r;
+    if (legacyResume(packet)) return feedLegacyResume(router, packet, generation, data, bytes, now, event, &first, &second);
     if (first.owns(packet)) return first.feed(generation, data, bytes, now);
     if (second.owns(packet)) return second.feed(generation, data, bytes, now);
     if (packet.type != Data && packet.type != ResumeTX) {

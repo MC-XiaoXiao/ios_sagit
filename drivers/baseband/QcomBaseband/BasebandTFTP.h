@@ -429,7 +429,7 @@ public:
         if (p.type == QRTR::ResumeTX) {
             if (QRTR::legacyResume(p)) {
                 if (!awaitsLegacyResume(p)) return Result::NotReady;
-                QRTR::legacyResumeFlow(flows, p, local)->resume(); return Result::OK;
+                QRTR::legacyResumeFlow(flows, p, local)->resume(p.sourcePort); return Result::OK;
             }
             if (!owns(p) || p.confirm || p.bytes != 20 || read32(p.payload) != QRTR::ResumeTX ||
                 read32(p.payload + 4) != p.sourceNode || read32(p.payload + 8) != p.sourcePort) return Result::Invalid;
@@ -476,8 +476,10 @@ public:
         // RX flow confirmations must drain even while a transfer's TX window
         // waits for a peer RESUME. No file I/O is repeated to send a reply.
         for (auto &item : resumes) if (item.used) {
-            uint8_t data[20]{}; write32(data, QRTR::ResumeTX); write32(data + 4, local); write32(data + 8, item.port);
-            r = send(QRTR::ResumeTX, item.port, item.node, item.peer, data, sizeof(data), now);
+            uint8_t data[20]{};
+            const auto packet = QRTR::resumePacket(data, local, item.port, item.node, item.peer,
+                                                   flow(item.node, item.peer, false));
+            r = send(packet.type, packet.sourcePort, packet.destinationNode, packet.destinationPort, data, sizeof(data), now);
             if (r == Result::OK) item.used = false;
             return r;
         }

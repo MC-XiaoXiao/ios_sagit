@@ -33,8 +33,8 @@ inline Result parse(const void *buffer, size_t bytes, Packet &out) {
         if (out.sourcePort == uint16_t(Control)) out.sourcePort = Control;
         if (out.destinationPort == uint16_t(Control)) out.destinationPort = Control;
     } else return Result::Unsupported;
-    // MiCode sagit IPC Router uses 0xffff at both ends of a control message.
-    // Keep those addresses on RESUME_TX so dispatch can distinguish its wire form.
+    // Preserve the header ports on RESUME_TX. IPC Router addresses the two
+    // routers, while mainline QRTR addresses the two data endpoints.
     if (out.type != Data && out.type != ResumeTX && out.destinationPort == LegacyControl) {
         if (out.sourcePort == LegacyControl) {
             out.wireControlPort = LegacyControl;
@@ -102,15 +102,21 @@ struct Flow {
     uint32_t node = 0, port = 0, pending = 0;
     bool used = false;
     uint32_t confirmationPort = 0;
+    uint32_t resumeControlPort = 0;
     bool confirmNext() const { return pending == 4; }
     void sent(uint32_t localPort) {
         if (confirmNext()) confirmationPort = localPort;
         ++pending;
     }
-    void resume() { pending = confirmationPort = 0; }
+    void resume(uint32_t controlPort = 0) {
+        pending = confirmationPort = 0;
+        if (controlPort) resumeControlPort = controlPort;
+    }
 };
+// This IPC Router form is used with both vendor and QRTR control port numbers.
 inline bool legacyResume(const Packet &p) {
-    return p.type == ResumeTX && p.sourcePort == LegacyControl && p.destinationPort == LegacyControl;
+    return p.type == ResumeTX && p.sourcePort == p.destinationPort &&
+        (p.sourcePort == LegacyControl || p.sourcePort == Control);
 }
 template<class Entry, size_t N> Entry *legacyResumeFlow(Entry (&flows)[N], const Packet &p, uint32_t local) {
     if (!legacyResume(p) || p.destinationNode != local || p.sourceNode == local || p.confirm ||
@@ -121,6 +127,13 @@ template<class Entry, size_t N> Entry *legacyResumeFlow(Entry (&flows)[N], const
     for (auto &f : flows)
         if (f.used && f.confirmationPort && f.node == p.sourceNode && f.port == peer) return &f;
     return nullptr;
+}
+inline Packet resumePacket(uint8_t (&payload)[20], uint32_t node, uint32_t port,
+                           uint32_t peerNode, uint32_t peerPort, const Flow *flow) {
+    write32(payload, ResumeTX); write32(payload + 4, node); write32(payload + 8, port);
+    const uint32_t controlPort = flow ? flow->resumeControlPort : 0;
+    return {ResumeTX, node, controlPort ? controlPort : port, peerNode, controlPort ? controlPort : peerPort,
+            false, payload, sizeof(payload)};
 }
 // Clients and raw remote-file transfers share this node-wide namespace.
 // Never recycle a port while an old remote response can still be in flight.
@@ -283,19 +296,19 @@ public:
         const bool hello = waitingHello();
         if (!hello && !resumePending) return Result::NotReady;
         uint8_t payload[20]{};
-        const uint32_t type = hello ? Hello : ResumeTX;
-        write32(payload, type);
         const bool reply = controlPeer && controlPeer->replyPending();
-        const auto target = hello ? (reply ? controlPeer->address() : ControlAddress{}) :
-            ControlAddress{resumeNode, resumePeerPort};
-        if (!hello) {
-            write32(payload + 4, local); write32(payload + 8, resumePort);
-        } else if (target.port == LegacyControl) {
-            // MiCode IPC Router HELLO checksum for the v1-only version mask.
-            write32(payload + 4, 0x1eeb); write32(payload + 8, 1u << 1);
+        if (hello) {
+            write32(payload, Hello);
+            const auto target = reply ? controlPeer->address() : ControlAddress{};
+            if (target.port == LegacyControl) {
+                // MiCode IPC Router HELLO checksum for the v1-only version mask.
+                write32(payload + 4, 0x1eeb); write32(payload + 8, 1u << 1);
+            }
+            r = send({Hello, local, target.port, target.node, target.port, false, payload, sizeof(payload)}, now);
+        } else {
+            r = send(resumePacket(payload, local, resumePort, resumeNode, resumePeerPort,
+                                  flow(resumeNode, resumePeerPort, false)), now);
         }
-        r = send({type, local, hello ? target.port : resumePort, target.node, target.port,
-                  false, payload, sizeof(payload)}, now);
         if (r == Result::OK) {
             if (reply) controlPeer->sentReply();
             if (hello) helloPending = false;
@@ -313,7 +326,7 @@ public:
         if (p.type != Data) {
             if (legacyResume(p)) {
                 if (!awaitsLegacyResume(p)) return Result::NotReady;
-                legacyResumeFlow(flows, p, local)->resume(); return Result::OK;
+                legacyResumeFlow(flows, p, local)->resume(p.sourcePort); return Result::OK;
             }
             if (p.confirm || p.bytes != 20 || read32(p.payload) != p.type) return Result::Invalid;
             if (p.type == ResumeTX) {
