@@ -6,15 +6,15 @@ namespace Baseband { namespace ModemDiag {
 // MiCode sagit (5853fcdb), drivers/char/diag/diagfwd_socket.c and
 // diag_masks.c. DIAG's nameservice instances are literal, not QMI versions.
 constexpr uint32_t Service = 0x1001, ModemNode = 0;
-constexpr uint32_t ControlInstance = 0, DataInstance = 2;
+constexpr uint32_t ControlInstance = 0, DataInstance = 2, DCIInstance = 4;
 
 struct Stats {
-    bool controlPublished = false, dataPublished = false;
+    bool controlPublished = false, dataPublished = false, dciPublished = false;
     bool firstControlCommandValid = false, peerFeatureValid = false;
-    uint32_t controlPackets = 0, dataPackets = 0, malformedControlPackets = 0;
+    uint32_t controlPackets = 0, dataPackets = 0, dciPackets = 0, malformedControlPackets = 0;
     uint32_t featureReplies = 0, completedHandshakes = 0, resumeReplies = 0;
     uint32_t firstControlCommand = 0, peerFeatureMask = 0, sentFeatureMask = 0;
-    uint64_t discardedBytes = 0;
+    uint64_t discardedBytes = 0, discardedDCIBytes = 0;
 };
 
 template<class Endpoint> class Sink {
@@ -38,7 +38,7 @@ template<class Endpoint> class Sink {
 
     Endpoint &link;
     const QRTR::ControlPeer *controlPeer;
-    Channel control{}, data{};
+    Channel control{}, data{}, dci{};
     Handshake handshake{};
     Stats counters{};
     uint64_t epoch = 0, lastTime = 0;
@@ -161,23 +161,26 @@ public:
     explicit Sink(Endpoint &endpoint, const QRTR::ControlPeer *peer = nullptr)
         : link(endpoint), controlPeer(peer) {}
 
-    Result start(uint64_t generation, uint32_t node, uint32_t controlPort, uint32_t dataPort, uint64_t now) {
+    Result start(uint64_t generation, uint32_t node, uint32_t controlPort, uint32_t dataPort,
+                 uint32_t dciPort, uint64_t now) {
         if (active || !generation || generation <= epoch || node == ModemNode || node == QRTR::Broadcast ||
-            !validPort(controlPort) || !validPort(dataPort) || controlPort == dataPort) return Result::Invalid;
+            !validPort(controlPort) || !validPort(dataPort) || !validPort(dciPort) ||
+            controlPort == dataPort || controlPort == dciPort || dataPort == dciPort) return Result::Invalid;
         epoch = generation; local = node; lastTime = now; active = true;
-        control = {ControlInstance, controlPort}; data = {DataInstance, dataPort};
+        control = {ControlInstance, controlPort}; data = {DataInstance, dataPort}; dci = {DCIInstance, dciPort};
         counters = {}; handshake = {}; retiredControlPort = 0;
         return Result::OK;
     }
     void disconnect() { active = false; }
     const Stats &stats() const { return counters; }
-    bool published() const { return active && counters.controlPublished && counters.dataPublished; }
+    bool published() const { return active && counters.controlPublished && counters.dataPublished && counters.dciPublished; }
     // The bounded handshake sends at most four records. It does not request
     // a confirmation from the modem and cannot own a shared legacy RESUME.
     bool awaitsLegacyResume(const QRTR::Packet &) const { return false; }
     bool owns(const QRTR::Packet &packet) const {
         return active && packet.type == QRTR::Data && packet.destinationNode == local &&
-            (packet.destinationPort == control.localPort || packet.destinationPort == data.localPort);
+            (packet.destinationPort == control.localPort || packet.destinationPort == data.localPort ||
+             packet.destinationPort == dci.localPort);
     }
     Result feed(uint64_t generation, const void *wire, size_t bytes, uint64_t now) {
         auto r = check(generation, now);
@@ -188,8 +191,10 @@ public:
         if (packet.sourceNode != ModemNode) return Result::NotReady;
         if (owns(packet)) {
             const bool isControl = packet.destinationPort == control.localPort;
-            auto &channel = isControl ? control : data;
-            if (!(isControl ? counters.controlPublished : counters.dataPublished) ||
+            const bool isDCI = packet.destinationPort == dci.localPort;
+            auto &channel = isControl ? control : isDCI ? dci : data;
+            const bool published = isControl ? counters.controlPublished : isDCI ? counters.dciPublished : counters.dataPublished;
+            if (!published ||
                 !validPort(packet.sourcePort) || (channel.peerPort && channel.peerPort != packet.sourcePort) ||
                 (isControl && packet.sourcePort == retiredControlPort))
                 return Result::NotReady;
@@ -216,8 +221,15 @@ public:
                 }
             } else {
                 channel.peerPort = packet.sourcePort;
-                ++counters.dataPackets;
-                counters.discardedBytes += packet.bytes;
+                if (isDCI) {
+                    // Like the 2019 diag-router DCI service, this is a
+                    // passive endpoint. Drain only QRTR's receive window.
+                    ++counters.dciPackets;
+                    counters.discardedDCIBytes += packet.bytes;
+                } else {
+                    ++counters.dataPackets;
+                    counters.discardedBytes += packet.bytes;
+                }
             }
             return Result::OK;
         }
@@ -225,23 +237,25 @@ public:
             packet.sourcePort != QRTR::Control || packet.destinationPort != QRTR::Control ||
             packet.bytes != 20 || read32(packet.payload) != packet.type) return Result::NotReady;
         if (packet.type == QRTR::Hello) {
-            control.announce = data.announce = true;
+            control.announce = data.announce = dci.announce = true;
         } else if (packet.type == QRTR::NewLookup) {
             const uint32_t service = read32(packet.payload + 4), instance = read32(packet.payload + 8);
             if (service && service != Service) return Result::NotReady;
             if (instance == ControlInstance) control.announce = true;
             if (!instance || instance == DataInstance) data.announce = true;
+            if (!instance || instance == DCIInstance) dci.announce = true;
         } else if (packet.type == QRTR::Bye || packet.type == QRTR::Exit) {
-            detach(control); detach(data);
+            detach(control); detach(data); detach(dci);
             retiredControlPort = 0;
-            control.announce = data.announce = true;
-            counters.controlPublished = counters.dataPublished = false;
+            control.announce = data.announce = dci.announce = true;
+            counters.controlPublished = counters.dataPublished = counters.dciPublished = false;
         } else if (packet.type == QRTR::DeleteClient && read32(packet.payload + 4) == ModemNode) {
             const uint32_t port = read32(packet.payload + 8);
             if (!validPort(port)) return Result::NotReady;
             if (control.peerPort == port) detach(control);
             else if (control.resumePort == port) control.resumePort = 0;
             if (data.peerPort == port) detach(data);
+            if (dci.peerPort == port) detach(dci);
         } else return Result::NotReady;
         return Result::OK;
     }
@@ -250,8 +264,10 @@ public:
         if (r != Result::OK) return r;
         if (control.resumePort) return resume(control, now);
         if (data.resumePort) return resume(data, now);
+        if (dci.resumePort) return resume(dci, now);
         if (control.announce) return announce(control, counters.controlPublished, now);
         if (data.announce) return announce(data, counters.dataPublished, now);
+        if (dci.announce) return announce(dci, counters.dciPublished, now);
         return sendControl(now);
     }
 };
