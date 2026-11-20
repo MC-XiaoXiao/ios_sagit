@@ -433,10 +433,12 @@ struct NativeController::Context {
     }
     Result feedQRTR(const void *data,size_t bytes,uint64_t now,QRTR::Event &event) {
         const uint64_t epoch = handoff.epoch;
+        QRTR::Packet packet;
+        auto r = QRTR::parse(data,bytes,packet);
+        if (r != Result::OK) return r;
+        if (QRTR::legacyResume(packet))
+            return QRTR::feedLegacyResume(*router,packet,epoch,data,bytes,now,event,locator,rmtfs,tftp);
         if (locator) {
-            QRTR::Packet packet;
-            auto r = QRTR::parse(data,bytes,packet);
-            if (r != Result::OK) return r;
             if (locator->owns(packet)) return locator->feed(epoch,data,bytes,now);
             if (packet.type != QRTR::Data && packet.type != QRTR::ResumeTX) {
                 r = locator->feed(epoch,data,bytes,now);

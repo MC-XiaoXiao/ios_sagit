@@ -82,6 +82,7 @@ public:
         return host.start(epoch,node,0x3002,Service,1,1,now);
     }
     bool owns(const QRTR::Packet &p) const { return host.owns(p); }
+    bool awaitsLegacyResume(const QRTR::Packet &p) const { return host.awaitsLegacyResume(p); }
     bool published() const { return host.published(); }
     void stop() { host.disconnect(); }
     Result feed(uint64_t epoch,const void *data,size_t bytes,uint64_t now) {

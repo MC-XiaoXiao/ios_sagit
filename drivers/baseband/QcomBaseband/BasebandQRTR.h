@@ -4,7 +4,7 @@
 #include "BasebandQMI.h"
 
 namespace Baseband { namespace QRTR {
-constexpr uint32_t Control = 0xfffffffe, Broadcast = 0xffffffff;
+constexpr uint32_t Control = 0xfffffffe, LegacyControl = 0xffff, Broadcast = 0xffffffff;
 constexpr size_t MaxPacket = 65536, MaxServers = 128, MaxClients = 32;
 enum Type : uint32_t { Data = 1, Hello, Bye, NewServer, DeleteServer, DeleteClient, ResumeTX,
                        Exit, Ping, NewLookup, DeleteLookup };
@@ -29,10 +29,15 @@ inline Result parse(const void *buffer, size_t bytes, Packet &out) {
         header = 16 + p[3];
         out = {p[1], read16(p + 8), read16(p + 10), read16(p + 12), read16(p + 14),
                bool(p[2] & 1), nullptr, read32(p + 4)};
-        if (out.sourcePort == 0xfffe) out.sourcePort = Control;
-        if (out.destinationPort == 0xfffe) out.destinationPort = Control;
+        if (out.sourcePort == uint16_t(Control)) out.sourcePort = Control;
+        if (out.destinationPort == uint16_t(Control)) out.destinationPort = Control;
     } else return Result::Unsupported;
-    if (out.destinationPort == 0xffff) out.destinationPort = Control; // Legacy v1 nameservice.
+    // MiCode sagit IPC Router uses 0xffff at both ends of a control message.
+    // Keep those addresses on RESUME_TX so dispatch can distinguish its wire form.
+    if (out.type != Data && out.type != ResumeTX && out.destinationPort == LegacyControl) {
+        if (out.sourcePort == LegacyControl) out.sourcePort = Control;
+        out.destinationPort = Control;
+    }
     if (header > bytes || !out.bytes || ((uint64_t(out.bytes) + 3) & ~3ULL) != bytes - header ||
         out.type < Data || out.type > DeleteLookup || out.sourceNode == Broadcast ||
         (out.type != Data && out.type != ResumeTX && out.destinationPort != Control)) return Result::Invalid;
@@ -68,7 +73,30 @@ struct Client {
     uint64_t deadline = 0;
     bool used = false, connected = false;
 };
-struct Flow { uint32_t node = 0, port = 0, pending = 0; bool used = false; };
+struct Flow {
+    uint32_t node = 0, port = 0, pending = 0;
+    bool used = false;
+    uint32_t confirmationPort = 0;
+    bool confirmNext() const { return pending == 4; }
+    void sent(uint32_t localPort) {
+        if (confirmNext()) confirmationPort = localPort;
+        ++pending;
+    }
+    void resume() { pending = confirmationPort = 0; }
+};
+inline bool legacyResume(const Packet &p) {
+    return p.type == ResumeTX && p.sourcePort == LegacyControl && p.destinationPort == LegacyControl;
+}
+template<class Entry, size_t N> Entry *legacyResumeFlow(Entry (&flows)[N], const Packet &p, uint32_t local) {
+    if (!legacyResume(p) || p.destinationNode != local || p.sourceNode == local || p.confirm ||
+        p.bytes != 20 || !p.payload || read32(p.payload) != ResumeTX || read32(p.payload + 4) != p.sourceNode ||
+        read64(p.payload + 12)) return nullptr;
+    const uint32_t peer = read32(p.payload + 8);
+    if (!peer || peer == LegacyControl || peer >= Control) return nullptr;
+    for (auto &f : flows)
+        if (f.used && f.confirmationPort && f.node == p.sourceNode && f.port == peer) return &f;
+    return nullptr;
+}
 // Clients and raw remote-file transfers share this node-wide namespace.
 // Never recycle a port while an old remote response can still be in flight.
 class PortAllocator {
@@ -139,6 +167,14 @@ public:
     }
     void disconnect() { active = false; for (auto &c : clients) { c.connected = false; c.pending = 0; } }
     void rediscover() { if (active) helloPending = true; }
+    bool awaitsLegacyResume(const Packet &p) const {
+        const auto *f = active ? legacyResumeFlow(flows, p, local) : nullptr;
+        if (!f) return false;
+        for (const auto &c : clients)
+            if (c.used && c.connected && c.port == f->confirmationPort &&
+                c.server.node == f->node && c.server.port == f->port) return true;
+        return false;
+    }
     bool clientReady(uint64_t generation, uint32_t port) const {
         if (!active || generation != epoch) return false;
         for (const auto &c : clients) if (c.used && c.port == port) return c.connected;
@@ -190,9 +226,9 @@ public:
         const uint16_t sequence = ++c->next;
         r = QMI::request(message, sizeof(message), sequence, id, data, bytes, written);
         if (r == Result::OK) r = send({Data, local, c->port, c->server.node, c->server.port,
-                                    f->pending + 1 == 5, message, uint32_t(written)}, now);
+                                    f->confirmNext(), message, uint32_t(written)}, now);
         if (r == Result::OK) {
-            ++f->pending; c->pending = sequence; c->message = id; c->deadline = now + timeout;
+            f->sent(c->port); c->pending = sequence; c->message = id; c->deadline = now + timeout;
         }
         else if (r == Result::Quarantined) disconnect();
         return r;
@@ -235,13 +271,17 @@ public:
         Packet p{}; r = parse(data, bytes, p); if (r != Result::OK) return r;
         if (p.destinationNode != local && p.destinationNode != Broadcast) return Result::NotReady;
         if (p.type != Data) {
+            if (legacyResume(p)) {
+                if (!awaitsLegacyResume(p)) return Result::NotReady;
+                legacyResumeFlow(flows, p, local)->resume(); return Result::OK;
+            }
             if (p.confirm || p.bytes != 20 || read32(p.payload) != p.type) return Result::Invalid;
             if (p.type == ResumeTX) {
                 if (p.destinationNode != local || read32(p.payload + 4) != p.sourceNode ||
                     read32(p.payload + 8) != p.sourcePort) return Result::Invalid;
                 auto *f = flow(p.sourceNode, p.sourcePort, false);
                 if (!f) return Result::NotReady;
-                f->pending = 0; return Result::OK;
+                f->resume(); return Result::OK;
             }
             if (p.sourcePort != Control || p.destinationPort != Control) return Result::Invalid;
             if (p.type == Hello || p.type == Ping) return Result::OK;

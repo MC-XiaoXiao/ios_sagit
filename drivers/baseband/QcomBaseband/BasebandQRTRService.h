@@ -56,6 +56,7 @@ public:
     bool hasRequest() const { return active && pending; }
     bool published() const { return active && announced; }
     uint32_t localPort() const { return port; }
+    bool awaitsLegacyResume(const Packet &p) const { return active && legacyResumeFlow(flows, p, local); }
     bool owns(const Packet &p) const {
         return active && (p.type == Data || p.type == ResumeTX) &&
             p.destinationNode == local && p.destinationPort == port;
@@ -69,11 +70,15 @@ public:
         Packet p; r = parse(data, bytes, p); if (r != Result::OK) return r;
         if (p.destinationNode != local && p.destinationNode != Broadcast) return Result::NotReady;
         if (p.type == ResumeTX) {
+            if (legacyResume(p)) {
+                auto *f = legacyResumeFlow(flows, p, local); if (!f) return Result::NotReady;
+                f->resume(); return Result::OK;
+            }
             if (p.destinationNode != local || p.destinationPort != port) return Result::NotReady;
             if (p.confirm || p.bytes != 20 || read32(p.payload) != ResumeTX ||
                 read32(p.payload + 4) != p.sourceNode || read32(p.payload + 8) != p.sourcePort) return Result::Invalid;
             auto *f = flow(p.sourceNode, p.sourcePort, false); if (!f) return Result::NotReady;
-            f->pending = 0; return Result::OK;
+            f->resume(); return Result::OK;
         }
         if (p.type != Data) {
             if (p.confirm || p.bytes != 20 || read32(p.payload) != p.type ||
@@ -126,9 +131,9 @@ public:
             reply.transaction != request.transaction || reply.id != request.id) return Result::Invalid;
         auto *f = flow(peerNode, peerPort, false); if (!f) return Result::Invalid;
         if (f->pending >= 10) return Result::Busy;
-        r = send({Data, local, port, peerNode, peerPort, f->pending + 1 == 5,
+        r = send({Data, local, port, peerNode, peerPort, f->confirmNext(),
                   static_cast<const uint8_t *>(data), uint32_t(bytes)}, now);
-        if (r == Result::OK) { ++f->pending; pending = false; }
+        if (r == Result::OK) { f->sent(port); pending = false; }
         return r;
     }
     Result progress(uint64_t generation, uint64_t now) {
@@ -149,6 +154,25 @@ public:
         return r;
     }
 };
+
+// The legacy header omits the local port. Route it only when one live
+// endpoint has sent a confirmation request for that named peer.
+template<class Endpoint, class... Services> Result feedLegacyResume(Router<Endpoint> &router,
+    const Packet &packet, uint64_t generation, const void *data, size_t bytes, uint64_t now,
+    Event &event, Services *...services) {
+    event = {};
+    const bool routerWaiting = router.awaitsLegacyResume(packet);
+    const unsigned waiting = unsigned(routerWaiting) +
+        (0u + ... + unsigned(services && services->awaitsLegacyResume(packet)));
+    if (waiting != 1) return Result::NotReady;
+    if (routerWaiting) return router.feed(generation, data, bytes, now, event);
+    Result result = Result::NotReady;
+    const auto feed = [&](auto *service) {
+        if (service && service->awaitsLegacyResume(packet)) result = service->feed(generation, data, bytes, now);
+    };
+    (feed(services), ...);
+    return result;
+}
 
 // Share one IPCRTR endpoint between AP clients and a local service. Control
 // traffic reaches both, while DATA/RESUME use their destination port. Busy

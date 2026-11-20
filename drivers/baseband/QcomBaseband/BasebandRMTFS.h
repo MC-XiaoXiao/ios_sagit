@@ -250,6 +250,7 @@ public:
         return r;
     }
     bool owns(const QRTR::Packet &packet) const { return host.owns(packet); }
+    bool awaitsLegacyResume(const QRTR::Packet &packet) const { return host.awaitsLegacyResume(packet); }
     bool published() const { return host.published(); }
     bool quarantined() const { return engine.quarantined(); }
     Result feed(uint64_t generation, const void *data, size_t bytes, uint64_t now) {

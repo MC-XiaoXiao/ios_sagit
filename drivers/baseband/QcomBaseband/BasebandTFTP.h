@@ -196,9 +196,9 @@ template<class Endpoint> class Server {
         }
         size_t n = 0;
         auto r = QRTR::encode(wire, sizeof(wire), {type, local, port, node, peer,
-            f && f->pending + 1 == 5, static_cast<const uint8_t *>(data), uint32_t(bytes)}, n);
+            f && f->confirmNext(), static_cast<const uint8_t *>(data), uint32_t(bytes)}, n);
         if (r == Result::OK) r = link.send(epoch, wire, n, now);
-        if (r == Result::OK && f) ++f->pending;
+        if (r == Result::OK && f) f->sent(port);
         if (r == Result::Quarantined) active = false;
         return r;
     }
@@ -405,6 +405,14 @@ public:
     uint32_t timedOut() const { return timeoutCount; }
     uint32_t rejected() const { return rejectedCount; }
     bool published() const { return active && announced; }
+    bool awaitsLegacyResume(const QRTR::Packet &p) const {
+        const auto *flow = active ? QRTR::legacyResumeFlow(flows, p, local) : nullptr;
+        if (!flow) return false;
+        for (const auto *s : sessions)
+            if (s && s->port == flow->confirmationPort && s->node == flow->node && s->peer == flow->port &&
+                s->phase != Phase::Retiring) return true;
+        return false;
+    }
     bool owns(const QRTR::Packet &p) const {
         if (!active || (p.type != QRTR::Data && p.type != QRTR::ResumeTX) || p.destinationNode != local) return false;
         if (p.destinationPort == listener) return true;
@@ -417,10 +425,14 @@ public:
         QRTR::Packet p; r = QRTR::parse(data, bytes, p); if (r != Result::OK) return r;
         if (p.destinationNode != local && p.destinationNode != QRTR::Broadcast) return Result::NotReady;
         if (p.type == QRTR::ResumeTX) {
+            if (QRTR::legacyResume(p)) {
+                if (!awaitsLegacyResume(p)) return Result::NotReady;
+                QRTR::legacyResumeFlow(flows, p, local)->resume(); return Result::OK;
+            }
             if (!owns(p) || p.confirm || p.bytes != 20 || read32(p.payload) != QRTR::ResumeTX ||
                 read32(p.payload + 4) != p.sourceNode || read32(p.payload + 8) != p.sourcePort) return Result::Invalid;
             auto *f = flow(p.sourceNode, p.sourcePort, false); if (!f) return Result::NotReady;
-            f->pending = 0; return Result::OK;
+            f->resume(); return Result::OK;
         }
         if (p.type != QRTR::Data) {
             if (p.confirm || p.bytes != 20 || read32(p.payload) != p.type ||
