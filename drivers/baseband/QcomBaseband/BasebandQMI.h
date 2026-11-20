@@ -35,7 +35,9 @@ inline Result parse(const void *buffer, size_t length, Message &out, bool allowZ
     const auto *p = static_cast<const uint8_t *>(buffer);
     if (p[0] != Request && p[0] != Response && p[0] != Indication) return Result::Invalid;
     const auto transaction = read16(p + 1), bytes = read16(p + 5);
-    if (bytes != length - HeaderBytes || (p[0] == Indication ? transaction != 0 : !transaction && !allowZeroTransaction))
+    // An indication may use a sender-allocated transaction ID. It has no
+    // pending request to match, even if its ID happens to match a response.
+    if (bytes != length - HeaderBytes || (p[0] != Indication && !transaction && !allowZeroTransaction))
         return Result::Invalid;
     TLVs fields(p + HeaderBytes, bytes); uint8_t tag; const uint8_t *value; uint16_t size;
     while (fields.next(tag, value, size)) {}
