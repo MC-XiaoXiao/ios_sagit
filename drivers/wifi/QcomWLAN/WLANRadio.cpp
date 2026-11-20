@@ -796,9 +796,12 @@ Result Radio::receiveJoin(uint32_t id,Span fixed,Span frameBytes) {
     return Result::Success;
 }
 Result Radio::receiveWMI(uint32_t id,Span packet) {
-    if (id == WMIServiceReady && boot == Boot::ServiceReady) {
-        diagnostics.serviceReadyReceived = true;
-        ++diagnostics.revision;
+    if (id == WMIServiceReady) {
+        if (!diagnostics.serviceReadyReceived) {
+            diagnostics.serviceReadyReceived = true;
+            ++diagnostics.revision;
+        }
+        if (boot != Boot::ServiceReady) return Result::Success;
         if (!serviceReady(packet,service)) return Result::Unsupported;
         serviceReadyValid = true;
         const auto result = allocateHostMemory();
@@ -823,7 +826,7 @@ Result Radio::receiveWMI(uint32_t id,Span packet) {
     Span item, fixed{}, frameBytes{};
     unsigned tag;
     const bool receivingReady = id == WMIReady && boot == Boot::UnifiedReady;
-    if (receivingReady && !diagnostics.readyReceived) {
+    if (id == WMIReady && !diagnostics.readyReceived) {
         diagnostics.readyReceived = true;
         ++diagnostics.revision;
     }
@@ -832,15 +835,17 @@ Result Radio::receiveWMI(uint32_t id,Span packet) {
         if (tag == fixedTag) fixed = item;
     }
     if (!tlvs.good()) return Result::Success;
+    if (id == WMIReady && fixed.size >= 36 && (receivingReady || !diagnostics.readyStatusValid)) {
+        diagnostics.readyStatus = read32(fixed.data + 32);
+        diagnostics.readyStatusValid = true;
+        ++diagnostics.revision;
+    }
     if (id == WMIEcho && fixed.size >= 4 && read32(fixed.data) == ChannelEchoToken && boot == Boot::WaitChannels) {
         boot = Boot::Ready;
     } else if (id == WMIServiceAvailable && fixed.size >= 12 && read32(fixed.data) == 128) {
         service.wideAddress = (read32(fixed.data + 8) & (1u << 19)) != 0;
     } else if (receivingReady) {
-        if (fixed.size < 36) return Result::Fault;
-        diagnostics.readyStatus = read32(fixed.data + 32);
-        diagnostics.readyStatusValid = true;
-        if (diagnostics.readyStatus || !unicast(fixed.data + 24)) return Result::Fault;
+        if (fixed.size < 36 || diagnostics.readyStatus || !unicast(fixed.data + 24)) return Result::Fault;
         copy(mac,fixed.data + 24,sizeof(mac));
         loadChannelFrequencies();
         if (!channelCount) return Result::Unsupported;

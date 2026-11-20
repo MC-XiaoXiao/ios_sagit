@@ -164,7 +164,6 @@ void WLANPlatformBackend::publishRadioDiagnostics(const WLAN::Radio *observed) {
         else owner->removeProperty(key);
     };
     const auto *failedAt = observed ? observed->failureStageName() : nullptr;
-    owner->setProperty("WLANRadioBootStage",observed ? observed->bootStageName() : "off");
     if (failedAt) owner->setProperty("WLANRadioFailureStage",failedAt);
     else owner->removeProperty("WLANRadioFailureStage");
     publishNumber("WLANRadioError",failedAt != nullptr,observed ? uint32_t(observed->bootError()) : 0);
@@ -185,13 +184,14 @@ void WLANPlatformBackend::publishRadioDiagnostics(const WLAN::Radio *observed) {
     static_assert(sizeof(scanNames) / sizeof(scanNames[0]) == unsigned(RadioScanState::Failed) + 1);
     const auto scan = observed ? observed->scanState() : RadioScanState::Idle;
     const bool finished = scan == RadioScanState::Complete || scan == RadioScanState::Failed;
-    owner->setProperty("WLANWMIScanState",scanNames[unsigned(scan)]);
     publishNumber("WLANWMIScanID",wmi.scanID != 0,wmi.scanID);
     publishNumber("WLANWMIScanEvents",wmi.scanID != 0,wmi.scanEvents);
     publishNumber("WLANWMIScanReason",(wmi.scanEvents & RadioWire::ScanTerminalEvents) != 0,wmi.scanReason);
     publishNumber("WLANWMIScanBeaconCount",finished,wmi.beaconCount);
     publishNumber("WLANWMIScanProbeResponseCount",finished,wmi.probeResponseCount);
     publishNumber("WLANWMIScanBSSCount",finished,observed ? observed->resultCount() : 0);
+    owner->setProperty("WLANWMIScanState",scanNames[unsigned(scan)]);
+    owner->setProperty("WLANRadioBootStage",observed ? observed->bootStageName() : "off");
 }
 
 Result WLANPlatformBackend::acquire(WLAN::Resource resource,uint64_t epoch) {

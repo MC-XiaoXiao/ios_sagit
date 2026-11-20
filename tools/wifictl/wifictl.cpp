@@ -33,14 +33,11 @@ void writeProperty(mach_port_t service, const char *name) {
     } else if (type == CFBooleanGetTypeID()) {
         printf("  %s=%s\n", name, CFBooleanGetValue(static_cast<CFBooleanRef>(value)) ? "true" : "false");
     } else if (type == CFNumberGetTypeID()) {
-        auto number = static_cast<CFNumberRef>(value);
-        if (!strcmp(name, "WLANWMIHwMinTxPower") || !strcmp(name, "WLANWMIHwMaxTxPower")) {
-            int32_t power = 0;
-            if (CFNumberGetValue(number, kCFNumberSInt32Type, &power))
-                printf("  %s=%d\n", name, int(power));
-        } else {
-            int64_t scalar = 0;
-            if (CFNumberGetValue(number, kCFNumberSInt64Type, &scalar))
+        int64_t scalar = 0;
+        if (CFNumberGetValue(static_cast<CFNumberRef>(value), kCFNumberSInt64Type, &scalar)) {
+            if (!strcmp(name, "WLANWMIHwMinTxPower") || !strcmp(name, "WLANWMIHwMaxTxPower"))
+                printf("  %s=%d\n", name, int(int32_t(uint32_t(scalar))));
+            else
                 printf("  %s=%lld (0x%llx)\n", name, (long long)scalar, (unsigned long long)scalar);
         }
     }
