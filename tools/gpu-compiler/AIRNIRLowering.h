@@ -1987,6 +1987,7 @@ void Direct::call(LLVMValueRef i) {
         if (tc.layer != UINT32_MAX && !isInt(tc.layer, tc.indexBits))
             fail("NIR texture layer type");
         nir_def *offset = nullptr;
+        bool dynamicOffset = false;
         if (tc.offsetFlag != UINT32_MAX &&
             (!isInt(tc.offsetFlag, 1) || !LLVMIsAConstantInt(operand(tc.offsetFlag))))
             fail("NIR texture offset flag");
@@ -1996,16 +1997,18 @@ void Direct::call(LLVMValueRef i) {
                 !tc.validOffsetWidth(LLVMGetIntTypeWidth(scalar(type))))
                 fail("NIR texture offset type");
             if (!zero(tc.offset)) {
-                if (!sampleOp || !LLVMIsAConstant(operand(tc.offset)) || tc.offsetFlag == UINT32_MAX ||
-                    !immediate(tc.offsetFlag, 1, 1))
+                if (!sampleOp || tc.offsetFlag == UINT32_MAX || !immediate(tc.offsetFlag, 1, 1))
                     fail("NIR texture offset mode");
-                for (unsigned k = 0; k < (binding.shape==8?3u:2u); ++k) {
-                    auto component = LLVMConstExtractElement(
-                        operand(tc.offset),
-                        LLVMConstInt(LLVMInt32TypeInContext(LLVMGetTypeContext(type)), k, false));
-                    if (!LLVMIsAConstantInt(component) || LLVMConstIntGetSExtValue(component) < -8 ||
-                        LLVMConstIntGetSExtValue(component) > 7)
-                        fail("NIR texture offset range");
+                dynamicOffset = !LLVMIsAConstant(operand(tc.offset));
+                if (!dynamicOffset) {
+                    for (unsigned k = 0; k < lanes(type); ++k) {
+                        auto component = LLVMConstExtractElement(
+                            operand(tc.offset),
+                            LLVMConstInt(LLVMInt32TypeInContext(LLVMGetTypeContext(type)), k, false));
+                        if (!LLVMIsAConstantInt(component) || LLVMConstIntGetSExtValue(component) < -8 ||
+                            LLVMConstIntGetSExtValue(component) > 7)
+                            fail("NIR texture offset range");
+                    }
                 }
                 offset = arg(i, tc.offset);
             }
@@ -2089,6 +2092,19 @@ void Direct::call(LLVMValueRef i) {
         unsigned slot=samplers.at(sampler.root);
         const QGPUConstantSampler *literal=slot>=8?&literals.at(slot-8):nullptr;
         if(cube && literal && !literal->normalized)fail("NIR cube sampler coordinates");
+        if(dynamicOffset) {
+            if(stage!=2 || binding.shape || gradient || level || !zero(tc.lod) ||
+               !literal || !literal->normalized || literal->filters!=3 || literal->minLOD ||
+               literal->maxAnisotropy!=1 || Shader::addressMode(*literal,0)!=Shader::ClampToEdge ||
+               Shader::addressMode(*literal,1)!=Shader::ClampToEdge)
+                fail("NIR dynamic offset requires a base-level 2D linear clamp sampler");
+            // No mip filter and identical min/mag filters make derivatives
+            // irrelevant. IR3 SAML.O reads both offsets from registers and
+            // applies them in texel space. Keep its operands in Metal's
+            // signed offset range, including for undefined AIR inputs.
+            level=true;
+            offset=nir_imin(&b,nir_imax(&b,offset,u(-8)),u(7));
+        }
         if (literal) {
             reflection.constantSamplerMask |= 1u << (slot - 8);
             reflection.constantSamplers[slot - 8] = *literal;
