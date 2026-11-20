@@ -51,7 +51,7 @@ inline bool permitted(const Request &r, bool modem) {
         return (r.item == AppsToModem && r.bytes == 340) ||
                (r.item == GLINKDescriptor && r.bytes == 32) ||
                (r.item == GLINKTransmit && r.bytes == 16384);
-    return r.item == ModemToApps || r.item == AppsToModem ||
+    return r.item == ModemCrashReason || r.item == ModemToApps || r.item == AppsToModem ||
            (r.item >= GLINKDescriptor && r.item <= GLINKReceive);
 }
 } // namespace QcomSMEMProtocol

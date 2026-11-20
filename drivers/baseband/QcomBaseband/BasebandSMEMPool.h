@@ -23,7 +23,7 @@ template<class IO> class SMEMPool {
     Result read(uint32_t offset, void *p, size_t n) {
         return range(offset, n, bytes) && io.read(offset, p, n) ? Result::OK : Result::IO;
     }
-    Result table(uint16_t host, Partition &out) {
+    Result table(uint16_t host, Partition &out, bool requirePairedPartition) {
         if (bytes < 12288 || (bytes & 4095) || bytes > 16 * 1024 * 1024 ||
             (host >= 20 && host != SMEMWire::Global) || host == 0) return Result::Invalid;
         uint8_t header[LegacyTOC];
@@ -34,6 +34,7 @@ template<class IO> class SMEMPool {
         const uint8_t *selected = nullptr;
         r = SMEMWire::select(toc, layout, host == SMEMWire::Global ? host : 0, host, selected);
         if (r != Result::OK) return r;
+        if (requirePairedPartition && (!selected || read16(selected + 12) == SMEMWire::Global)) return Result::NotReady;
         if (!selected) {
             out = {0, layout.free + layout.available, 8, layout.free, layout.available, true};
             return Result::OK;
@@ -185,9 +186,11 @@ public:
         io.acquire();
         Partition part{};
         if (stage) *stage = "layout";
-        r = table(host, part);
+        const bool crashReason = id == QcomSMEMProtocol::ModemCrashReason && !allocateBytes;
+        const bool privateReason = crashReason && host == QcomSMEMProtocol::ModemHost;
+        r = table(host, part, privateReason);
         if (r == Result::OK) {
-            if (part.legacy && host == SMEMWire::Global && id == QcomSMEMProtocol::ModemCrashReason && !allocateBytes) {
+            if (part.legacy && host == SMEMWire::Global && crashReason) {
                 r = findLegacyCrashReason(part, out, stage);
             } else {
                 if (stage) *stage = part.legacy ? "legacy-entry" : "partition-entry";
