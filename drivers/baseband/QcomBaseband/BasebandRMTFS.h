@@ -110,8 +110,9 @@ template<class IO> class Engine {
             extraTag = 0x10; extra = h->error; extraBytes = 1; return 0;
         }
         if (m.id == Allocate) {
-            if (f.bytes[2] != 4 || !read32(f.value[2])) return Malformed;
-            if (read32(f.value[2]) > shared.bytes) return Internal;
+            if (f.bytes[2] != 4) return Malformed;
+            // Sagit clients also query the existing shared buffer with size zero.
+            if (!io.ready() || read32(f.value[2]) > shared.bytes) return Internal;
             extraTag = 0x10; extra = shared.address; extraBytes = 8; return 0;
         }
         if (f.bytes[2] != 1 || f.bytes[4] != 1 ||
