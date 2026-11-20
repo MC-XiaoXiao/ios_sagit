@@ -8,18 +8,25 @@ struct NativeResources::Context {
     IOService *owner, *bus;
     HaltIO registers;
     AXI::Controller<HaltIO> axi{registers};
+    bool allowColdReset;
     ResourceLease<Context> lease;
     bool pinned = false;
-    Context(IOService *o, IOService *b, const ResourcePolicy &p) : owner(o), bus(b), lease(*this, p) {
+    Context(IOService *o, IOService *b, const ResourcePolicy &p, bool coldReset)
+        : owner(o), bus(b), allowColdReset(coldReset), lease(*this, p, coldReset) {
         owner->retain(); bus->retain();
     }
     ~Context() { bus->release(); owner->release(); }
-    Result cold() { return axi.cold(); }
+    Result cold() { return axi.cold(allowColdReset); }
     Result request(ClockController::Controller kind, ClockController::Operation op,
                    uint32_t id, uint64_t &value, unsigned flags) {
         using namespace ClockController;
         auto r = targeted(kind, op, id, value, BasebandConsumer, flags);
         const auto status = bus->callPlatformFunction(Function, false, &r.request, nullptr, nullptr, nullptr);
+        if (status != kIOReturnSuccess) {
+            owner->setProperty("BasebandFailedClockOperation",uint32_t(op),32);
+            owner->setProperty("BasebandFailedClockID",id,32);
+            owner->setProperty("BasebandFailedClockStatus",uint32_t(status),32);
+        }
         if (!valid(r.request) || r.request.version != 2 || r.request.size != sizeof(r) || r.controller != kind ||
             r.request.operation != op || r.request.id != id || r.consumer != BasebandConsumer || r.flags != flags)
             return Result::Quarantined;
@@ -51,12 +58,15 @@ Result NativeResources::bind(IOService *owner, const ResourcePolicy &policy) {
     if (context || !owner || !owner->metaCast("QcomBaseband") || !policy.valid()) return Result::Invalid;
     auto *provider = owner->getProvider();
     if (!provider || !provider->getProvider()) return Result::Invalid;
-    context = new Context(owner, provider->getProvider(), policy);
+    context = new Context(owner, provider->getProvider(), policy, provider->getProperty("qcom,allow-mss-cold-reset"));
     if (!context) return Result::NoMemory;
     if (!context->registers.bind(owner)) { close(); return Result::Invalid; }
     return Result::OK;
 }
-Result NativeResources::cold() { return !context ? Result::NotReady : result(context->axi.cold()); }
+Result NativeResources::cold() { return !context ? Result::NotReady : result(context->cold()); }
+Result NativeResources::preflight() {
+    return context ? result(context->axi.preflight(context->allowColdReset)) : Result::NotReady;
+}
 Result NativeResources::acquire() { return !context ? Result::NotReady : result(context->lease.acquire()); }
 Result NativeResources::validate() { return !context ? Result::NotReady : result(context->lease.validate()); }
 Result NativeResources::deassertReset() {

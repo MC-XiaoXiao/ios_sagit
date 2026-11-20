@@ -104,6 +104,7 @@ IOReturn QcomGCC::execute(ClockController::Request &r)
     }
     switch (r.operation) {
     case RetainModemState: status=fController.retainModemState(r.value); break;
+    case RetainColdModemState: status=fController.retainModemState(r.value,true); break;
     case ValidateModemState: status=fController.validateModemState(r.value); break;
     case ReleaseModemState: status=fController.validateModemState(r.value,true); break;
     case RetainGPUState: status=fController.retainGPUState(r.value); break;

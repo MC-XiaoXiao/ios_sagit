@@ -21,7 +21,7 @@ class RPMRegulators {
         return -1;
     }
     Status prepare(uint32_t id,unsigned set,unsigned client,uint32_t value,bool level,Prepared &out) const {
-        if(set>1 || client>=16)return Invalid;
+        if(set>1 || client>=ClockController::ConsumerCount)return Invalid;
         int i=index(id);uint32_t type,resource,key;
         if(level) {
             if(id<0x1000 || id>=0x1004 || !validLevel(value))return Invalid;

@@ -10,7 +10,7 @@
 namespace Baseband {
 namespace {
 // XNU's native page is 16 KiB. Retain/check the whole allocation, even though
-// SCM's descriptor wire format consumes only its first 256 bytes.
+// SCM's descriptor wire format consumes only its leading bytes.
 constexpr uint64_t CommandBytes = 16384;
 struct Monitor {
     uint8_t *data;

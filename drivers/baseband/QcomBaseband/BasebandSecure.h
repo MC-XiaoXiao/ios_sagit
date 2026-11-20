@@ -5,7 +5,7 @@
 
 namespace Baseband { namespace Secure {
 constexpr uint32_t HLOS = 3, MSS = 15;
-constexpr size_t ScratchBytes = 256;
+constexpr size_t ScratchBytes = 320;
 struct Registers { uint64_t x[8]{}; };
 constexpr uint32_t function(uint32_t service, uint32_t command) {
     return 0x02000000 | (service << 8) | command;
@@ -51,6 +51,32 @@ template<class Backend> class Assignment {
         }
         pinned = true; return {Result::Quarantined, 0, INT32_MIN};
     }
+    Result assignVMs(const Region &region, const uint32_t *source, unsigned sources,
+                     const uint32_t *destination, const uint32_t *permission, unsigned destinations) {
+        if (pinned) return Result::Quarantined;
+        if (!ready) return Result::NotReady;
+        if (!region.valid() || overlaps(region.address, region.bytes, physical, ScratchBytes))
+            return Result::Invalid;
+        for (size_t i = 0; i < ScratchBytes; ++i) scratch[i] = 0;
+        for (unsigned i = 0; i < sources; ++i) write32(scratch + 4 * i, source[i]);
+        write64(scratch + 64, region.address); write64(scratch + 72, region.bytes);
+        for (unsigned i = 0; i < destinations; ++i) {
+            write32(scratch + 128 + 24 * i, destination[i]);
+            write32(scratch + 132 + 24 * i, permission[i]);
+        }
+        // Seven possible extended slots begin at argument 3, padded with zero.
+        // mem_map pointer/size and source pointer occupy x2/x3/x4; x5 is physical.
+        const uint64_t args[4] = {sources * 4u, physical + 128, destinations * 24u, 0};
+        const unsigned argumentOffset = destinations > 2 ? 256 : 192;
+        for (unsigned i = 0; i < 4; ++i) {
+            if (use64) write64(scratch + argumentOffset + i * 8, args[i]);
+            else write32(scratch + argumentOffset + i * 4, uint32_t(args[i]));
+        }
+        if (!io.publish(scratch, physical, ScratchBytes)) return Result::IO;
+        const auto r = invoke(12, 22, 0x1117, physical + 64, 16, physical, physical + argumentOffset);
+        if (r.result != Result::OK) return r.result;
+        return r.value ? Result::Authentication : Result::OK;
+    }
 public:
     Assignment(Backend &backend, void *buffer, uint64_t address)
         : io(backend), scratch(static_cast<uint8_t *>(buffer)), physical(address) {}
@@ -88,28 +114,20 @@ public:
         // A reserved address does not prove initial HLOS access. The Board
         // requests a real MP_ASSIGN completion before touching its payload.
         if (confirm && (current != Ownership::Host || next != Ownership::Host)) return Result::Invalid;
-        for (size_t i = 0; i < ScratchBytes; ++i) scratch[i] = 0;
         unsigned sources = 0, destinations = 0;
-        if (current != Ownership::Modem) write32(scratch + 4 * sources++, HLOS);
-        if (current != Ownership::Host) write32(scratch + 4 * sources++, MSS);
-        write64(scratch + 64, region.address); write64(scratch + 72, region.bytes);
-        auto destination = [&](uint32_t vmid, uint32_t permissions) {
-            write32(scratch + 128 + 24 * destinations, vmid);
-            write32(scratch + 132 + 24 * destinations, permissions); ++destinations;
-        };
-        if (next != Ownership::Modem) destination(HLOS, hostPermissions);
-        if (next != Ownership::Host) destination(MSS, 6); // R/W; MBA handles auth.
-        // Seven possible extended slots begin at argument 3, padded with zero.
-        // mem_map pointer/size and source pointer occupy x2/x3/x4; x5 is physical.
-        const uint64_t args[4] = {sources * 4u, physical + 128, destinations * 24u, 0};
-        for (unsigned i = 0; i < 4; ++i) {
-            if (use64) write64(scratch + 192 + i * 8, args[i]);
-            else write32(scratch + 192 + i * 4, uint32_t(args[i]));
-        }
-        if (!io.publish(scratch, physical, ScratchBytes)) return Result::IO;
-        const auto r = invoke(12, 22, 0x1117, physical + 64, 16, physical, physical + 192);
-        if (r.result != Result::OK) return r.result;
-        return r.value ? Result::Authentication : Result::OK;
+        uint32_t source[2], destination[2], permission[2];
+        if (current != Ownership::Modem) source[sources++] = HLOS;
+        if (current != Ownership::Host) source[sources++] = MSS;
+        if (next != Ownership::Modem) { destination[destinations] = HLOS; permission[destinations++] = hostPermissions; }
+        if (next != Ownership::Host) { destination[destinations] = MSS; permission[destinations++] = 6; }
+        return assignVMs(region, source, sources, destination, permission, destinations);
+    }
+    // WLFW MSA permissions: MSS/WLAN R/W, plus the CE VMID for nonsecure MSA.
+    Result changeWLAN(const Region &region, bool wasShared, bool share, bool secure) {
+        constexpr uint32_t host[] = {HLOS}, remote[] = {MSS, 0x18, 0x19}, readWrite[] = {6, 6, 6};
+        const unsigned remoteCount = secure ? 2 : 3;
+        return assignVMs(region, wasShared ? remote : host, wasShared ? remoteCount : 1,
+                         share ? remote : host, readWrite, share ? remoteCount : 1);
     }
 };
 }} // namespace Baseband::Secure

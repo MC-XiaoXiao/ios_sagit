@@ -138,6 +138,7 @@ public:
         return Result::OK;
     }
     void disconnect() { active = false; for (auto &c : clients) { c.connected = false; c.pending = 0; } }
+    void rediscover() { if (active) helloPending = true; }
     bool clientReady(uint64_t generation, uint32_t port) const {
         if (!active || generation != epoch) return false;
         for (const auto &c : clients) if (c.used && c.port == port) return c.connected;
@@ -276,9 +277,11 @@ public:
         if (r != Result::OK || incoming.type == QMI::Request) return Result::Invalid;
         if (p.confirm && resumePending) return Result::Busy;
         if (incoming.type == QMI::Response) {
-            if (!c->pending || incoming.transaction != c->pending || incoming.id != c->message)
+            if (!c->pending || incoming.transaction != c->pending || incoming.id != c->message) {
+                event.client = c->port;
                 return Result::Stale;
-            if (now >= c->deadline) return Result::Timeout;
+            }
+            if (now >= c->deadline) { event.client = c->port; return Result::Timeout; }
             r = QMI::response(incoming, event.qmiError);
             if (r == Result::Invalid) return r;
             c->pending = 0; event.type = EventType::Response;

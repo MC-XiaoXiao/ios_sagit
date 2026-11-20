@@ -14,6 +14,7 @@ public:
     NativeResources &operator=(const NativeResources &) = delete;
     ~NativeResources();
     Result bind(IOService *, const ResourcePolicy &);
+    Result preflight();
     Result cold();
     Result acquire();
     Result validate();

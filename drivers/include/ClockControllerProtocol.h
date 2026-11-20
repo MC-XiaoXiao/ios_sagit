@@ -20,7 +20,8 @@ enum Operation : uint32_t {
     SetAutomaticPerformance, GetAutomaticPerformance, GetPerformanceUtilization,
     GetPerformanceDemand, GetPerformanceTransitions, GetPerformanceStatus, GetPerformanceDroppedSamples,
     RestoreClock, PrepareUSBResources, GetModemClockVote, SetModemClockVote,
-    RetainModemState, ValidateModemState, ReleaseModemState
+    RetainModemState, ValidateModemState, ReleaseModemState,
+    GetWLANClockVote, SetWLANClockVote, RetainColdModemState
 };
 // Kernel-only synchronous protocol. All pointers are kernel addresses; pointers never cross the scalar user-client ABI.
 // IDs belong to the matched controller, never to an Apple SoC or a Linux phandle.
@@ -43,6 +44,7 @@ constexpr uint32_t GPUConsumer = 12;
 constexpr uint32_t BluetoothConsumer = 13;
 constexpr uint32_t I2CConsumer = 14;
 constexpr uint32_t BasebandConsumer = 15;
+constexpr uint32_t WLANConsumer = 16, ConsumerCount = WLANConsumer + 1;
 enum Capability : uint64_t {
     Clocks = 1, Domains = 2, Resets = 4, Voltage = 8, Performance = 16,
     Reporting = 32, UserAccess = 64, ClockHandoff = 128, Interconnect = 256, RetainedGPUState = 512, AutomaticPerformance = 1024,
@@ -51,17 +53,23 @@ enum Capability : uint64_t {
 struct TargetedRequest {
     Request request;
     Controller controller;
-    uint32_t consumer; // 0..15, allocated by the in-kernel consumer, not userspace.
+    uint32_t consumer; // Allocated by the in-kernel consumer, not userspace.
     uint32_t flags;    // bit 0: sleep-set regulator vote, otherwise active-set.
     uint32_t reserved;
 };
 inline bool gpuOperation(Operation op) { return op >= RetainGPUState && op <= ReleaseGPUState; }
 inline bool valid(const Request &r) {
-    if (r.operation > ReleaseModemState) return false;
+    if (r.operation > RetainColdModemState) return false;
     if (r.version == 1) return r.size == sizeof(Request) && r.operation <= FindClock;
     if (r.version != 2 || r.size != sizeof(TargetedRequest)) return false;
     const auto &t = reinterpret_cast<const TargetedRequest &>(r);
-    if (t.controller < GCC || t.controller > OSM || t.consumer >= 16 || t.reserved || (t.flags & ~1U)) return false;
+    if (t.controller < GCC || t.controller > OSM || t.consumer >= ConsumerCount || t.reserved || (t.flags & ~1U)) return false;
+    if (r.operation == GetWLANClockVote || r.operation == SetWLANClockVote)
+        return t.controller == RPM && t.consumer == WLANConsumer && r.id == 0x3002 &&
+            (r.operation == GetWLANClockVote || r.value <= 1);
+    if (t.consumer == WLANConsumer)
+        return t.controller == RPM && (r.operation == SetVoltage || r.operation == GetVoltage) &&
+            (r.id == 261 || r.id == 263 || r.id == 273 || r.id == 281);
     // One kernel consumer holds an opaque, nonwrapping lease per backend.
     // Acquire takes zero; validate/release take the returned token in value.
     if (gpuOperation(r.operation)) return t.consumer == GPUConsumer && !t.flags && !r.id &&
@@ -79,6 +87,8 @@ inline bool valid(const Request &r) {
     if (r.operation>=RetainModemState && r.operation<=ReleaseModemState)
         return t.controller==GCC && t.consumer==BasebandConsumer && !t.flags && !r.id &&
             (r.operation==RetainModemState || r.value!=0); // Acquire reply carries its token.
+    if (r.operation == RetainColdModemState)
+        return t.controller == GCC && t.consumer == BasebandConsumer && !t.flags && !r.id;
     return true;
 }
 inline TargetedRequest targeted(Controller controller, Operation operation, uint32_t id,

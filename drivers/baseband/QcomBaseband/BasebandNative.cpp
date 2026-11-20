@@ -11,6 +11,7 @@
 #include "BasebandSSR.h"
 #include "BasebandTFTP.h"
 #include "BasebandTFTPIO.h"
+#include "BasebandPDMapper.h"
 #include <IOKit/IOLib.h>
 
 namespace Baseband {
@@ -30,8 +31,10 @@ struct NativeController::Context {
     Admission<Context> admission{*this};
     SMP2P::ReadyGate ready;
     uint32_t abort = 0;
-    bool signalsBound = false, deasserted = false, pinned = false;
+    bool signalsBound = false, deasserted = false, pinned = false, activationAttempted = false;
+    bool rmtfsEnabled = true;
     bool linkStarted = false, stoppedByFault = false, gracefulStopping = false;
+    bool reportedLocator = false, reportedWLANImage = false;
     uint64_t lastSignalPoll = 0, linkDeadline = 0;
     uint32_t signalState = 0;
     struct Registers {
@@ -63,12 +66,91 @@ struct NativeController::Context {
     Sysmon::Client<Link> *sysmon = nullptr;
     SSR::Client<Link> *ssr = nullptr;
     TFTP::Server<Link> *tftp = nullptr;
+    PDMapper::Server<Link> *locator = nullptr;
     unsigned serviceCursor = 0;
+    IOService *wlanOwner = nullptr;
+    uint32_t wlanPort = 0;
+    uint64_t wlanDiscovery = 0;
+    uint16_t wlanResponseID = 0;
+    uint32_t wlanResponseBytes = 0;
+    bool wlanFWReady = false, wlanMSAReady = false, wlanTimedOut = false;
+    uint8_t wlanResponse[WLANModem::MaxPayload];
     Context(IOService *o, IOWorkLoop *l, const MemoryHandoff &h, OSData *b, OSData *m, const NativeActions &a)
         : owner(o), loop(l), handoff(h), actions(a), mbaData(b), modemData(m) {
         owner->retain(); loop->retain(); mbaData->retain(); modemData->retain();
     }
-    ~Context() { delete tftp; delete ssr; delete sysmon; delete rmtfs; delete router; delete link; modemData->release(); mbaData->release(); loop->release(); owner->release(); }
+    ~Context() {
+        resetWLAN(); delete locator; delete tftp; delete ssr; delete sysmon; delete rmtfs; delete router; delete link;
+        modemData->release(); mbaData->release(); loop->release(); owner->release();
+    }
+    void resetWLAN() {
+        OSSafeReleaseNULL(wlanOwner);
+        wlanPort = 0;
+        wlanResponseID = 0;
+        wlanResponseBytes = 0;
+        wlanFWReady = wlanMSAReady = wlanTimedOut = false;
+    }
+    void onWLANEvent(const QRTR::Event &event) {
+        if (!wlanPort || event.client != wlanPort) return;
+        switch (event.type) {
+        case QRTR::EventType::Response:
+            if (event.message.bytes > sizeof(wlanResponse)) { wlanTimedOut = true; return; }
+            wlanResponseID = event.message.id;
+            wlanResponseBytes = uint32_t(event.message.bytes);
+            memcpy(wlanResponse, event.message.payload, wlanResponseBytes);
+            break;
+        case QRTR::EventType::Indication:
+            if (event.message.id == WLANModem::FirmwareReady) wlanFWReady = true;
+            if (event.message.id == WLANModem::MSAReady) wlanMSAReady = true;
+            break;
+        case QRTR::EventType::Timeout: wlanTimedOut = true; break;
+        default: break;
+        }
+    }
+    Result wlan(IOService *client, WLANModem::Request &request) {
+        using Op = WLANModem::Operation;
+        if (boot.state() != State::Running || stoppedByFault || !router || !link->connected())
+            return request.operation == Op::Open ? Result::NotReady : Result::Stale;
+        const uint64_t epoch = handoff.epoch, now = registers.raw.nowUS();
+        if (request.operation == Op::Open) {
+            if (wlanOwner) return Result::Busy;
+            const auto r = router->open(epoch, WLANModem::Service, WLANModem::Version, 0, wlanPort);
+            if (r == Result::NotReady && now >= wlanDiscovery) {
+                router->rediscover(); wlanDiscovery = now + 1000000;
+            }
+            if (r != Result::OK) return r;
+            wlanOwner = client; wlanOwner->retain(); request.port = wlanPort;
+            return Result::OK;
+        }
+        if (client != wlanOwner || request.port != wlanPort) return Result::Stale;
+        if (request.operation == Op::Close) {
+            const auto r = router->close(epoch, wlanPort, now);
+            if (r == Result::OK) resetWLAN();
+            return r;
+        }
+        if (!router->clientReady(epoch, wlanPort)) return Result::Stale;
+        switch (request.operation) {
+        case Op::Check: return Result::OK;
+        case Op::Submit:
+            if (wlanResponseID || wlanTimedOut) return Result::Busy;
+            return router->request(epoch, wlanPort, request.message, request.payload, request.size, now, 30000000);
+        case Op::Receive:
+            if (wlanTimedOut) { wlanTimedOut = false; return Result::Timeout; }
+            if (wlanResponseID) {
+                if (wlanResponseBytes > request.size) return Result::Invalid;
+                memcpy(request.payload, wlanResponse, wlanResponseBytes);
+                request.size = wlanResponseBytes; request.message = wlanResponseID; request.type = QMI::Response;
+                wlanResponseID = 0;
+                return Result::OK;
+            }
+            if (!wlanFWReady && !wlanMSAReady) return Result::NotReady;
+            request.size = 0; request.type = QMI::Indication;
+            if (wlanFWReady) { request.message = WLANModem::FirmwareReady; wlanFWReady = false; }
+            else { request.message = WLANModem::MSAReady; wlanMSAReady = false; }
+            return Result::OK;
+        default: return Result::Invalid;
+        }
+    }
     Result pin() {
         pinned = true; memory.quarantine(); storage.quarantine(); signals.disable();
         owner->setProperty("BasebandNativeQuarantined", true); return Result::Quarantined;
@@ -83,6 +165,7 @@ struct NativeController::Context {
         return ready.observe(observation);
     }
     Result admit(const BootLayout &layout) {
+        owner->setProperty("BasebandBootStep","handoff-validation");
         MemoryHandoff current;
         const auto r = readMemoryHandoff(current);
         if (r != Result::OK) return r;
@@ -93,13 +176,20 @@ struct NativeController::Context {
             layout.modem.bytes != handoff.layout.modem.bytes || layout.mba.address != handoff.layout.mba.address ||
             layout.mba.bytes != handoff.layout.mba.bytes || layout.metadata.address != handoff.layout.metadata.address ||
             layout.metadata.bytes != handoff.layout.metadata.bytes) return Result::Invalid;
-        return resources.cold();
+        owner->setProperty("BasebandBootStep","mss-preflight");
+        return resources.preflight();
     }
     Result acquire() {
         return admission.acquire(handoff.layout);
     }
-    Result acquireResources() { return resources.acquire(); }
-    Result probeSecure() { return secure.probe(); }
+    Result acquireResources() {
+        owner->setProperty("BasebandBootStep","mss-resource-acquire");
+        return resources.acquire();
+    }
+    Result probeSecure() {
+        owner->setProperty("BasebandBootStep","secure-ownership");
+        return secure.probe();
+    }
     Result confirmHost(const Region &r) { return secure.confirmHost(r); }
     Result mapConfirmedMemory() { return memory.bindConfirmed(handoff.layout); }
     bool hasAmbiguity() { return secure.quarantined() || resources.quarantined() || storage.quarantined(); }
@@ -111,11 +201,17 @@ struct NativeController::Context {
     Result releaseResources() { return resources.release(); }
     void disconnectRoutes() {
         if (router) router->disconnect();
+        resetWLAN();
         if (sysmon) sysmon->stopped();
         if (ssr) ssr->stopped();
         if (tftp) tftp->stopped();
+        if (locator) {
+            locator->stop();
+            owner->setProperty("BasebandPDMapperReady",false);
+        }
     }
     Result initializeSignals() {
+        owner->setProperty("BasebandBootStep","smp2p-initialize");
         auto r = signals.bind(owner, loop, handoff.epoch, actions.smp, actions.glink, actions.watchdog, actions.watchdogFilter);
         signalsBound = true; // Failed bind may already have published AP data.
         if (r == Result::OK) {
@@ -124,7 +220,7 @@ struct NativeController::Context {
             if (sampled == Result::OK || sampled == Result::NotReady) ready.baseline(sampled == Result::OK, before);
             else r = sampled;
         }
-        if (r == Result::OK) r = storage.acquireShared(secure);
+        if (r == Result::OK && rmtfsEnabled) r = storage.acquireShared(secure);
         return r;
     }
     Result assign(const Region &region, Ownership from, Ownership to) {
@@ -140,13 +236,16 @@ struct NativeController::Context {
     Result stageMetadata(const FirmwareImage &image, const Region &r) { return memory.metadata(image, r); }
     Result deassertReset() {
         if (!signalsBound || pinned) return Result::NotReady;
+        owner->setProperty("BasebandBootStep","mss-reset-release");
         signals.enable();
+        activationAttempted = true;
         const auto r = resources.deassertReset();
         if (r == Result::OK) { deasserted = true; lastSignalPoll = 0; }
         return r;
     }
     Result waitReady(uint64_t epoch, unsigned timeout) {
         if (epoch != handoff.epoch) return Result::Stale;
+        owner->setProperty("BasebandBootStep","mss-wait-ready");
         const auto start = registers.raw.nowUS();
         linkDeadline = start + timeout;
         for (unsigned polls = 0; polls <= timeout / 1000; ++polls) {
@@ -195,6 +294,30 @@ struct NativeController::Context {
     Result release() {
         return admission.release();
     }
+    Result feedQRTR(const void *data,size_t bytes,uint64_t now,QRTR::Event &event) {
+        const uint64_t epoch = handoff.epoch;
+        if (locator) {
+            QRTR::Packet packet;
+            auto r = QRTR::parse(data,bytes,packet);
+            if (r != Result::OK) return r;
+            if (locator->owns(packet)) return locator->feed(epoch,data,bytes,now);
+            if (packet.type != QRTR::Data && packet.type != QRTR::ResumeTX) {
+                r = locator->feed(epoch,data,bytes,now);
+                if (r != Result::OK && r != Result::NotReady && r != Result::Unsupported) return r;
+            }
+        }
+        return rmtfs ? QRTR::feedServices(*router,*rmtfs,*tftp,epoch,data,bytes,now,event) :
+            QRTR::feedService(*router,*tftp,epoch,data,bytes,now,event);
+    }
+    Result progressLocator(uint64_t now) {
+        if (!locator) return Result::OK;
+        const auto r = locator->progress(handoff.epoch,now);
+        if (!reportedLocator && locator->published()) {
+            reportedLocator = true;
+            owner->setProperty("BasebandPDMapperReady",true);
+        }
+        return r == Result::Busy || r == Result::NotReady ? Result::OK : r;
+    }
     Result pumpTransport(uint64_t now) {
         Result r;
         if (!link) {
@@ -209,11 +332,19 @@ struct NativeController::Context {
             if (r != Result::OK) return now >= linkDeadline ? Result::Timeout : r;
             router = new QRTR::Router<Link>(*link, &ports); if (!router) return Result::NoMemory;
             r = router->start(handoff.epoch, 1, now); if (r != Result::OK) return r;
-            rmtfs = new RMTFS::ServiceEndpoint<Link, NativeRMTFSStorage>(*link, storage);
-            if (!rmtfs) return Result::NoMemory;
-            r = rmtfs->start(handoff.epoch, 1, 0x3001, now); if (r != Result::OK) return r;
+            if (rmtfsEnabled) {
+                rmtfs = new RMTFS::ServiceEndpoint<Link, NativeRMTFSStorage>(*link, storage);
+                if (!rmtfs) return Result::NoMemory;
+                r = rmtfs->start(handoff.epoch, 1, 0x3001, now); if (r != Result::OK) return r;
+            }
             tftp = new TFTP::Server<Link>(*link, files, &ports); if (!tftp) return Result::NoMemory;
             r = tftp->start(handoff.epoch, 1, 0x3003, now); if (r != Result::OK) return r;
+            if (owner->getProvider()->getProperty("qcom,wlan-only")) {
+                locator = new PDMapper::Server<Link>(*link);
+                if (!locator) return Result::NoMemory;
+                r = locator->start(handoff.epoch,1,now);
+                if (r != Result::OK) return r;
+            }
             sysmon = new Sysmon::Client<Link>(*link, *router); if (!sysmon) return Result::NoMemory;
             r = sysmon->start(handoff.epoch, now); if (r != Result::OK) return r;
             ssr = new SSR::Client<Link>(*link); if (!ssr) return Result::NoMemory;
@@ -229,21 +360,30 @@ struct NativeController::Context {
             r = link->datagram(handoff.epoch, data, bytes);
             QRTR::Event event;
             if (r == Result::OK) {
-                r = QRTR::feedServices(*router, *rmtfs, *tftp, handoff.epoch, data, bytes, now, event);
-                if (r == Result::OK) sysmon->onEvent(handoff.epoch, event);
+                r = feedQRTR(data,bytes,now,event);
+                if (r == Result::OK) { sysmon->onEvent(handoff.epoch, event); onWLANEvent(event); }
+                if (event.client && (r == Result::Stale || r == Result::Timeout)) r = Result::NotReady;
                 // Unknown/stale QRTR destinations are not transmit
                 // backpressure. Consume them so one unbound port cannot
                 // block later nameservice discovery on the shared channel.
                 if (r != Result::OK && r != Result::Busy && r != Result::Unsupported && r != Result::NotReady) return r;
                 if (r != Result::Busy) { r = link->accept(handoff.epoch); if (r != Result::OK) return r; }
             } else if (r != Result::NotReady) return r;
-            r = QRTR::progressServices(*router, *rmtfs, *tftp, serviceCursor, handoff.epoch, now, event);
+            if ((batch & 1) && (r = progressLocator(now)) != Result::OK) return r;
+            r = rmtfs ? QRTR::progressServices(*router, *rmtfs, *tftp, serviceCursor, handoff.epoch, now, event) :
+                QRTR::progressService(*router, *tftp, handoff.epoch, now, event);
             if (r != Result::OK && r != Result::Busy && r != Result::NotReady) return r;
             sysmon->onEvent(handoff.epoch, event);
+            onWLANEvent(event);
+            if (!(batch & 1) && (r = progressLocator(now)) != Result::OK) return r;
             r = sysmon->progress(handoff.epoch, now);
             if (r != Result::OK && r != Result::Busy && r != Result::NotReady) return r;
             r = ssr->progress(handoff.epoch, now);
             if (r != Result::OK && r != Result::Busy && r != Result::NotReady) return r;
+        }
+        if (!reportedWLANImage && files.wlanImageRequested()) {
+            reportedWLANImage = true;
+            owner->setProperty("BasebandWLANImageRequested",true);
         }
         return Result::OK;
     }
@@ -256,6 +396,9 @@ struct NativeController::Context {
     }
 };
 NativeController::~NativeController() { close(); }
+Result NativeController::wlan(IOService *client, WLANModem::Request &request) {
+    return context ? context->wlan(client, request) : Result::NotReady;
+}
 Result NativeController::bind(IOService *owner, IOWorkLoop *loop, const MemoryHandoff &record,
                               OSData *mba, OSData *modem, const NativeActions &actions) {
     if (context || !owner || !owner->metaCast("QcomBaseband") || !loop || !record.valid() || !mba || !modem ||
@@ -268,13 +411,18 @@ Result NativeController::bind(IOService *owner, IOWorkLoop *loop, const MemoryHa
         !c.registers.raw.bind(owner->getProvider())) { close(); return Result::Invalid; }
     auto r = c.resources.bind(owner, record.policy);
     RMTFS::StoragePolicy storagePolicy;
-    if (r == Result::OK) r = readRMTFSPolicy(storagePolicy, record.epoch);
-    if (r == Result::OK) r = c.storage.bind(owner, storagePolicy, &c.abort);
+    if (r == Result::OK) {
+        r = readRMTFSPolicy(storagePolicy, record.epoch);
+        if (r == Result::NotReady && owner->getProvider()->getProperty("qcom,wlan-only")) {
+            c.rmtfsEnabled = false; r = Result::OK;
+        }
+    }
+    if (r == Result::OK && c.rmtfsEnabled) r = c.storage.bind(owner, storagePolicy, &c.abort);
     if (r == Result::OK) r = readTFTPFiles(c.files, record);
     auto *matching = IOService::serviceMatching("QcomSCM");
     auto *scm = r == Result::OK && matching ? IOService::waitForMatchingService(matching, 5000000000ULL) : nullptr;
     OSSafeReleaseNULL(matching);
-    if (r == Result::OK) r = scm ? c.secure.bind(owner, scm, record.layout, true) : Result::NotReady;
+    if (r == Result::OK) r = scm ? c.secure.bind(owner, scm, record.layout, c.rmtfsEnabled) : Result::NotReady;
     OSSafeReleaseNULL(scm);
     if (r != Result::OK) close();
     return r;
@@ -310,6 +458,10 @@ bool NativeController::quarantined() const {
     return context && (context->pinned || context->boot.quarantined() || context->resources.quarantined() ||
         context->secure.quarantined() || context->storage.quarantined() || (context->rmtfs && context->rmtfs->quarantined()));
 }
+bool NativeController::canRetryBoot() const {
+    return !quarantined() && (!context || (!context->activationAttempted &&
+        !context->admission.held() && !context->boot.retainsResources()));
+}
 bool NativeController::close() {
     if (!context) return true;
     if (quarantined() || context->admission.held() || context->boot.retainsResources()) return false;
@@ -328,8 +480,9 @@ uint32_t NativeController::missing() const {
     if (context->boot.state() == State::Running) {
         result &= ~(ReservedMemory | SecureOwnership | Clocks | Reset | SMP2PTransport);
         if (context->link && context->link->connected()) result &= ~GLINKTransport;
-        if (context->storage.ready() && context->rmtfs && context->rmtfs->published() &&
-            context->tftp && context->tftp->published()) result &= ~RemoteFilesystem;
+        const auto &c = *context;
+        if (c.tftp && c.tftp->published() && (!c.rmtfsEnabled ||
+            (c.storage.ready() && c.rmtfs && c.rmtfs->published()))) result &= ~RemoteFilesystem;
     }
     return result;
 }

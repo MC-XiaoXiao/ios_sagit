@@ -81,9 +81,9 @@ bool QcomBaseband::start(IOService *provider) {
     // Native Apple matching and control are not yet implemented. Keep the
     // provider's modem name; renaming it to baseband would start CommCenter.
     fActive = true;
-    if (fFirmware->native && fFirmware->image.valid() && fFirmware->mbaImage.valid())
-        fGate->runAction(gatedNativeStart);
+    fBootPending = fFirmware->native && fFirmware->image.valid() && fFirmware->mbaImage.valid();
     registerService();
+    if (fBootPending) fTimer->setTimeoutMS(1);
     return true;
 fail:
     cleanup(); IOService::stop(provider); return false;
@@ -111,17 +111,49 @@ IOReturn QcomBaseband::status(uint32_t selector, uint64_t *output) {
     return fGate ? fGate->runAction(gatedStatus,
         reinterpret_cast<void *>(uintptr_t(selector)), output) : kIOReturnNotAttached;
 }
+IOReturn QcomBaseband::gatedWLAN(OSObject *object, void *request, void *client, void *, void *) {
+    auto *self = static_cast<QcomBaseband *>(object);
+    if (!self->fActive || self->isInactive()) return kIOReturnNotAttached;
+    if (!self->fNative) return kIOReturnNotReady;
+    switch (self->fNative->wlan(static_cast<IOService *>(client), *static_cast<WLANModem::Request *>(request))) {
+    case Baseband::Result::OK: return kIOReturnSuccess;
+    case Baseband::Result::NotReady: return kIOReturnNotReady;
+    case Baseband::Result::Busy: return kIOReturnBusy;
+    case Baseband::Result::Timeout: return kIOReturnTimeout;
+    case Baseband::Result::Invalid: return kIOReturnBadArgument;
+    case Baseband::Result::Stale: return kIOReturnOffline;
+    default: return kIOReturnIOError;
+    }
+}
+IOReturn QcomBaseband::callPlatformFunction(const OSSymbol *name, bool wait, void *a, void *b, void *c, void *d) {
+    if (!name || !name->isEqualTo(WLANModem::Function)) return IOService::callPlatformFunction(name, wait, a, b, c, d);
+    auto *r = static_cast<WLANModem::Request *>(a);
+    auto *client = OSDynamicCast(IOService, static_cast<OSObject *>(b));
+    if (!r || !WLANModem::valid(*r) || !client || c || d) return kIOReturnBadArgument;
+    auto *nub = client->getProvider();
+    auto *modem = getProvider();
+    if (!client->metaCast("QcomWLAN") || !nub || !modem || nub->getProvider() != modem->getProvider())
+        return kIOReturnNotPermitted;
+    const auto result = fGate ? fGate->attemptAction(gatedWLAN, r, client) : kIOReturnNotAttached;
+    return result == kIOReturnCannotLock ? kIOReturnBusy : result;
+}
 IOReturn QcomBaseband::gatedStop(OSObject *object, void *, void *, void *, void *) {
     auto *self = static_cast<QcomBaseband *>(object);
     self->fActive = false;
+    self->fBootPending = false;
     if (self->fTimer) self->fTimer->cancelTimeout();
     if (self->fNative) self->fNative->stop();
     self->nativeStatus(); return kIOReturnSuccess;
 }
 IOReturn QcomBaseband::gatedNativeStart(OSObject *object, void *, void *, void *, void *) {
     auto *self = static_cast<QcomBaseband *>(object);
+    if (!self->fActive || !self->fBootPending || self->fNative) return kIOReturnNotReady;
+    self->fBootPending = false;
     self->fNative = new Baseband::NativeController;
-    if (!self->fNative) return kIOReturnNoMemory;
+    if (!self->fNative) {
+        self->setProperty("BasebandBootResult",uint32_t(Baseband::Result::NoMemory),32);
+        return kIOReturnNoMemory;
+    }
     const Baseband::NativeActions actions{nativeIRQ, nativeIRQ, nativeIRQ, nativeWatchdog};
     auto r = self->fNative->bind(self, self->fLoop, self->fFirmware->handoff,
                                self->fFirmware->mba, self->fFirmware->modem, actions);
@@ -129,6 +161,11 @@ IOReturn QcomBaseband::gatedNativeStart(OSObject *object, void *, void *, void *
     self->setProperty("BasebandBootResult", uint32_t(r), 32);
     self->nativeStatus();
     if (self->fNative->state() == Baseband::State::Running) self->fTimer->setTimeoutMS(1);
+    else if ((r == Baseband::Result::NotReady || r == Baseband::Result::Busy || r == Baseband::Result::Timeout) &&
+             self->fNative->canRetryBoot() && self->fNative->close()) {
+        delete self->fNative; self->fNative = nullptr;
+        self->fBootPending = true; self->fTimer->setTimeoutMS(1000);
+    }
     return kIOReturnSuccess;
 }
 bool QcomBaseband::nativeWatchdog(OSObject *object, IOFilterInterruptEventSource *) {
@@ -140,7 +177,9 @@ void QcomBaseband::nativeIRQ(OSObject *object, IOInterruptEventSource *, int) {
     static_cast<QcomBaseband *>(object)->nativeProgress();
 }
 void QcomBaseband::nativeTimer(OSObject *object, IOTimerEventSource *) {
-    static_cast<QcomBaseband *>(object)->nativeProgress();
+    auto *self = static_cast<QcomBaseband *>(object);
+    if (self->fBootPending) gatedNativeStart(object,nullptr,nullptr,nullptr,nullptr);
+    else self->nativeProgress();
 }
 void QcomBaseband::nativeProgress() {
     if (!fActive || !fNative) return;

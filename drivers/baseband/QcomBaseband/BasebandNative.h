@@ -2,6 +2,7 @@
 #pragma once
 #include "BasebandMemoryIO.h"
 #include "BasebandSignalIO.h"
+#include <WLANModemProtocol.h>
 
 namespace Baseband {
 struct NativeActions {
@@ -26,8 +27,10 @@ public:
     void watchdog();
     bool close();
     bool quarantined() const;
+    bool canRetryBoot() const;
     State state() const;
     uint64_t generation() const;
     uint32_t missing() const;
+    Result wlan(IOService *, WLANModem::Request &);
 };
 } // namespace Baseband

@@ -114,12 +114,13 @@ bool QcomRPM::start(IOService *provider)
 IOReturn QcomRPM::execute(ClockController::Request &r)
 {
     using namespace ClockController;
-    if(r.operation==GetModemClockVote || r.operation==SetModemClockVote) {
+    if(r.operation==GetModemClockVote || r.operation==SetModemClockVote ||
+       r.operation==GetWLANClockVote || r.operation==SetWLANClockVote) {
         if(!ClockController::valid(r))return kIOReturnBadArgument;
         if(!fBusOwned)return kIOReturnUnsupported;
         const auto &target=reinterpret_cast<const TargetedRequest &>(r);
         QcomPower::Status status;
-        if(r.operation==SetModemClockVote) {
+        if(r.operation==SetModemClockVote || r.operation==SetWLANClockVote) {
             status=fModemClocks.validate(r.id,target.flags&1,target.consumer,r.value,fClockHandoff);
             if(status!=QcomPower::OK)return convert(status);
             status=initializeResources(true);if(status!=QcomPower::OK)return convert(status);

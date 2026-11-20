@@ -49,15 +49,37 @@ public:
     explicit Controller(IO &backend) : io(backend) {}
     bool quarantined() const { return pinned; }
     Result lastFailure() const { return failure; }
+    Result preflight(bool allowColdReset) {
+        if (pinned) return Result::Quarantined;
+        if (!allowColdReset) return cold();
+        bool reset = false;
+        auto r = io.resetState(reset);
+        if (r != Result::OK) return r;
+        if (reset) return cold();
+        // The GCC cold lease checks that both MSS interface clocks are
+        // physically gated before it owns/asserts reset. A requested halt
+        // at this point instead indicates another Q6 owner or recovery.
+        for (const auto port : Ports) {
+            bool requested = false;
+            r = state(port + Request, requested);
+            if (r != Result::OK) return r;
+            if (requested) return Result::Busy;
+        }
+        return Result::OK;
+    }
     // Read-only admission: seeing an idle bus without asserted reset is not
     // proof of a stopped remote. No inherited running modem is taken over.
-    Result cold() {
+    Result cold(bool waitForIdle = false) {
         if (pinned) return Result::Quarantined;
         bool reset = false;
         auto r = io.resetState(reset);
         if (r != Result::OK) return r;
         if (!reset) return Result::NotReady;
         for (auto port : Ports) {
+            if (waitForIdle) {
+                if ((r = wait(port,false)) != Result::OK) return r;
+                continue;
+            }
             bool idle = false;
             r = state(port + Idle, idle);
             if (r != Result::OK) return r;

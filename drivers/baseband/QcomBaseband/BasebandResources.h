@@ -25,6 +25,7 @@ struct ResourcePolicy {
 template<class IO> class ResourceLease {
     IO &io;
     ResourcePolicy policy;
+    bool allowColdReset;
     uint64_t token = 0;
     uint16_t retained = 0;
     bool active = false, pinned = false;
@@ -36,7 +37,7 @@ template<class IO> class ResourceLease {
         auto value = token;
         const auto r = io.request(ClockController::GCC, op, 0, value, 0);
         if (r != Result::OK) return r;
-        if (op == ClockController::RetainModemState) {
+        if (op == ClockController::RetainModemState || op == ClockController::RetainColdModemState) {
             if (!value) return Result::Quarantined;
             token = value;
         } else if (value != token) return Result::Quarantined;
@@ -78,7 +79,8 @@ template<class IO> class ResourceLease {
         active = false; return Result::OK;
     }
 public:
-    ResourceLease(IO &backend, const ResourcePolicy &p) : io(backend), policy(p) {}
+    ResourceLease(IO &backend, const ResourcePolicy &p, bool coldReset = false)
+        : io(backend), policy(p), allowColdReset(coldReset) {}
     bool quarantined() const { return pinned; }
     bool held() const { return token || retained || active; }
     bool ready() const { return active && !pinned; }
@@ -87,13 +89,14 @@ public:
         if (pinned) return Result::Quarantined;
         if (held()) return Result::Busy;
         if (!policy.valid()) return Result::Invalid;
-        auto r = state(ClockController::RetainModemState);
+        auto r = state(allowColdReset ? ClockController::RetainColdModemState : ClockController::RetainModemState);
         if (r != Result::OK) return ambiguous(r) ? quarantine(r) : r;
-        r = io.cold();
+        if (!allowColdReset) r = io.cold();
         for (unsigned i = 0; r == Result::OK && i < Steps; ++i) {
             r = step(i, true);
             if (r == Result::OK) retained |= 1u << i;
         }
+        if (r == Result::OK && allowColdReset) r = io.cold();
         if (r != Result::OK) {
             failure = r;
             if (ambiguous(r)) return quarantine(r);

@@ -405,7 +405,7 @@ public:
         return UINT32_MAX;
     }
     bool modemStateHeld() const {return modemToken!=0;}
-    Status retainModemState(uint64_t &token) {
+    Status retainModemState(uint64_t &token, bool allowColdReset = false) {
         if(!ready)return NotReady;
         if(token)return BadArgument;
         if(modemToken)return Busy;
@@ -415,16 +415,24 @@ public:
         // this reset/boot lease with a new Q6 owner.
         const auto reset=resetState(108);
         if(reset==UINT32_MAX)return Unsupported;
-        if(reset!=1)return NotReady;
+        if(reset!=1 && !allowColdReset)return NotReady;
         for(unsigned i=0;i<BranchCount;++i)if(modemClock(branches[i].id)) {
             if(!clocks[i].allowed)return Unsupported;
             if(clocks[i].fault)return IOFailure;
             if(clocks[i].refs)return Busy;
+            if(!reset && (branches[i].id==171 || branches[i].id==174)) {
+                const uint32_t value=read(branches[i].reg);
+                if(value==UINT32_MAX || !(value&0x80000000U) || (value&branches[i].mask))
+                    return NotReady;
+            }
         }
         // The MSS GPLL0 vote does not authorize changing the shared PLL.
         // Observe a live parent and retain its actual rate across the lease.
         modemPLLRate=parentRate(1);if(!modemPLLRate)return NotReady;
-        token=modemToken=++modemSerial;return Success;
+        token=modemToken=++modemSerial;
+        if(!reset && (this->reset(108,true)!=Success || resetState(108)!=1))
+            return IOFailure; // Retain the exclusive token after an indeterminate write.
+        return Success;
     }
     Status validateModemState(uint64_t token,bool release=false) {
         if(!ready)return NotReady;

@@ -17,7 +17,7 @@ class QcomBaseband : public IOService {
     IOCommandGate *fGate = nullptr;
     IOTimerEventSource *fTimer = nullptr;
     Baseband::NativeController *fNative = nullptr;
-    bool fActive = false;
+    bool fActive = false, fBootPending = false;
     uint32_t fMissing = Baseband::InitialRequirements;
     uint32_t fReportedState = UINT32_MAX, fReportedMissing = UINT32_MAX;
     bool fReportedQuarantined = false;
@@ -25,6 +25,7 @@ class QcomBaseband : public IOService {
     static IOReturn gatedStatus(OSObject *, void *, void *, void *, void *);
     static IOReturn gatedStop(OSObject *, void *, void *, void *, void *);
     static IOReturn gatedNativeStart(OSObject *, void *, void *, void *, void *);
+    static IOReturn gatedWLAN(OSObject *, void *, void *, void *, void *);
     static void nativeIRQ(OSObject *, IOInterruptEventSource *, int);
     static bool nativeWatchdog(OSObject *, IOFilterInterruptEventSource *);
     static void nativeTimer(OSObject *, IOTimerEventSource *);
@@ -37,6 +38,7 @@ public:
     void stop(IOService *) APPLE_KEXT_OVERRIDE;
     void free() APPLE_KEXT_OVERRIDE;
     bool requestTerminate(IOService *, IOOptionBits) APPLE_KEXT_OVERRIDE;
+    IOReturn callPlatformFunction(const OSSymbol *, bool, void *, void *, void *, void *) APPLE_KEXT_OVERRIDE;
     IOWorkLoop *getWorkLoop() const APPLE_KEXT_OVERRIDE;
     IOReturn newUserClient(task_t, void *, UInt32, OSDictionary *, IOUserClient **) APPLE_KEXT_OVERRIDE;
     IOReturn status(uint32_t, uint64_t *);

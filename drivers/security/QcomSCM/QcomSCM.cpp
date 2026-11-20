@@ -184,7 +184,8 @@ IOReturn QcomSCM::callPlatformFunction(const OSSymbol *name, bool wait, void *p1
         auto *nub=client->getProvider();
         // Resident clients on this SoC bus retain their own command buffers.
         // The modem needs MP_ASSIGN, whose seven arguments cannot use PAS13.
-        if ((!client->metaCast("FingerprintHID") && !client->metaCast("QcomBaseband")) ||
+        if ((!client->metaCast("FingerprintHID") && !client->metaCast("QcomBaseband") &&
+             !client->metaCast("QcomWLAN")) ||
             !nub || nub->getProvider()!=s.bus) return kIOReturnNotPermitted;
         IOLockLock(s.lock);
         if (s.stopping || quarantined() || s.activeActions==UINT32_MAX) {

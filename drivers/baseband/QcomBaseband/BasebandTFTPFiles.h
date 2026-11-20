@@ -7,6 +7,8 @@ namespace Baseband { namespace TFTP {
 constexpr size_t PathBytes = 128, CatalogBytes = 8 * 1024 * 1024, CatalogEntries = 256;
 constexpr size_t TemporaryFiles = 16, TemporaryBytes = 64 * 1024, FileHandles = 32;
 constexpr uint32_t CatalogMagic = 0x46544251, CatalogEntryBytes = 144;
+constexpr const char WLANImage[] = "/readonly/firmware/image/wlanmdsp.mbn";
+constexpr const char WLANVendorImage[] = "/readonly/vendor/firmware/wlanmdsp.mbn";
 inline bool same(const char *a, const char *b) {
     for (size_t i = 0; i < PathBytes; ++i) { if (a[i] != b[i]) return false; if (!a[i]) return true; }
     return false;
@@ -21,6 +23,7 @@ inline bool pathValid(const char *path, bool &readOnly) {
     size_t length = 0;
     while (length < PathBytes && path[length]) ++length;
     if (!length || length == PathBytes) return false;
+    if (same(path,WLANVendorImage)) { readOnly = true; return true; }
     const char *p;
     if (prefix(path, "/readonly/firmware/image/")) { readOnly = true; p = path + 25; }
     else if (prefix(path, "/readwrite/")) p = path + 11;
@@ -44,7 +47,7 @@ class Files {
     uint8_t *catalog = nullptr;
     uint32_t count = 0, nextHandle = 0;
     uint64_t epoch = 0;
-    bool active = false;
+    bool active = false, wlanRequested = false;
     struct Temporary {
         char path[PathBytes]{};
         uint8_t *data = nullptr;
@@ -88,7 +91,7 @@ public:
             const auto *name = reinterpret_cast<const char *>(e);
             size_t n = 0; while (n < PathBytes && name[n]) ++n;
             bool readOnly = false;
-            valid = n < PathBytes && pathValid(name, readOnly) && readOnly;
+            valid = n < PathBytes && pathValid(name, readOnly) && readOnly && !same(name,WLANVendorImage);
             for (size_t j = n; j < PathBytes; ++j) valid &= e[j] == 0;
             for (uint32_t j = 0; j < i; ++j)
                 valid &= !same(name, reinterpret_cast<const char *>(copy + 16 + j * CatalogEntryBytes));
@@ -106,16 +109,18 @@ public:
     }
     Result start(uint64_t generation) {
         if (active || !generation || generation <= epoch) return Result::Invalid;
-        clearTemporary(); epoch = generation; active = true; return Result::OK;
+        clearTemporary(); epoch = generation; active = true; wlanRequested = false; return Result::OK;
     }
     // Only the boot owner retires this store after the remote is stopped.
     void stopped() { active = false; clearTemporary(); }
     uint32_t immutableCount() const { return count; }
+    bool wlanImageRequested() const { return wlanRequested; }
     Result open(uint32_t node, const char *path, bool write, bool truncate, uint32_t &token) {
         token = 0; bool readOnly = false;
         if (!active) return Result::Stale;
         if (!pathValid(path, readOnly)) return Result::Unsupported;
         if (write && readOnly) return Result::Unsupported;
+        if (same(path,WLANVendorImage)) path = WLANImage;
         Handle *freeHandle = nullptr;
         for (auto &h : handles) if (!h.used) { freeHandle = &h; break; }
         if (!freeHandle || nextHandle == UINT32_MAX) return Result::NoMemory;
@@ -123,6 +128,7 @@ public:
         if (readOnly) {
             for (; index < count; ++index) if (same(path, reinterpret_cast<const char *>(entry(index)))) break;
             if (index == count) return Result::NotReady;
+            if (same(path,WLANImage)) wlanRequested = true;
         } else {
             Temporary *found = nullptr, *empty = nullptr;
             for (auto &f : temporary) {
