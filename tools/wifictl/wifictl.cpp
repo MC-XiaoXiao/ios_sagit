@@ -101,7 +101,8 @@ bool diagnostics() {
         "BasebandPDMapperReady", "BasebandPDMapperReadRequests", "BasebandPDMapperAnswers",
         "BasebandPDMapperService", "BasebandPDMapperDomains", "BasebandPDMapperError", "BasebandTFTPReady",
         "BasebandTFTPRequests", "BasebandTFTPCompleted", "BasebandTFTPRejected", "BasebandTFTPTimeouts",
-        "BasebandWLANImageRequested", "BasebandRFSABufferResult",
+        "BasebandWLANImageRequested", "BasebandWLANImageTransfer", "BasebandWLANImageStatCompletions",
+        "BasebandWLANImageFullReads", "BasebandRFSABufferResult",
         "BasebandRFSAReady", "BasebandRFSAAnswered", "BasebandRMTFSSnapshotResult",
         "BasebandRMTFSReady", "BasebandRMTFSAnswers", "BasebandRMTFSReadWrites", "BasebandRMTFSRelative",
         "BasebandRMTFSCommand", "BasebandRMTFSError"};

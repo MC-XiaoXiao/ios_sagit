@@ -303,6 +303,19 @@ struct NativeController::Context {
             owner->setProperty("BasebandTFTPCompleted", tftp->completed(), 32);
             owner->setProperty("BasebandTFTPRejected", tftp->rejected(), 32);
             owner->setProperty("BasebandTFTPTimeouts", tftp->timedOut(), 32);
+            const auto &reads = tftp->wlanProgress();
+            const auto &transfer = reads.latest();
+            if (transfer.ordinal) {
+                owner->setProperty("BasebandWLANImageStatCompletions", reads.statCompletions(), 64);
+                owner->setProperty("BasebandWLANImageFullReads", reads.fullFileReads(), 64);
+                char line[160];
+                const char *source = transfer.path == TFTP::WLANReadProgress::Path::FirmwareImage ? "image" : "vendor";
+                snprintf(line, sizeof(line), "%s file=%llu seek=%llu bytes=%llu ackBytes=%llu block=%u ack=%u/%u window=%u",
+                    source, (unsigned long long)transfer.fileBytes, (unsigned long long)transfer.seek,
+                    (unsigned long long)transfer.transferBytes, (unsigned long long)transfer.acknowledgedBytes(),
+                    transfer.blockBytes, transfer.lastAck, transfer.finalBlock, transfer.window);
+                owner->setProperty("BasebandWLANImageTransfer", line);
+            }
         }
         if (rfsa) {
             owner->setProperty("BasebandRFSAReady", rfsa->published());

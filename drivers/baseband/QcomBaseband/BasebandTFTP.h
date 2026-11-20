@@ -3,6 +3,7 @@
 #pragma once
 #include "BasebandQRTR.h"
 #include "BasebandTFTPFiles.h"
+#include "BasebandTFTPWLANProgress.h"
 
 namespace Baseband { namespace TFTP {
 constexpr uint32_t Service = 4096;
@@ -133,10 +134,12 @@ template<class Endpoint> class Server {
     uint32_t local = 1, listener = 0;
     bool active = false, announce = false, announced = false;
     unsigned cursor = 0;
+    WLANReadProgress wlanReads;
     struct Session {
         uint32_t node = 0, peer = 0, port = 0, handle = 0;
         Phase phase = Phase::Reading;
         Options options;
+        WLANReadProgress::Transfer wlanRead;
         uint64_t total = 0, timeout = 1000000, deadline = 0, expires = 0;
         uint32_t lastAck = 0, lastSent = 0, nextRead = 1, windowEnd = 1, finalBlock = 1;
         uint32_t expected = 1, lastWritten = 0, inWindow = 0;
@@ -268,6 +271,8 @@ template<class Endpoint> class Server {
             s->options.transfer = size;
             s->finalBlock = uint32_t(s->total / s->options.block + 1);
             s->windowEnd = s->options.window < s->finalBlock ? s->options.window : s->finalBlock;
+            wlanReads.begin(s->wlanRead, request.path, size, s->options.seek, s->total, s->options.block,
+                s->options.window, s->options.mask & ReadSize, s->options.mask & TransferSize);
         }
         if (s->options.mask) {
             putBE16(s->control, OACK); size_t n = 2;
@@ -287,7 +292,10 @@ template<class Endpoint> class Server {
         if (s.phase == Phase::Retiring) return Result::OK;
         if (p.bytes < 4) return fail(s, BadOperation);
         const auto op = be16(p.payload), block = be16(p.payload + 2);
-        if (op == ERROR) return retire(s); // Includes Qualcomm's stat-like code 9.
+        if (op == ERROR) {
+            wlanReads.endTransfer(s.wlanRead, block, s.initialPublished && s.awaitZero);
+            return retire(s);
+        }
         if (s.phase == Phase::Failing) return Result::OK;
         if (!s.writer) {
             if (op != ACK || p.bytes != 4) return fail(s, BadOperation);
@@ -302,6 +310,7 @@ template<class Endpoint> class Server {
             const uint32_t delta = uint16_t(block - uint16_t(s.lastAck));
             if (!delta || delta > s.lastSent - s.lastAck) return Result::OK;
             s.lastAck += delta; s.retries = 0; s.deadline = now + s.timeout;
+            wlanReads.acknowledge(s.wlanRead, s.lastAck, s.lastSent);
             if (s.lastAck == s.finalBlock) { ++completedCount; return retire(s); }
             s.nextRead = s.lastAck + 1; s.lastSent = s.lastAck;
             s.windowEnd = s.lastAck + s.options.window;
@@ -395,6 +404,7 @@ public:
         for (auto &s : sessions) { delete s; s = nullptr; }
         for (auto &f : flows) f = {};
         for (auto &r : resumes) r = {};
+        wlanReads = {};
         errorReply.pending = false; epoch = generation; local = node; listener = port;
         lastTime = now; active = announce = true; announced = false; return Result::OK;
     }
@@ -406,6 +416,7 @@ public:
     uint32_t completed() const { return completedCount; }
     uint32_t timedOut() const { return timeoutCount; }
     uint32_t rejected() const { return rejectedCount; }
+    const WLANReadProgress &wlanProgress() const { return wlanReads; }
     bool published() const { return active && announced; }
     bool awaitsLegacyResume(const QRTR::Packet &p) const {
         const auto *flow = active ? QRTR::legacyResumeFlow(flows, p, local) : nullptr;
