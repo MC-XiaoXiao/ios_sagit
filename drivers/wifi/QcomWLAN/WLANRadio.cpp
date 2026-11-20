@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause
 #include "WLANRadio.h"
+#include "WLANAssociation.h"
 
 namespace WLAN {
 using namespace RadioWire;
@@ -484,31 +485,10 @@ Result Radio::sendEthernet(const void *data,size_t bytes) {
     return transmitHTT({frame,bytes},false,eapol && join != Join::Authorized);
 }
 namespace {
-constexpr uint8_t RSNSuite[] = {0, 0x0f, 0xac};
 constexpr uint8_t WPA2PSK[] = {
     48, 20, 1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 2, 0, 0
 };
 constexpr uint64_t JoinTimeoutMS = 7500;
-
-bool hasSuite(Span &list,uint8_t selector) {
-    if (list.size < 2) return false;
-    const auto count = read16(list.data);
-    list = {list.data + 2,list.size - 2};
-    if (!count || count > list.size / 4) return false;
-    bool found = false;
-    for (unsigned i = 0; i < count; ++i) {
-        const auto *entry = list.data + 4 * i;
-        found |= same(entry,RSNSuite,3) && entry[3] == selector;
-    }
-    list = {list.data + 4 * count,list.size - 4 * count};
-    return found;
-}
-bool supportsWPA2(Span rsn) {
-    if (rsn.size < 6 || read16(rsn.data) != 1 || !same(rsn.data + 2,RSNSuite,3) || rsn.data[5] != 4) return false;
-    rsn = {rsn.data + 6,rsn.size - 6};
-    return hasSuite(rsn,4) && hasSuite(rsn,2) &&
-        (!rsn.size || (rsn.size >= 2 && !(read16(rsn.data) & (1u << 6))));
-}
 }
 RadioLinkState Radio::linkState() const {
     if (!ready() || join == Join::Idle) return RadioLinkState::Down;
@@ -523,40 +503,30 @@ Result Radio::associate(const RadioAssociationRequest &request,uint64_t nowMS) {
     if (join != Join::Idle && join != Join::Failed) return Result::Busy;
     if (scanning == RadioScanState::Starting || scanning == RadioScanState::Running || scanAbort) return Result::Busy;
     if (!unicast(request.bssid) || !request.ssidLength || request.ssidLength > sizeof(request.ssid) ||
-        (request.hasPMK && !request.wpa2) ||
-        !hasChannel(request.frequency)) return Result::Invalid;
-    // Initial transmit support is limited to channels 1–11 and 36–48.
-    if (request.frequency > 2462 && (request.frequency < 5180 || request.frequency > 5240)) return Result::Unsupported;
+        (request.hasPMK && !request.wpa2)) return Result::Invalid;
+    const auto channel = Association::channelStatus(request.frequency,hasChannel(request.frequency));
+    if (channel != Result::Success) return channel;
     const RadioBSS *bss = nullptr;
     for (unsigned i = 0; i < bssCount; ++i) {
         const auto &candidate = results[i];
         if (candidate.frequency == request.frequency && same(candidate.bssid,request.bssid,6) &&
-            (!candidate.ssidLength || (candidate.ssidLength == request.ssidLength &&
-                same(candidate.ssid,request.ssid,request.ssidLength)))) {
+            Association::matchesSSID(candidate,request,true)) {
             bss = &candidate;
             break;
         }
     }
     if (!bss) return Result::NotReady;
-    if (!(bss->capability & 1) || (((bss->capability & 16) != 0) != request.wpa2)) return Result::Unsupported;
-    bool supportedRSN = false;
-    assocRatesCount = 0;
-    for (unsigned i = 0; i < bss->ieLength;) {
-        const unsigned tag = bss->ies[i++], length = bss->ies[i++];
-        if (tag == 48) supportedRSN = supportsWPA2({bss->ies + i,length});
-        if (tag == 1 || tag == 50) {
-            if (length > sizeof(assocRates) - assocRatesCount) return Result::Unsupported;
-            copy(assocRates + assocRatesCount,bss->ies + i,length);
-            assocRatesCount += uint8_t(length);
-        }
-        i += length;
-    }
-    if (!assocRatesCount || (request.wpa2 && !supportedRSN)) return Result::Unsupported;
+    Association::LegacyRates rates;
+    const auto parameters = Association::stationParameters(*bss,request.wpa2,rates);
+    if (parameters != Result::Success) return parameters;
     supplicant.reset();
     if (request.hasPMK) {
         const auto result = supplicant.begin(mac,request.bssid,request.pmk);
         if (result != Result::Success) return result;
     }
+    static_assert(sizeof(assocRates) == sizeof(rates.bytes));
+    copy(assocRates,rates.bytes,rates.count);
+    assocRatesCount = rates.count;
     for (auto &key : receivePNs) for (auto &pn : key) pn = 0;
     groupKeyMask = 0;
     joining = {};
@@ -990,8 +960,7 @@ void Radio::loadChannelFrequencies() {
     }
 }
 bool Radio::hasChannel(uint16_t frequency) const {
-    for (unsigned i = 0; i < channelCount; ++i) if (channels[i] == frequency) return true;
-    return false;
+    return Association::hasChannel(channels,channelCount,frequency);
 }
 void Radio::recordBSS(Span header,Span payload) {
     if (header.size < 40 || (read32(header.data + 20) & 0x39)) return;

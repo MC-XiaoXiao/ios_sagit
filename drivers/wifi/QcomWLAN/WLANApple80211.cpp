@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause
 #include "WLANApple80211.h"
+#include "WLANAssociation.h"
 #include "QcomWLAN.h"
 #include <libkern/libkern.h>
 #include <mach/kmod.h>
@@ -49,7 +50,6 @@ constexpr size_t ScanResultBytes = 0x8d8, ResultUUIDOffset = 0x88c;
 constexpr size_t AssociateBytes = 0x384;
 constexpr uint32_t LinkChangedEvent = 4, AssociationEvent = 9, ScanDoneEvent = 10;
 constexpr size_t MaxEthernetFrame = ETHER_HDR_LEN + ETHERMTU + 4;
-constexpr uint8_t Broadcast[ETHER_ADDR_LEN] = {255, 255, 255, 255, 255, 255};
 constexpr UInt32 LinkValid = IFM_AVALID, LinkActive = IFM_ACTIVE;
 
 enum : uint32_t {
@@ -457,34 +457,37 @@ int WLANApple80211::join(user_addr_t address, size_t length) {
         WLAN::ScanStatus scan{};
         IOReturn status = token.generation ? controller->radioRequest(WLAN::GetScanStatus, &token, &scan) : kIOReturnNotReady;
         if (status == kIOReturnSuccess && scan.state == WLAN::ScanState::Complete && scan.count <= WLAN::ScanResultLimit) {
-            const uint8_t zero[6]{};
-            const bool anyBSSID = !memcmp(target.bssid, Broadcast, sizeof(target.bssid)) ||
-                !memcmp(target.bssid, zero, sizeof(target.bssid));
-            WLAN::ScanResult best{};
-            for (uint32_t i = 0; i < scan.count; ++i) {
+            WLAN::NativeChannels channels{};
+            if (scan.count) status = controller->radioRequest(WLAN::NativeGetChannels, nullptr, &channels);
+            if (status == kIOReturnSuccess && channels.count > WLAN::ScanChannelLimit) status = kIOReturnIOError;
+            WLAN::Association::Selection selection(target);
+            for (uint32_t i = 0; status == kIOReturnSuccess && i < scan.count; ++i) {
                 const WLAN::ScanIndex index{token.generation, i, 0};
                 WLAN::ScanResult candidate{};
                 status = controller->radioRequest(WLAN::GetScanResult, &index, &candidate);
-                if (status != kIOReturnSuccess) break;
-                if (!anyBSSID && memcmp(target.bssid, candidate.bssid, sizeof(target.bssid))) continue;
-                const bool matchesSSID = !candidate.ssidLength ? !anyBSSID :
-                    candidate.ssidLength == target.ssidLength && !memcmp(candidate.ssid, target.ssid, target.ssidLength);
-                if (!matchesSSID || bool(candidate.capability & 16) != target.wpa2) continue;
-                if (!best.frequency || candidate.rssi > best.rssi) best = candidate;
+                if (status == kIOReturnSuccess) selection.consider(candidate, channels.frequencies, channels.count);
             }
             if (status == kIOReturnSuccess) {
-                if (best.frequency) {
+                switch (selection.status()) {
+                case WLAN::Result::Success: {
+                    const auto &best = selection.selected();
                     target.frequency = best.frequency;
                     memcpy(target.bssid, best.bssid, sizeof(target.bssid));
                     status = controller->radioRequest(WLAN::NativeAssociate, &target, nullptr);
                     if (status == kIOReturnSuccess) {
-                        best.ssidLength = target.ssidLength;
-                        memcpy(best.ssid, target.ssid, best.ssidLength);
                         IOLockLock(lock);
                         selectedNetwork = best;
+                        selectedNetwork.ssidLength = target.ssidLength;
+                        memcpy(selectedNetwork.ssid, target.ssid, target.ssidLength);
                         IOLockUnlock(lock);
                     }
-                } else status = kIOReturnNotFound;
+                    break;
+                }
+                case WLAN::Result::NotReady: status = kIOReturnNotFound; break;
+                case WLAN::Result::Invalid: status = kIOReturnBadArgument; break;
+                case WLAN::Result::Unsupported: status = kIOReturnUnsupported; break;
+                default: status = kIOReturnIOError; break;
+                }
             }
         } else if (status == kIOReturnSuccess) status = kIOReturnNotReady;
         result = bsdError(status);
