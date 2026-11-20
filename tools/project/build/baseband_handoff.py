@@ -29,7 +29,7 @@ def encode_tftp_catalog(files):
     return bytes(result)
 
 
-def stock_tftp_catalog(root):
+def stock_tftp_images(root):
     from project.analysis.baseband_stock import prepare
     root = Path(root)
     stock = prepare(root)
@@ -38,10 +38,15 @@ def stock_tftp_catalog(root):
     sources = {('/readonly/firmware/image/' + name): row for name, row in stock['files'].items()
                if name.startswith('modem_pr/') or name.endswith('.jsn')}
     images = {path: (root / 'build/baseband/stock-files' / path[25:]).read_bytes() for path in sources}
+    return images, sources, stock
+
+
+def stock_tftp_catalog(root):
+    images, sources, stock = stock_tftp_images(root)
     return encode_tftp_catalog(images), sources, stock
 
 
-def prepare_tftp_catalog(directory, staged, pin, root=None):
+def prepare_tftp_catalog(directory, staged, pin, root=None, wlan_dsp=None):
     images, sources = {}, {}
     for name in ('modemr.jsn', 'modemuw.jsn'):
         raw = (directory / name).read_bytes()
@@ -54,23 +59,32 @@ def prepare_tftp_catalog(directory, staged, pin, root=None):
     catalog = encode_tftp_catalog(images)
     if staged.get('tftp_catalog'):
         if root is None: root = ROOT
-        expected, sources, stock = stock_tftp_catalog(root)
+        images, sources, stock = stock_tftp_images(root)
+        expected = encode_tftp_catalog(images)
         actual = (directory / 'tftp-files.bin').read_bytes()
         measured = {'bytes': len(actual), 'sha256': hashlib.sha256(actual).hexdigest()}
         if (actual != expected or any(staged['tftp_catalog'].get(k) != v for k, v in measured.items()) or
                 staged['tftp_catalog'].get('source_archive_sha256') != stock['archive_sha256']):
             raise ValueError('TFTP catalog differs from pinned stock files')
+        if wlan_dsp is not None:
+            path = '/readonly/firmware/image/wlanmdsp.mbn'
+            images[path] = wlan_dsp
+            sources[path] = {'bytes': len(wlan_dsp), 'sha256': hashlib.sha256(wlan_dsp).hexdigest()}
+            actual = encode_tftp_catalog(images)
+            measured = {'bytes': len(actual), 'sha256': hashlib.sha256(actual).hexdigest()}
         return actual, {**measured, 'files': sources, 'source_archive_sha256': stock['archive_sha256'],
                         'immutable_copy_required': True, 'missing_files_return_error': True,
                         'mcfg_files_provided': True, 'dynamic_module_directory_provided': False,
                         'temporary_files_persist_across_boot': False, 'hardware_tested': False}
+    if wlan_dsp is not None:
+        raise ValueError('WLAN requires the stock baseband TFTP catalog')
     return catalog, {'bytes': len(catalog), 'sha256': hashlib.sha256(catalog).hexdigest(), 'files': sources,
                      'immutable_copy_required': True, 'missing_files_return_error': True,
                      'dynamic_module_directory_provided': False, 'temporary_files_persist_across_boot': False,
                      'hardware_tested': False}
 
 
-def configure_baseband_handoff(tree, directory, output, root):
+def configure_baseband_handoff(tree, directory, output, root, wlan=None):
     directory, output, root = Path(directory), Path(output), Path(root)
     pin = json.loads((root / 'platforms/qcom/msm8998/firmware/baseband.json').read_text())
     staged = json.loads((directory / 'manifest.json').read_text())
@@ -84,7 +98,7 @@ def configure_baseband_handoff(tree, directory, output, root):
             raise ValueError('baseband firmware differs from its staged/pinned source: ' + name)
         images[name] = raw
     mba, modem = images['mba.mbn'], images['modem.mbn']
-    catalog, tftp_report = prepare_tftp_catalog(directory, staged, pin, root)
+    catalog, tftp_report = prepare_tftp_catalog(directory, staged, pin, root, wlan[1] if wlan else None)
     extended = bool(staged.get('tftp_catalog'))
     if not 0 < len(mba) <= 0x200000 or not 0 < len(modem) <= 0x4000000:
         raise ValueError('baseband firmware exceeds its bounded image layout')
@@ -125,19 +139,23 @@ def configure_baseband_handoff(tree, directory, output, root):
     chosen['props']['qcom,baseband-handoff'] = bytes(record)
     if extended: chosen['props'].pop('qcom,tftp-files', None)
     else: chosen['props']['qcom,tftp-files'] = catalog
-    for name in ('QcomMPSS', 'QcomMBA', 'QcomBBMetadata', 'QcomBBFirmware', 'QcomRMTFS'):
+    if wlan:
+        chosen['props']['qcom,wlan-msa'] = bytes(16)
+        matches[0]['props'].update({'status': b'okay\0', 'qcom,wlan-only': b'',
+                                     'qcom,allow-mss-cold-reset': b''})
+    for name in ('QcomMPSS', 'QcomMBA', 'QcomBBMetadata', 'QcomBBFirmware', 'QcomWLANMSA' if wlan else 'QcomRMTFS'):
         memory['props'][name] = bytes(16)
-    return {'schema': 1, 'source': str(directory.resolve()), 'source_kind': pin['source_kind'],
+    return {'schema': 1, 'source': str(directory.resolve()), 'source_kind': staged.get('source_kind', pin['source_kind']),
             'images': {name: staged['files'][name] for name in ('mba.mbn', 'modem.mbn')}, 'archive_bytes': image_bytes,
             'tftp_catalog': tftp_report,
             'handoff_version': 2 if extended else 1, 'handoff_bytes': len(record),
             'tftp_catalog_in_independent_archive': extended, 'tftp_catalog_offset': files_offset,
             'archive_sha256': hashlib.sha256(payload).hexdigest(), 'modem_offset': modem_offset,
             'efi_only': True, 'raw_entry_contains_boot_firmware': False,
-            'raw_entry_contains_readonly_tftp_catalog': not extended, 'modem_enabled': False,
+            'raw_entry_contains_readonly_tftp_catalog': not extended, 'modem_enabled': bool(wlan),
             'static_regions_require_reserved_memory_type': True,
             'metadata_requires_real_efi_allocation': True, 'initial_secure_ownership_proven': False,
-            'rmtfs_requires_reserved_memory_type': True, 'rmtfs_storage_policy_provided': False,
+            'rmtfs_requires_reserved_memory_type': wlan is None, 'rmtfs_storage_policy_provided': False,
             'device_authentication_verified': False, 'hardware_tested': False}
 
 

@@ -27,6 +27,60 @@ from platforms.qcom.msm8998.handoff import configure_osm_handoff
 from platforms.qcom.msm8998.handoff import configure_smem_handoff
 from project.build.baseband_handoff import configure_baseband_handoff, configure_rmtfs_storage_policy
 from project.build.radio import configure_bluetooth_firmware
+from project.firmware.wlan import read_staged as read_wlan_firmware
+
+
+def merge_resources(props, key, rows, width):
+    fmt = '>' + str(width) + 'I'
+    data = props.get(key, b'')
+    if len(data) % struct.calcsize(fmt):
+        raise ValueError('malformed resource ownership: ' + key)
+    by_id = {}
+    for row in struct.iter_unpack(fmt, data):
+        if row[0] in by_id:
+            raise ValueError('duplicate resource ownership: ' + key)
+        by_id[row[0]] = row
+    for row in rows:
+        if row[0] in by_id and by_id[row[0]] != tuple(row):
+            raise ValueError('conflicting resource ownership: ' + key)
+        by_id[row[0]] = tuple(row)
+    props[key] = b''.join(struct.pack(fmt, *by_id[i]) for i in sorted(by_id))
+
+
+def require_gcc_ownership_v1(props):
+    version = struct.pack('>I', 1)
+    if props.setdefault('qcom,gcc-handoff-version', version) != version:
+        raise ValueError('unsupported GCC ownership version')
+
+
+def configure_sagit_wlan(tree, board):
+    if b'xiaomi,sagit' not in tree['props'].get('compatible', b'').split(b'\0'):
+        raise ValueError('WCN3990 firmware requires the sagit board')
+    soc = next(n for n in tree['children'] if n['name'].split('@')[0] == 'soc')
+
+    def provider(compat):
+        nodes = [n for n in soc['children'] if compat in n['props'].get('compatible', b'').split(b'\0')]
+        if len(nodes) != 1:
+            raise ValueError('expected one sagit provider for ' + compat.decode())
+        return nodes[0]
+
+    wifi = provider(b'qcom,wcn3990-wifi')
+    props = wifi['props']
+    if props.get('reg') != struct.pack('>QQ', 0x18800000, 0x800000) or props.get('status') != b'disabled\0':
+        raise ValueError('unexpected WCN3990 register window or initial state')
+    wifi['name'] = 'wlan'
+    props.update({'reg': props['reg'] + struct.pack('>QQ', 0x016c0000, 0x40000),
+                  'reg-names': b'membase\0anoc2-smmu\0', 'device_type': b'wlan\0',
+                  'wlan-board-catalog': board, 'status': b'okay\0'})
+    gcc = provider(b'qcom,gcc-msm8998')['props']
+    require_gcc_ownership_v1(gcc)
+    merge_resources(gcc, 'qcom,owned-clocks', [(i, 0) for i in (172, 171, 36, 173, 175, 174)], 2)
+    merge_resources(gcc, 'qcom,owned-resets', [(108,)], 1)
+    rpm = provider(b'qcom,glink-rpm')['props']
+    limits = [(261, 800000, 800000), (263, 1800000, 1800000),
+              (273, 1304000, 1304000), (281, 3104000, 3312000)]
+    merge_resources(rpm, 'qcom,regulator-limits', [(i, lo, hi, lo) for i, lo, hi in limits], 4)
+
 
 def configure_usb_topology(tree, component, rpm_snapshot=False, firmware_stop=False, hardware_stop=False):
     """Reserve an EFI-populated IORT record without enabling DMA or USB."""
@@ -952,25 +1006,13 @@ def configure_usb_resources(tree, profile, bridge_consumer=False):
     if rpm.get('qcom,rpm-usb-core-clock-hz',usb_clock)!=usb_clock:
         raise ValueError('conflicting RPM USB clock baseline policy')
     rpm['qcom,rpm-usb-core-clock-hz']=usb_clock
-    def merge(props,key,records,width):
-        old=props.get(key,b'');stride=4*width
-        if len(old)%stride:raise ValueError('malformed existing resource ownership: '+key)
-        existing={}
-        for row in struct.iter_unpack('>'+str(width)+'I',old):
-            if row[0] in existing:raise ValueError('duplicate existing resource ownership: '+key)
-            existing[row[0]]=row
-        for row in records:
-            if row[0] in existing and existing[row[0]]!=tuple(row):raise ValueError('conflicting resource ownership: '+key)
-            existing[row[0]]=tuple(row)
-        props[key]=b''.join(struct.pack('>'+str(width)+'I',*existing[i]) for i in sorted(existing))
-    merge(rpm,'qcom,regulator-limits',profile['regulator_limits'],4)
-    if gcc.get('qcom,gcc-handoff-version',struct.pack('>I',1))!=struct.pack('>I',1):raise ValueError('unsupported GCC ownership version')
-    gcc['qcom,gcc-handoff-version']=struct.pack('>I',1)
+    merge_resources(rpm,'qcom,regulator-limits',profile['regulator_limits'],4)
+    require_gcc_ownership_v1(gcc)
     speed=profile['maximum_speed'];clocks=[(i,0) for i in (32,71,116,117,118,121,170)]
     roots=[(163,profile['core_clock_hz']),(164,19200000)];resets=[(18,),(106,)]
     if speed==4:clocks.extend([(119,0),(120,125000000),(166,0)]);roots.append((165,1200000));resets.extend([(69,),(70,)])
     for key,records,width in [('qcom,owned-clocks',clocks,2),('qcom,owned-roots',roots,2),
-                              ('qcom,owned-domains',[(2,)],1),('qcom,owned-resets',resets,1)]:merge(gcc,key,records,width)
+                              ('qcom,owned-domains',[(2,)],1),('qcom,owned-resets',resets,1)]:merge_resources(gcc,key,records,width)
     sid,adc,budget,vconn=profile['connector']
     irqs=[(sid,0x13,7,1),(sid,0x13,4,3),(sid,0x13,3,3),(sid,0x11,0,3),(sid,0x11,1,3),(sid,0x11,2,3)]
     irq_old=spmi.get('qcom,owned-irqs',b'')
@@ -1282,6 +1324,7 @@ def main():
                         help='bridge USB Fastboot service (default: enabled on Mi 6; independent of menu)')
     parser.add_argument('--boot-menu-delay', type=int, choices=range(31), default=3, metavar='0..30',
                         help='bridge menu countdown before XNU; any key stops it (default: 3 seconds)')
+    parser.add_argument('--efi-only', action='store_true', help='build the EFI entry alone for USB RAM boot')
     parser.add_argument('--android-dtb', type=Path)
     parser.add_argument('--arena-min', type=lambda s: int(s, 0), default=0xa0000000)
     parser.add_argument('--arena-mib', type=int, default=256,
@@ -1290,8 +1333,10 @@ def main():
                         help='UEFI: pass all available RAM ranges, retaining firmware/device reservations')
     parser.add_argument('--smem-handoff', action='store_true',
                         help='UEFI: require final-map reserved SMEM before enabling the shared AP allocator; does not enable modem/ADSP')
+    parser.add_argument('--wlan-firmware', type=Path,
+                        help='staged sagit board-2.bin and wlanmdsp.mbn for WCN3990')
     parser.add_argument('--baseband-firmware', type=Path,
-                        help='prepare-baseband directory: stage pinned MBA/modem outside DT and require final-map memory reservations; EFI only, leaves modem disabled')
+                        help='stage the pinned MBA and modem with verified EFI memory reservations; --wlan-firmware also starts the WLAN protection domain')
     parser.add_argument('--baseband-nv-policy', type=Path,
                         help='explicit original NV partition UUID/LUN/range/access policy for RMTFS; requires --baseband-firmware, embeds no NV contents')
     parser.add_argument('--kernel', type=Path, default=ROOT/'build/output/mach.development.sdm835')
@@ -1370,6 +1415,8 @@ def main():
     if args.baseband_nv_policy and not args.baseband_firmware:
         parser.error('--baseband-nv-policy requires --baseband-firmware')
     if args.baseband_firmware: args.smem_handoff = True
+    if args.wlan_firmware and (not args.baseband_firmware or args.baseband_nv_policy):
+        parser.error('--wlan-firmware requires --baseband-firmware and WLAN-only modem service')
     usb_profile=load_usb_resource_profile(args.usb_resource_profile) if args.usb_resource_profile else None
     if usb_profile:
         if args.usb_topology_component and args.usb_topology_component!=usb_profile['component']:
@@ -1642,7 +1689,11 @@ def main():
         chosen['props']['boot-memory-count'] = bytes(4)
         chosen['props']['boot-memory-bootstrap-end'] = bytes(8)
     smem_handoff = configure_smem_handoff(tree) if args.smem_handoff else None
-    baseband_handoff = configure_baseband_handoff(tree, args.baseband_firmware, out, ROOT) if args.baseband_firmware else None
+    wlan = read_wlan_firmware(args.wlan_firmware) if args.wlan_firmware else None
+    if wlan:
+        configure_sagit_wlan(tree, wlan[0])
+        smem_handoff['modem_enabled'] = True
+    baseband_handoff = configure_baseband_handoff(tree, args.baseband_firmware, out, ROOT, wlan) if args.baseband_firmware else None
     rmtfs_storage = configure_rmtfs_storage_policy(tree, args.baseband_nv_policy) if args.baseband_nv_policy else None
     if baseband_handoff: baseband_handoff['rmtfs_storage_policy_provided'] = bool(rmtfs_storage)
     apple_blob = apple_dt(tree, secrets.token_bytes(64))
@@ -1755,35 +1806,39 @@ def main():
         cpp = ['-std=c++17','-fno-rtti','-fno-exceptions','-fno-threadsafe-statics','-fno-use-cxa-atexit'] if src.suffix == '.cpp' else []
         obj = out/(src.stem+'.obj'); run('clang', *common, *cpp, '-c', src, '-o', obj); objs.append(obj)
     run('lld-link', '/machine:arm64', '/subsystem:efi_application', '/entry:efi_main', '/nodefaultlib', '/base:0', '/filealign:512', '/out:'+str(out/'XnuBridge.efi'), *objs)
-    # Same loader core, with a Linux arm64 Image entry instead of EFI services.
-    (out/'raw-payload.S').write_text(asm.replace('.section .rdata,"dr"', '.section .rodata,"a"'))
-    rawcommon = ['--target=aarch64-none-elf', '-ffreestanding', '-fno-builtin', '-fno-stack-protector',
-                 '-fpie', '-fvisibility=hidden', '-mstrict-align', '-mgeneral-regs-only', '-O2', '-Wall', '-Wextra', '-Werror',
-                 '-I'+str(ROOT/'boot/bridge'), '-DBRIDGE_WATCHDOG_SECONDS='+str(args.watchdog_seconds),
-                 '-DBRIDGE_MIN_PHYS='+str(args.arena_min)+'ULL',
-                 '-DBRIDGE_ARENA_SIZE='+str(arena_bytes)+'ULL']
-    rawobjs = []
-    if args.usb_firmware_stop:
-        rawcommon += ['-DBRIDGE_USB_FIRMWARE_STOP=1']
-    if gpu_handoff:
-        rawcommon += ['-DBRIDGE_GPU_HANDOFF=1']
-    if driver_image:
-        rawcommon += ['-DBRIDGE_DRIVER_IMAGE=1']
-    for src in [ROOT/'boot/bridge/core/core.c', ROOT/'boot/bridge/platform/platform.c', ROOT/'boot/bridge/core/fdt.c', ROOT/'boot/bridge/entry/raw.c', ROOT/'boot/bridge/entry/enter.S', ROOT/'boot/bridge/entry/raw-entry.S', out/'raw-payload.S']:
-        obj = out/('raw-'+src.stem+'.o'); run('clang', *rawcommon, '-c', src, '-o', obj); rawobjs.append(obj)
-    run('ld.lld', '-pie', '--no-dynamic-linker', '-Bsymbolic', '-z', 'max-page-size=4096', '-T', ROOT/'boot/bridge/entry/raw.ld', '-o', out/'bridge.elf', *rawobjs)
-    run('llvm-objcopy', '-O', 'binary', out/'bridge.elf', out/'Image')
-    raw = (out/'Image').read_bytes()
-    if raw[56:60] != b'ARM\x64': raise ValueError('invalid ARM64 Image magic')
-    image_size, = struct.unpack_from('<Q', raw, 16)
-    if not len(raw) <= image_size <= 0x4000000: raise ValueError('invalid ARM64 Image size')
-    raw_relocations = verify_raw_relocations(out/'bridge.elf', image_size)
-    raw = raw.ljust(image_size, b'\0'); (out/'Image').write_bytes(raw)
-    android_dtb = args.android_dtb
-    if android_dtb is None and args.dts.resolve() == ROOT/'boards/xiaomi/sagit/board.dts':
-        android_dtb = ROOT/'boot/edk2-msm8998/Platforms/Msm8998Pkg/Device/xiaomi/sagit/DeviceTreeBlob/Android/Android-sagit.dtb'
-    firmware_dtb = android_dtb.resolve().read_bytes() if android_dtb else b''
-    artifacts = ['XnuBridge.efi', dtbpath.name, applepath.name, 'Image']
+    raw_relocations = None
+    firmware_dtb = b''
+    if not args.efi_only:
+        # Same loader core, with a Linux arm64 Image entry instead of EFI services.
+        (out/'raw-payload.S').write_text(asm.replace('.section .rdata,"dr"', '.section .rodata,"a"'))
+        rawcommon = ['--target=aarch64-none-elf', '-ffreestanding', '-fno-builtin', '-fno-stack-protector',
+                     '-fpie', '-fvisibility=hidden', '-mstrict-align', '-mgeneral-regs-only', '-O2', '-Wall', '-Wextra', '-Werror',
+                     '-I'+str(ROOT/'boot/bridge'), '-DBRIDGE_WATCHDOG_SECONDS='+str(args.watchdog_seconds),
+                     '-DBRIDGE_MIN_PHYS='+str(args.arena_min)+'ULL',
+                     '-DBRIDGE_ARENA_SIZE='+str(arena_bytes)+'ULL']
+        rawobjs = []
+        if args.usb_firmware_stop:
+            rawcommon += ['-DBRIDGE_USB_FIRMWARE_STOP=1']
+        if gpu_handoff:
+            rawcommon += ['-DBRIDGE_GPU_HANDOFF=1']
+        if driver_image:
+            rawcommon += ['-DBRIDGE_DRIVER_IMAGE=1']
+        for src in [ROOT/'boot/bridge/core/core.c', ROOT/'boot/bridge/platform/platform.c', ROOT/'boot/bridge/core/fdt.c', ROOT/'boot/bridge/entry/raw.c', ROOT/'boot/bridge/entry/enter.S', ROOT/'boot/bridge/entry/raw-entry.S', out/'raw-payload.S']:
+            obj = out/('raw-'+src.stem+'.o'); run('clang', *rawcommon, '-c', src, '-o', obj); rawobjs.append(obj)
+        run('ld.lld', '-pie', '--no-dynamic-linker', '-Bsymbolic', '-z', 'max-page-size=4096', '-T', ROOT/'boot/bridge/entry/raw.ld', '-o', out/'bridge.elf', *rawobjs)
+        run('llvm-objcopy', '-O', 'binary', out/'bridge.elf', out/'Image')
+        raw = (out/'Image').read_bytes()
+        if raw[56:60] != b'ARM\x64': raise ValueError('invalid ARM64 Image magic')
+        image_size, = struct.unpack_from('<Q', raw, 16)
+        if not len(raw) <= image_size <= 0x4000000: raise ValueError('invalid ARM64 Image size')
+        raw_relocations = verify_raw_relocations(out/'bridge.elf', image_size)
+        raw = raw.ljust(image_size, b'\0'); (out/'Image').write_bytes(raw)
+        android_dtb = args.android_dtb
+        if android_dtb is None and args.dts.resolve() == ROOT/'boards/xiaomi/sagit/board.dts':
+            android_dtb = ROOT/'boot/edk2-msm8998/Platforms/Msm8998Pkg/Device/xiaomi/sagit/DeviceTreeBlob/Android/Android-sagit.dtb'
+        firmware_dtb = android_dtb.resolve().read_bytes() if android_dtb else b''
+    artifacts = ['XnuBridge.efi', dtbpath.name, applepath.name]
+    if not args.efi_only: artifacts.append('Image')
     if baseband_handoff: artifacts.append('baseband-firmware.bin')
     if args.usb_rpm_snapshot: artifacts.append('usb-npa-pin.bin')
     if args.usb_firmware_stop: artifacts.append('usb-config-pin.bin')
@@ -1874,7 +1929,7 @@ def main():
     report['arena_bytes_requested'] = arena_bytes
     report['full_memory_requested'] = args.full_memory
     report['volatile_nvram_boot_args'] = args.volatile_nvram_boot_args
-    report['strict_alignment'] = {'efi': True, 'raw': True}
+    report['strict_alignment'] = {'efi': True, **({} if args.efi_only else {'raw': True})}
     report['kernel_sha256'] = hashlib.sha256(kernel.read_bytes()).hexdigest()
     report['nvram'] = {'format': 'CHRP-v2', 'persistent': False,
                        'bank_size': len(nvram['nvram-proxy-data']), 'bank_count': 1,

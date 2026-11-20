@@ -42,3 +42,9 @@ def prepare(selected):
         from project.firmware.input import prepare_input_firmware, FIRMWARE_URL
         archive = (board / settings['device_firmware']).resolve() / FIRMWARE_URL.rsplit('/', 1)[-1]
         prepare_input_firmware(Path(selected['workspace']) / 'obj/device-firmware/input', archive)
+        if 'wifi' in selected['profile_config'].get('features', []):
+            from project import ROOT
+            from project.firmware import baseband, wlan
+            destination = Path(selected['workspace']) / 'obj/device-firmware'
+            baseband.prepare(ROOT, destination / 'baseband', from_stock=True)
+            wlan.prepare(archive, destination / 'wifi')

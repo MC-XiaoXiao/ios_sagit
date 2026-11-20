@@ -8,6 +8,10 @@
     {
       "source": "output/batteryctl",
       "destination": "usr/bin/batteryctl"
+    },
+    {
+      "source": "output/wifictl",
+      "destination": "usr/bin/wifictl"
     }
   ]
 }

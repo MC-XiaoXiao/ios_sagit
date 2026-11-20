@@ -73,6 +73,10 @@ def complete(selected: dict, jobs: int, options: list[str]) -> None:
         with stage(selected, 'battery-client'):
             from project.build.clients import build_battery_client
             build_battery_client()
+    if 'wifi' in selected['profile_config']['features']:
+        with stage(selected, 'wifi-client'):
+            from project.build.clients import build_wifi_client
+            build_wifi_client()
     with stage(selected, 'image'):
         firmware_command(selected, 'build', ['--ipsw', str(args.ipsw.resolve())])
     with stage(selected, 'bridge'):

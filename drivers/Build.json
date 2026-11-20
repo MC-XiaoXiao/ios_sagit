@@ -210,6 +210,9 @@
       "output": "../build/output/kernelcache.usb"
     },
     "wifi": {
+      "inherits": [
+        "baseband"
+      ],
       "roots": [
         "com.apple.kec.corecrypto",
         "com.apple.kec.pthread",
@@ -268,7 +271,8 @@
     "ios-runtime": {
       "inherits": [
         "battery-runtime",
-        "usb"
+        "usb",
+        "wifi"
       ],
       "roots": [
         "org.darwin.driver.QcomOSM"

@@ -66,11 +66,21 @@ def macho_evidence(data):
             'dependencies': dylibs, 'telephony_imports': imports}
 
 
-def prepare(root, output=None):
+def prepare(root, output=None, *, from_stock=False):
     root = Path(root)
     output = Path(output or root / 'build/baseband/firmware')
     manifest = json.loads((root / 'platforms/qcom/msm8998/firmware/baseband.json').read_text())
     source = root / 'firmware/inputs/sagit-baseband'
+    source_kind = manifest['source_kind']
+    catalog = catalog_report = None
+    if from_stock or (root / 'platforms/qcom/msm8998/firmware/baseband-source.json').exists():
+        from project.build.baseband_handoff import stock_tftp_catalog
+        catalog, _, stock = stock_tftp_catalog(root)
+        catalog_report = {'bytes': len(catalog), 'sha256': hashlib.sha256(catalog).hexdigest(),
+                          'source_archive_sha256': stock['archive_sha256']}
+        if from_stock:
+            source = root / 'build/baseband/stock-files'
+            source_kind = stock['source_kind']
     files = {}
     for name in ('mba.mbn', 'modem.mbn', 'modemr.jsn', 'modemuw.jsn'):
         record, path = manifest['files'][name], source / name
@@ -85,12 +95,6 @@ def prepare(root, output=None):
             json.loads(path.read_bytes())
         files[name] = {'bytes': record['bytes'], 'sha256': record['sha256']}
     output.mkdir(parents=True, exist_ok=True)
-    catalog = catalog_report = None
-    if (root / 'platforms/qcom/msm8998/firmware/baseband-source.json').exists():
-        from project.build.baseband_handoff import stock_tftp_catalog
-        catalog, _, stock = stock_tftp_catalog(root)
-        catalog_report = {'bytes': len(catalog), 'sha256': hashlib.sha256(catalog).hexdigest(),
-                          'source_archive_sha256': stock['archive_sha256']}
     report_path = output / 'manifest.json'
     report_path.unlink(missing_ok=True)
     for name in files:
@@ -104,7 +108,7 @@ def prepare(root, output=None):
         pending = output / 'tftp-files.bin.pending'; pending.write_bytes(catalog)
         pending.replace(output / 'tftp-files.bin')
     report = {'schema': 1, 'status': 'pinned-inputs-staged', 'files': files,
-              'source_kind': manifest['source_kind'], 'original_xiaomi_package_verified': False,
+              'source_kind': source_kind, 'original_xiaomi_package_verified': False,
               'device_authentication_verified': False, 'memory_reserved': False,
               'hardware_tested': False, 'installed': False}
     if catalog_report is not None: report['tftp_catalog'] = catalog_report
