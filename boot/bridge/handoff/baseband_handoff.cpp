@@ -4,17 +4,18 @@ extern "C" {
 #include "../core/bridge.h"
 void *memcpy(void *, const void *, size_t);
 }
-#include "../memory/firmware_reservation.h"
-#include "BasebandMemory.h"
+#include "../memory/baseband_reservation.h"
 
 extern "C" const unsigned char baseband_firmware_blob[], baseband_firmware_end[];
 using Baseband::MemoryHandoff;
 using Baseband::Region;
 using Baseband::Result;
+static_assert(BasebandBridge::EfiReserved == EfiReservedMemoryType && BasebandBridge::EfiLoader == EfiLoaderData);
 namespace {
 struct State {
     MemoryHandoff record;
     bool allocated = false;
+    bool wlan = false;
     unsigned char map[65536] __attribute__((aligned(16)));
 } state;
 int allocate(EFI_BOOT_SERVICES *bs, uint64_t lower, uint64_t upper, uint64_t length, Region &out) {
@@ -43,7 +44,9 @@ void clear(void *tree) {
     uint32_t bytes = 0;
     auto *record = static_cast<unsigned char *>(dt_property(tree, "chosen", "qcom,baseband-handoff", &bytes));
     if (record && (bytes == MemoryHandoff::Bytes || bytes == MemoryHandoff::CatalogRecordBytes)) Baseband::write32(record + 8, 0);
-    const char *names[] = {"QcomMPSS", "QcomMBA", "QcomBBMetadata", "QcomBBFirmware", "QcomRMTFS"};
+    auto *msa = static_cast<unsigned char *>(dt_property(tree, "chosen", "qcom,wlan-msa", &bytes));
+    if (msa && bytes == 16) { Baseband::write64(msa, 0); Baseband::write64(msa + 8, 0); }
+    const char *names[] = {"QcomMPSS", "QcomMBA", "QcomBBMetadata", "QcomBBFirmware", "QcomRMTFS", "QcomWLANMSA"};
     for (auto name : names) {
         auto *p = static_cast<unsigned char *>(dt_property(tree, "memory-map", name, &bytes));
         if (p && bytes == 16) { Baseband::write64(p, 0); Baseband::write64(p + 8, 0); }
@@ -56,6 +59,9 @@ extern "C" int bridge_baseband_prepare(EFI_BOOT_SERVICES *bs, void *tree) {
     const auto *record = dt_property(tree, "chosen", "qcom,baseband-handoff", &bytes);
     if (state.record.decode(record, bytes, false) != Result::OK ||
         uint64_t(baseband_firmware_end - baseband_firmware_blob) != state.record.imageBytes()) return -1;
+    const auto *msa = dt_property(tree, "chosen", "qcom,wlan-msa", &bytes);
+    state.wlan = msa != nullptr;
+    if (state.wlan && bytes != 16) return -1;
     if (allocate(bs, 0xa0000000, 0xc0000000, 0x4000, state.record.layout.metadata)) return -1;
     if (allocate(bs, 0x80000000, UINT64_C(1) << 32, state.record.imageBytes(), state.record.image)) {
         bs->FreePages(state.record.layout.metadata.address, state.record.layout.metadata.bytes / 4096);
@@ -86,22 +92,22 @@ extern "C" int bridge_baseband_finalize(void *tree, const void *map, size_t byte
     if (!state.allocated) return -1;
     auto record = state.record;
     record.arena = {arena, arena_bytes}; record.flags = MemoryHandoff::Verified;
-    if (!record.valid() || !bridge_smem_reserved(map, bytes, stride, arena, arena_bytes) ||
-        !bridge_firmware_region(map, bytes, stride, 0x88f00000, 0x200000, EfiReservedMemoryType) ||
-        !bridge_firmware_region(map, bytes, stride, record.layout.modem.address, record.layout.modem.bytes, EfiReservedMemoryType) ||
-        !bridge_firmware_region(map, bytes, stride, record.layout.mba.address, record.layout.mba.bytes, EfiReservedMemoryType) ||
-        !bridge_firmware_region(map, bytes, stride, record.layout.metadata.address, record.layout.metadata.bytes, EfiLoaderData) ||
-        !bridge_firmware_region(map, bytes, stride, record.image.address, record.image.bytes, EfiLoaderData) ||
-        !bridge_firmware_region(map, bytes, stride, arena, arena_bytes, EfiLoaderData)) return -1;
+    const auto remote = BasebandBridge::remoteRegion(state.wlan);
+    if (!BasebandBridge::reservationsValid(record, map, bytes, stride, state.wlan)) return -1;
     uint32_t length = 0;
     void *p = dt_property(tree, "chosen", "qcom,baseband-handoff", &length);
     if (!p || length != record.wireBytes()) return -1;
-    const char *names[] = {"QcomMPSS", "QcomMBA", "QcomBBMetadata", "QcomBBFirmware", "QcomRMTFS"};
-    const Region ranges[] = {record.layout.modem, record.layout.mba, record.layout.metadata, record.image, {0x88f00000, 0x200000}};
+    const char *names[] = {"QcomMPSS", "QcomMBA", "QcomBBMetadata", "QcomBBFirmware", state.wlan ? "QcomWLANMSA" : "QcomRMTFS"};
+    const Region ranges[] = {record.layout.modem, record.layout.mba, record.layout.metadata, record.image, remote};
     for (unsigned i = 0; i < 5; ++i) {
         auto *range = static_cast<unsigned char *>(dt_property(tree, "memory-map", names[i], &length));
         if (!range || length != 16) { clear(tree); return -1; }
         Baseband::write64(range, ranges[i].address); Baseband::write64(range + 8, ranges[i].bytes);
+    }
+    if (state.wlan) {
+        auto *msa = static_cast<unsigned char *>(dt_property(tree, "chosen", "qcom,wlan-msa", &length));
+        if (!msa || length != 16) { clear(tree); return -1; }
+        Baseband::write64(msa, remote.address); Baseband::write64(msa + 8, remote.bytes);
     }
     if (record.encode(p, record.wireBytes()) != Result::OK) { clear(tree); return -1; }
     return 0;

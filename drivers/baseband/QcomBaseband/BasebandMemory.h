@@ -48,7 +48,10 @@ struct MemoryHandoff {
         const Region regions[] = {layout.modem, layout.mba, layout.metadata, image, arena};
         for (unsigned i = 0; i < 5; ++i) {
             const auto &r = regions[i];
-            if (!r.valid() || r.address < 0x80000000 || (r.address & 0x3fff) || (r.bytes & 0x3fff) ||
+            // The CPU bootstrap arena can occupy sagit's lower DDR bank.
+            // Only the modem regions and its staging image use the upper window.
+            const uint64_t minimum = i == 4 ? 0x40000000 : 0x80000000;
+            if (!r.valid() || r.address < minimum || (r.address & 0x3fff) || (r.bytes & 0x3fff) ||
                 (i != 4 && !range(r.address, r.bytes, UINT64_C(1) << 32)) ||
                 overlaps(r.address, r.bytes, 0x86000000, 0x200000)) return false;
             for (unsigned j = 0; j < i; ++j)
