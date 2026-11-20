@@ -33,9 +33,16 @@ void writeProperty(mach_port_t service, const char *name) {
     } else if (type == CFBooleanGetTypeID()) {
         printf("  %s=%s\n", name, CFBooleanGetValue(static_cast<CFBooleanRef>(value)) ? "true" : "false");
     } else if (type == CFNumberGetTypeID()) {
-        int64_t number = 0;
-        if (CFNumberGetValue(static_cast<CFNumberRef>(value), kCFNumberSInt64Type, &number))
-            printf("  %s=%lld (0x%llx)\n", name, (long long)number, (unsigned long long)number);
+        auto number = static_cast<CFNumberRef>(value);
+        if (!strcmp(name, "WLANWMIHwMinTxPower") || !strcmp(name, "WLANWMIHwMaxTxPower")) {
+            int32_t power = 0;
+            if (CFNumberGetValue(number, kCFNumberSInt32Type, &power))
+                printf("  %s=%d\n", name, int(power));
+        } else {
+            int64_t scalar = 0;
+            if (CFNumberGetValue(number, kCFNumberSInt64Type, &scalar))
+                printf("  %s=%lld (0x%llx)\n", name, (long long)scalar, (unsigned long long)scalar);
+        }
     }
     CFRelease(value);
 }
@@ -64,7 +71,12 @@ bool diagnostics() {
         "WLANStartStage", "WLANStartResult", "WLANReleaseStage", "WLANReleaseResult", "WLANReleaseStep",
         "WLANFirmwareStep", "WLANModemOpenStatus", "WLANQMIServicePort", "WLANLastQMIRequest", "WLANLastQMIError",
         "WLANMapperStatus", "WLANMapperFailureStage", "WLANMapperFailureStatus",
-        "WLANMapperFailureRegister", "WLANMapperFailureExpected", "WLANMapperFailureObserved"};
+        "WLANMapperFailureRegister", "WLANMapperFailureExpected", "WLANMapperFailureObserved",
+        "WLANRadioBootStage", "WLANRadioFailureStage", "WLANRadioError", "WLANWMIServiceReady",
+        "WLANWMIReady", "WLANWMIReadyStatus", "WLANWMIRegDomain", "WLANWMIRegDomainExt",
+        "WLANWMIHwMinTxPower", "WLANWMIHwMaxTxPower", "WLANWMIScanState", "WLANWMIScanID",
+        "WLANWMIScanEvents", "WLANWMIScanReason", "WLANWMIScanBeaconCount",
+        "WLANWMIScanProbeResponseCount", "WLANWMIScanBSSCount"};
     const char *const baseband[] = {"BasebandState", "BasebandHardwareReady", "BasebandBootStep",
         "BasebandBootResult", "BasebandBootFailure", "BasebandBootCleanupResult",
         "BasebandRuntimeResult", "BasebandRuntimeFailure", "BasebandMissingRequirements",

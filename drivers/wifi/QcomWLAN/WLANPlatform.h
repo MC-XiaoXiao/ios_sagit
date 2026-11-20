@@ -33,6 +33,7 @@ class WLANPlatformBackend {
     WLAN::Result acquireResource(WLAN::Resource,uint64_t);
     WLAN::Result releaseResource(WLAN::Resource,uint64_t);
     void publishMapperState();
+    void publishRadioDiagnostics(const WLAN::Radio *);
     WLAN::Result join(const WLAN::RadioAssociationRequest &);
     static WLAN::Result isolate(void *,uint64_t);
     static bool accessible(void *);

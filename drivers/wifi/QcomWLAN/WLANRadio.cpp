@@ -88,12 +88,23 @@ Result Radio::configureReadIndices() {
     return Result::Success;
 }
 Result Radio::fail(Result result) {
+    failureStage = boot;
     boot = Boot::Fault;
     failure = result;
     supplicant.reset();
     if (scanning == RadioScanState::Starting || scanning == RadioScanState::Running)
         scanning = RadioScanState::Failed;
     return result;
+}
+const char *Radio::bootStageName(Boot stage) {
+    static constexpr const char *names[] = {
+        "off", "target-ready", "connect-htt", "wait-htt", "connect-wmi", "wait-wmi", "finish-htc",
+        "wmi-service-ready", "wmi-init", "wmi-ready", "query-htt", "wait-htt-version",
+        "allocate-htt", "configure-htt-bank", "configure-htt-rx", "configure-htt-aggregation",
+        "create-station", "load-channels", "verify-channels", "wait-channel-echo", "ready", "fault"
+    };
+    static_assert(sizeof(names) / sizeof(names[0]) == unsigned(Boot::Fault) + 1);
+    return names[unsigned(stage)];
 }
 Result Radio::send(unsigned index,Endpoint &ep,uint32_t id,Span payload) {
     auto &pipe = pipes[index];
@@ -786,7 +797,10 @@ Result Radio::receiveJoin(uint32_t id,Span fixed,Span frameBytes) {
 }
 Result Radio::receiveWMI(uint32_t id,Span packet) {
     if (id == WMIServiceReady && boot == Boot::ServiceReady) {
+        diagnostics.serviceReadyReceived = true;
+        ++diagnostics.revision;
         if (!serviceReady(packet,service)) return Result::Unsupported;
+        serviceReadyValid = true;
         const auto result = allocateHostMemory();
         if (result != Result::Success) return result;
         boot = Boot::InitWMI;
@@ -808,6 +822,11 @@ Result Radio::receiveWMI(uint32_t id,Span packet) {
     TLVReader tlvs(packet);
     Span item, fixed{}, frameBytes{};
     unsigned tag;
+    const bool receivingReady = id == WMIReady && boot == Boot::UnifiedReady;
+    if (receivingReady && !diagnostics.readyReceived) {
+        diagnostics.readyReceived = true;
+        ++diagnostics.revision;
+    }
     while (tlvs.next(tag,item)) {
         if (tag == ArrayBytes) frameBytes = item;
         if (tag == fixedTag) fixed = item;
@@ -817,8 +836,11 @@ Result Radio::receiveWMI(uint32_t id,Span packet) {
         boot = Boot::Ready;
     } else if (id == WMIServiceAvailable && fixed.size >= 12 && read32(fixed.data) == 128) {
         service.wideAddress = (read32(fixed.data + 8) & (1u << 19)) != 0;
-    } else if (id == WMIReady && boot == Boot::UnifiedReady) {
-        if (fixed.size < 36 || read32(fixed.data + 32) || !unicast(fixed.data + 24)) return Result::Fault;
+    } else if (receivingReady) {
+        if (fixed.size < 36) return Result::Fault;
+        diagnostics.readyStatus = read32(fixed.data + 32);
+        diagnostics.readyStatusValid = true;
+        if (diagnostics.readyStatus || !unicast(fixed.data + 24)) return Result::Fault;
         copy(mac,fixed.data + 24,sizeof(mac));
         loadChannelFrequencies();
         if (!channelCount) return Result::Unsupported;
@@ -827,8 +849,14 @@ Result Radio::receiveWMI(uint32_t id,Span packet) {
         if (id == WMIScanEvent && fixed.size >= 24 && read32(fixed.data + 12) == ScanRequestor &&
             read32(fixed.data + 16) == scanID && !read32(fixed.data + 20)) {
             const auto type = read32(fixed.data), reason = read32(fixed.data + 4);
+            const auto events = diagnostics.scanEvents | (type & (ScanStarted | ScanTerminalEvents));
+            if (events != diagnostics.scanEvents) {
+                diagnostics.scanEvents = events;
+                ++diagnostics.revision;
+            }
             if (!scanAbort && (type & ScanStarted)) scanning = RadioScanState::Running;
-            if (type & (ScanComplete | ScanDequeued | ScanStartFailed)) {
+            if (type & ScanTerminalEvents) {
+                diagnostics.scanReason = reason;
                 scanning = !scanAbort && (type & ScanComplete) && !reason ? RadioScanState::Complete : RadioScanState::Failed;
                 scanAbort = false;
             }
@@ -946,6 +974,8 @@ void Radio::recordBSS(Span header,Span payload) {
     if (!selectedFrequency) return;
     RadioBSS bss{};
     if (!parseBeacon({payload.data,bytes},frequency,int8_t(int(snr) - 95),bss)) return;
+    if (payload.data[0] == BeaconSubtype) ++diagnostics.beaconCount;
+    else ++diagnostics.probeResponseCount;
     if (scanRequest.ssidLength && (scanRequest.ssidLength != bss.ssidLength ||
         !same(scanRequest.ssid,bss.ssid,bss.ssidLength))) return;
     for (unsigned i = 0; i < bssCount; ++i) {
@@ -975,6 +1005,8 @@ Result Radio::scan(const RadioScanRequest &request,uint64_t nowMS) {
     scanID = 0xa000 | ((scanID + 1) & 0xfff);
     const auto result = sendWMI(WMIStartScan,startScan(command,sizeof(command),scanRequest,scanID));
     if (result != Result::Success) return result;
+    diagnostics.scanID = scanID;
+    diagnostics.scanEvents = diagnostics.scanReason = diagnostics.beaconCount = diagnostics.probeResponseCount = 0;
     bssCount = 0;
     scanning = RadioScanState::Starting;
     scanDeadline = nowMS + ScanTimeoutMS + 1000;
@@ -1073,10 +1105,13 @@ Result Radio::stop(uint64_t epoch) {
     }
     generation = bootDeadline = scanDeadline = 0;
     boot = Boot::Off;
+    failureStage = Boot::Off;
     failure = Result::Success;
     control = {256}; htt = {}; wmi = {};
     creditLimit = credits = creditSize = scanID = chunkCount = channelCount = bssCount = 0;
     service = {};
+    serviceReadyValid = false;
+    diagnostics = {};
     scanning = RadioScanState::Idle;
     scanAbort = false;
     join = Join::Idle;

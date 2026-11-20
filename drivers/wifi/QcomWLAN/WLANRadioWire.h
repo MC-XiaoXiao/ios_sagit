@@ -64,6 +64,8 @@ constexpr unsigned PeerKickoutTag = 0x2b, EchoResponseTag = 0x36;
 constexpr uint32_t ABI[] = {0x01000000, 53, 0x5f414351, 0x00004c4d, 0, 0};
 constexpr uint32_t ScanRequestor = 0xa001;
 constexpr unsigned ScanStarted = 1, ScanComplete = 2, ScanDequeued = 16, ScanPreempted = 32, ScanStartFailed = 64;
+constexpr unsigned ScanTerminalEvents = ScanComplete | ScanDequeued | ScanStartFailed;
+constexpr uint8_t BeaconSubtype = 0x80, ProbeResponseSubtype = 0x50;
 constexpr unsigned ScanTimeoutMS = 20000, MaxMemoryChunks = 32;
 constexpr unsigned VdevCount = 4, PeerCount = 33, MSDUCount = 1056;
 
@@ -154,9 +156,14 @@ public:
 
 struct MemoryRequest { uint32_t id = 0, unitSize = 0, units = 0; };
 struct MemoryChunk { uint32_t id = 0, bytes = 0; uint64_t address = 0; };
+struct RegulatoryCapabilities {
+    uint32_t eepromDomain = 0, eepromDomainExt = 0;
+    int32_t minTxPower = 0, maxTxPower = 0;
+};
 struct ServiceReady {
     unsigned channelLimit = 0, count = 0;
     uint32_t bands = 0, low2G = 0, high2G = 0, low5G = 0, high5G = 0;
+    RegulatoryCapabilities capabilities{};
     bool reorder = false, wideAddress = false;
     MemoryRequest requests[MaxMemoryChunks]{};
 };
@@ -178,6 +185,9 @@ inline bool serviceReady(Span packet,ServiceReady &out) {
     for (unsigned i = 0; i < sizeof(ABI) / sizeof(ABI[0]); ++i)
         if (i != 1 && read32(fixed.data + 4 + 4 * i) != ABI[i]) return false;
     out.bands = read32(fixed.data + 28);
+    // hal_reg_capabilities EEPROM fields and wmi_tlv_svc_rdy_ev power fields.
+    out.capabilities = {read32(regulatory.data),read32(regulatory.data + 4),
+        int32_t(read32(fixed.data + 52)),int32_t(read32(fixed.data + 56))};
     out.low2G = read32(regulatory.data + 20); out.high2G = read32(regulatory.data + 24);
     out.low5G = read32(regulatory.data + 28); out.high5G = read32(regulatory.data + 32);
     out.channelLimit = read32(fixed.data + 76);
@@ -278,7 +288,7 @@ inline size_t startScan(uint8_t *data,size_t capacity,const RadioScanRequest &re
 inline bool parseBeacon(Span frame,uint16_t frequency,int8_t rssi,RadioBSS &out) {
     if (frame.size < 36 || frame.size - 36 > sizeof(out.ies)) return false;
     const auto subtype = read16(frame.data) & 0x00ff;
-    if ((subtype != 0x80 && subtype != 0x50) || !unicast(frame.data + 16) || !frequency) return false;
+    if ((subtype != BeaconSubtype && subtype != ProbeResponseSubtype) || !unicast(frame.data + 16) || !frequency) return false;
     bool sawSSID = false;
     for (size_t i = 36; i < frame.size;) {
         if (frame.size - i < 2) return false;

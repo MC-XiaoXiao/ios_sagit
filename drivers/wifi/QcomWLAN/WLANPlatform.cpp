@@ -157,6 +157,43 @@ void WLANPlatformBackend::publishMapperState() {
     }
 }
 
+void WLANPlatformBackend::publishRadioDiagnostics(const WLAN::Radio *observed) {
+    using namespace WLAN;
+    const auto publishNumber = [this](const char *key,bool present,uint32_t value) {
+        if (present) owner->setProperty(key,value,32);
+        else owner->removeProperty(key);
+    };
+    const auto *failedAt = observed ? observed->failureStageName() : nullptr;
+    owner->setProperty("WLANRadioBootStage",observed ? observed->bootStageName() : "off");
+    if (failedAt) owner->setProperty("WLANRadioFailureStage",failedAt);
+    else owner->removeProperty("WLANRadioFailureStage");
+    publishNumber("WLANRadioError",failedAt != nullptr,observed ? uint32_t(observed->bootError()) : 0);
+
+    const Radio::WMIDiagnostics empty{};
+    const auto &wmi = observed ? observed->wmiDiagnostics() : empty;
+    const auto *caps = observed ? observed->regulatoryCapabilities() : nullptr;
+    owner->setProperty("WLANWMIServiceReady",wmi.serviceReadyReceived);
+    owner->setProperty("WLANWMIReady",wmi.readyReceived);
+    publishNumber("WLANWMIReadyStatus",wmi.readyStatusValid,wmi.readyStatus);
+    publishNumber("WLANWMIRegDomain",caps != nullptr,caps ? caps->eepromDomain : 0);
+    publishNumber("WLANWMIRegDomainExt",caps != nullptr,caps ? caps->eepromDomainExt : 0);
+    // OSNumber preserves the signed firmware words as 32-bit values.
+    publishNumber("WLANWMIHwMinTxPower",caps != nullptr,caps ? uint32_t(caps->minTxPower) : 0);
+    publishNumber("WLANWMIHwMaxTxPower",caps != nullptr,caps ? uint32_t(caps->maxTxPower) : 0);
+
+    static constexpr const char *scanNames[] = {"idle", "starting", "running", "complete", "failed"};
+    static_assert(sizeof(scanNames) / sizeof(scanNames[0]) == unsigned(RadioScanState::Failed) + 1);
+    const auto scan = observed ? observed->scanState() : RadioScanState::Idle;
+    const bool finished = scan == RadioScanState::Complete || scan == RadioScanState::Failed;
+    owner->setProperty("WLANWMIScanState",scanNames[unsigned(scan)]);
+    publishNumber("WLANWMIScanID",wmi.scanID != 0,wmi.scanID);
+    publishNumber("WLANWMIScanEvents",wmi.scanID != 0,wmi.scanEvents);
+    publishNumber("WLANWMIScanReason",(wmi.scanEvents & RadioWire::ScanTerminalEvents) != 0,wmi.scanReason);
+    publishNumber("WLANWMIScanBeaconCount",finished,wmi.beaconCount);
+    publishNumber("WLANWMIScanProbeResponseCount",finished,wmi.probeResponseCount);
+    publishNumber("WLANWMIScanBSSCount",finished,observed ? observed->resultCount() : 0);
+}
+
 Result WLANPlatformBackend::acquire(WLAN::Resource resource,uint64_t epoch) {
     if (resource == WLAN::Power) {
         owner->removeProperty("WLANReleaseStage");
@@ -187,6 +224,7 @@ Result WLANPlatformBackend::acquireResource(WLAN::Resource resource,uint64_t epo
         return dma ? dma->prepare() : Result::NotReady;
     }
     case Firmware: {
+        publishRadioDiagnostics(nullptr);
         owner->removeProperty("WLANLastQMIRequest");
         owner->removeProperty("WLANLastQMIError");
         owner->removeProperty("WLANModemOpenStatus");
@@ -207,7 +245,9 @@ Result WLANPlatformBackend::acquireResource(WLAN::Resource resource,uint64_t epo
         const auto result = firmware->enable();
         if (result != Result::Success) return result;
         access = true; radioStarted = true;
-        return radio->start(epoch);
+        const auto started = radio->start(epoch);
+        publishRadioDiagnostics(radio);
+        return started;
     }
     }
     return Result::Invalid;
@@ -323,7 +363,12 @@ Result WLANPlatformBackend::poll(uint64_t epoch) {
             return Result::Fault;
         }
     }
+    const auto boot = radio->bootStage();
+    const auto scan = radio->scanState();
+    const auto revision = radio->wmiDiagnostics().revision;
     const auto result = radio->poll(epoch,now);
+    if (boot != radio->bootStage() || scan != radio->scanState() || revision != radio->wmiDiagnostics().revision)
+        publishRadioDiagnostics(radio);
     if (result != Result::Success && result != Result::Busy && result != Result::NotReady)
         isolate(this,epoch);
     return result;
@@ -376,7 +421,10 @@ Result WLANPlatformBackend::request(uint32_t selector,const void *input,void *ou
         memcpy(scan.frequencies,request.frequencies,request.channelCount * sizeof(request.frequencies[0]));
         memcpy(scan.ssid,request.ssid,request.ssidLength);
         const auto result = radio->scan(scan,nowMS());
-        if (result == Result::Success) static_cast<ScanToken *>(output)->generation = ++scanGeneration;
+        if (result == Result::Success) {
+            static_cast<ScanToken *>(output)->generation = ++scanGeneration;
+            publishRadioDiagnostics(radio);
+        }
         return result;
     }
     case GetScanStatus: {

@@ -8,6 +8,15 @@ namespace WLAN {
 // The owning work loop serializes all calls. MMIO and the WLAN IOMapper
 // remain available through stop and destroy.
 class Radio {
+public:
+    struct WMIDiagnostics {
+        uint32_t revision = 0;
+        bool serviceReadyReceived = false, readyReceived = false, readyStatusValid = false;
+        uint32_t readyStatus = 0;
+        uint32_t scanID = 0, scanEvents = 0, scanReason = 0;
+        uint32_t beaconCount = 0, probeResponseCount = 0;
+    };
+private:
     using Buffer = DMABuffer<IOMemoryAPI>;
     using Span = RadioWire::Span;
     enum class Boot : uint8_t {
@@ -31,8 +40,11 @@ class Radio {
     uint32_t scanID = 0;
     uint8_t mac[6]{};
     Boot boot = Boot::Off;
+    Boot failureStage = Boot::Off;
     Result failure = Result::Success;
     RadioWire::ServiceReady service{};
+    bool serviceReadyValid = false;
+    WMIDiagnostics diagnostics{};
     RadioWire::MemoryChunk chunks[RadioWire::MaxMemoryChunks]{};
     Buffer *hostMemory[RadioWire::MaxMemoryChunks]{};
     unsigned chunkCount = 0;
@@ -100,6 +112,7 @@ class Radio {
     Result receiveWMI(uint32_t,Span);
     Result advanceBoot();
     Result fail(Result);
+    static const char *bootStageName(Boot);
     void loadChannelFrequencies();
     void recordBSS(Span,Span);
     bool hasChannel(uint16_t) const;
@@ -112,6 +125,14 @@ public:
     Result destroy();
     bool ownsHardware() const { return generation != 0; }
     bool ready() const { return boot == Boot::Ready; }
+    Boot bootStage() const { return boot; }
+    const char *bootStageName() const { return bootStageName(boot); }
+    const char *failureStageName() const { return boot == Boot::Fault ? bootStageName(failureStage) : nullptr; }
+    Result bootError() const { return failure; }
+    const WMIDiagnostics &wmiDiagnostics() const { return diagnostics; }
+    const RadioWire::RegulatoryCapabilities *regulatoryCapabilities() const {
+        return serviceReadyValid ? &service.capabilities : nullptr;
+    }
     const uint8_t *macAddress() const { return ready() ? mac : nullptr; }
     Result scan(const RadioScanRequest &,uint64_t nowMS);
     RadioScanState scanState() const { return scanning; }
