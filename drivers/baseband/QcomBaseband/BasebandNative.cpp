@@ -232,6 +232,16 @@ struct NativeController::Context {
             owner->setProperty("BasebandGLINKRxChannel",uint32_t(last->channel),32);
             owner->setProperty("BasebandGLINKRxArgument",last->argument,32);
             owner->setProperty("BasebandGLINKRxWireBytes",last->wireBytes,32);
+            if (last->hasFirstIntent) {
+                owner->setProperty("BasebandGLINKRxIntentBytes",last->firstIntentBytes,32);
+                owner->setProperty("BasebandGLINKRxIntentId",last->firstIntentId,32);
+                if (last->intentValidation)
+                    owner->setProperty("BasebandGLINKIntentValidation",last->intentValidation);
+            } else {
+                owner->removeProperty("BasebandGLINKRxIntentBytes");
+                owner->removeProperty("BasebandGLINKRxIntentId");
+                owner->removeProperty("BasebandGLINKIntentValidation");
+            }
         }
         for (unsigned i = 0; i < GLINK::RXHistoryCount; ++i) {
             const auto *entry = link->recentRX(i);
@@ -239,6 +249,8 @@ struct NativeController::Context {
             char key[32], line[128], extra[40]{};
             snprintf(key,sizeof(key),"BasebandGLINKRx%u",i);
             if (entry->openName[0]) snprintf(extra,sizeof(extra)," name=%s",entry->openName);
+            else if (entry->hasFirstIntent)
+                snprintf(extra,sizeof(extra)," intent=%u/%u",entry->firstIntentBytes,entry->firstIntentId);
             else if (entry->command == GLINK::TXData || entry->command == GLINK::TXDataContinue)
                 snprintf(extra,sizeof(extra)," chunk=%u/%u",entry->chunk,entry->remaining);
             snprintf(line,sizeof(line),"cmd=%u ch=%u arg=0x%x t=%u q=%u n=%u s=%s r=%u c=%u%s",

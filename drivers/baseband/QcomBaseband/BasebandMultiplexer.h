@@ -114,6 +114,14 @@ public:
         return uint32_t(versionSent) | (uint32_t(negotiated) << 1) | (uint32_t(locked) << 2);
     }
     uint32_t negotiatedFeatures() const { return features; }
+    const char *intentValidation(uint16_t remoteChannel) const {
+        for (const auto &instance : instances) {
+            const auto *channel = instance.channel;
+            if (channel && channel->peerReserved() && channel->remoteChannel() == remoteChannel)
+                return channel->intentValidation();
+        }
+        return "no-remote-channel";
+    }
     bool connected(const char *name = "IPCRTR") const {
         const auto i = find(name); const auto *c = i < 0 ? nullptr : current(unsigned(i));
         return !failed && c && c->state() == ChannelState::Ready;

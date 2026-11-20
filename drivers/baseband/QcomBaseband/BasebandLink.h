@@ -27,9 +27,11 @@ struct RXHeader {
     uint16_t command = 0, channel = 0;
     uint32_t argument = 0, tail = 0, available = 0, wireBytes = 0;
     uint32_t chunk = 0, remaining = 0;
-    bool consumed = false;
+    uint32_t firstIntentBytes = 0, firstIntentId = 0;
+    bool consumed = false, hasFirstIntent = false;
     PumpStep step = PumpStep::Idle;
     Result result = Result::NotReady;
+    const char *intentValidation = nullptr;
     char openName[32]{};
 };
 // AP reset/resource admission retires the old producer, but cannot reset its
@@ -212,9 +214,18 @@ public:
             r = receive.peek(0, frameBuffer, available);
             if (r != Result::OK) return fail(r);
             auto *const entry = observeHeader(available);
-            Frame frame{}; r = parse(frameBuffer, available, frame);
+            Frame frame{}; r = parse(frameBuffer, available, frame, MaxSMEMIntentBatch);
             note(PumpStep::RXParse,entry,r);
-            if (entry) entry->wireBytes = uint32_t(frame.wireBytes);
+            if (entry) {
+                entry->wireBytes = uint32_t(frame.wireBytes);
+                // INTENT descriptors are control metadata. Record only the
+                // first size/id pair, and only from a decoded INTENT frame.
+                if (r == Result::OK && frame.command == Intent && frame.payloadBytes >= 8) {
+                    entry->hasFirstIntent = true;
+                    entry->firstIntentBytes = read32(frame.payload);
+                    entry->firstIntentId = read32(frame.payload + 4);
+                }
+            }
             // The wire header reveals its bounded total length. A producer
             // may publish a prefix; it cannot ever fit a frame >= FIFO size.
             if (r == Result::NotReady && available >= 8) {
@@ -232,6 +243,8 @@ public:
             if (r == Result::OK) {
                 r = channels.feed(epoch, frame, now);
                 note(PumpStep::RXDispatch,entry,r);
+                if (entry && entry->hasFirstIntent)
+                    entry->intentValidation = channels.intentValidation(frame.channel);
                 if (r != Result::OK && r != Result::Unsupported && r != Result::Busy && r != Result::NotReady)
                     return fail(r);
                 if (r != Result::Busy && r != Result::NotReady) {

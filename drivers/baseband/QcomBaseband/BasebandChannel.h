@@ -85,6 +85,9 @@ public:
     uint64_t generation() const { return epoch; }
     bool transmitIdle() const { return !outgoingBytes; }
     uint32_t negotiatedFeatures() const { return features; }
+    const char *intentValidation() const {
+        return openAckSent && openAckReceived ? remote.intentValidation() : "await-open-ack";
+    }
     uint16_t remoteChannel() const { return peer; }
     uint16_t localChannel() const { return local; }
     bool peerReserved() const { return peer && !(remoteClosed && remoteCloseAckSent); }
@@ -179,6 +182,7 @@ public:
             result = remote.announce(epoch, frame);
             break;
         case RXDone: case RXDoneReuse:
+            // ID zero is a valid offer. Outgoing length records publication state.
             if (outgoingBytes && frame.argument == sendingID) return fail(Result::Invalid);
             // The downstream MSM8998 SMEM transport can return reusable
             // intents regardless of VERSION features. The native mux uses

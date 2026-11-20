@@ -77,6 +77,7 @@ bool diagnostics() {
         "BasebandGLINKRxFrames", "BasebandGLINKRxBytes", "BasebandGLINKNegotiation", "BasebandGLINKFeatures",
         "BasebandGLINKRxCommand", "BasebandGLINKRxChannel", "BasebandGLINKRxArgument",
         "BasebandGLINKRxWireBytes", "BasebandGLINKTxHead", "BasebandGLINKTxTail",
+        "BasebandGLINKRxIntentBytes", "BasebandGLINKRxIntentId", "BasebandGLINKIntentValidation",
         "BasebandGLINKRx0", "BasebandGLINKRx1", "BasebandGLINKRx2", "BasebandGLINKRx3",
         "BasebandGLINKRx4", "BasebandGLINKRx5",
         "BasebandQ6Step", "BasebandQ6XOStatus", "BasebandPBLStatus", "BasebandMBAStatus",

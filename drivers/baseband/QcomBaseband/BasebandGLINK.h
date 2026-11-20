@@ -4,7 +4,11 @@
 #include <BasebandProtocol.h>
 
 namespace Baseband { namespace GLINK {
-constexpr uint32_t IntentReuse = 1, MaxDatagram = 65536, MaxIntents = 32;
+constexpr uint32_t IntentReuse = 1, MaxDatagram = 65536;
+constexpr uint32_t DefaultIntentBatch = 32, TrackedIntents = 64;
+constexpr uint32_t SMEMFIFOBytes = 16 * 1024;
+// A frame has an 8-byte header. The SMEM FIFO reserves two 8-byte slots.
+constexpr uint32_t MaxSMEMIntentBatch = (SMEMFIFOBytes - 16 - 8) / 8;
 enum Command : uint16_t {
     Version = 0, VersionAck = 1, Open = 2, Close = 3, OpenAck = 4,
     Intent = 5, RXDone = 6, IntentRequest = 7, IntentRequestAck = 8,
@@ -20,7 +24,7 @@ struct Frame {
 };
 // A stream prefix decoder: NotReady consumes nothing and means a partial
 // frame. Unknown commands are rejected because their length is unknowable.
-inline Result parse(const void *buffer, size_t bytes, Frame &out) {
+inline Result parse(const void *buffer, size_t bytes, Frame &out, uint32_t maxIntentBatch = DefaultIntentBatch) {
     out = {};
     if (!buffer) return Result::Invalid;
     if (bytes < 8) return Result::NotReady;
@@ -35,10 +39,10 @@ inline Result parse(const void *buffer, size_t bytes, Frame &out) {
         if (!channel || arg < 2 || arg > 32) return Result::Invalid;
         extra = arg; break;
     case Intent:
-        if (!channel || !arg || arg > MaxIntents) return Result::Invalid;
+        if (!channel || !arg || arg > maxIntentBatch || arg > MaxSMEMIntentBatch) return Result::Invalid;
         extra = size_t(arg) * 8; break;
     case TXData: case TXDataContinue:
-        if (!channel || !arg) return Result::Invalid;
+        if (!channel) return Result::Invalid;
         if (bytes < 16) return Result::NotReady;
         header = 16; chunk = read32(p + 8); remaining = read32(p + 12);
         if (!chunk || chunk > MaxDatagram || remaining > MaxDatagram - chunk)
@@ -68,40 +72,51 @@ inline void header(void *buffer, Command command, uint16_t channel, uint32_t arg
     write32(static_cast<uint8_t *>(buffer) + 4, argument);
 }
 
-struct RemoteIntent { uint32_t id = 0, bytes = 0; bool busy = false; };
+struct RemoteIntent {
+    uint32_t id = 0, capacity = 0;
+    bool occupied = false, busy = false;
+};
 class RemoteIntents {
-    RemoteIntent entries[MaxIntents]{};
+    RemoteIntent entries[TrackedIntents]{};
     uint64_t epoch = 0;
     uint16_t peer = 0;
+    const char *validation = "none";
 public:
+    const char *intentValidation() const { return validation; }
     Result reset(uint64_t generation, uint16_t channel) {
         if (!generation || generation <= epoch || !channel) return Result::Stale;
         for (auto &entry : entries) entry = {};
-        epoch = generation; peer = channel; return Result::OK;
+        epoch = generation; peer = channel; validation = "none"; return Result::OK;
     }
     Result announce(uint64_t generation, const Frame &frame) {
+        validation = "generation";
         if (generation != epoch || !epoch) return Result::Stale;
+        validation = "frame-shape";
         if (frame.command != Intent || frame.channel != peer || !frame.payload ||
-            !frame.argument || frame.argument > MaxIntents ||
+            !frame.argument || frame.argument > MaxSMEMIntentBatch ||
             frame.payloadBytes != size_t(frame.argument) * 8) return Result::Invalid;
         unsigned free = 0;
-        for (const auto &entry : entries) if (!entry.id) ++free;
-        if (frame.argument > free) return Result::NoMemory;
-        // Preflight the entire batch. A malicious duplicate never produces
-        // a partially installed announcement.
+        for (const auto &entry : entries) if (!entry.occupied) ++free;
+        const unsigned accepted = frame.argument < free ? frame.argument : free;
+        // Keep existing offers and in-flight buffers when the table fills.
+        // Validate the batch before installing any of the offers we can retain.
         for (unsigned i = 0; i < frame.argument; ++i) {
             const auto *p = frame.payload + 8 * i;
-            const uint32_t bytes = read32(p), id = read32(p + 4);
-            if (!id || !bytes || bytes > MaxDatagram) return Result::Invalid;
-            for (const auto &entry : entries) if (entry.id == id) return Result::Invalid;
-            for (unsigned j = 0; j < i; ++j)
-                if (read32(frame.payload + 8 * j + 4) == id) return Result::Invalid;
+            const uint32_t capacity = read32(p), id = read32(p + 4);
+            if (!capacity) { validation = "zero-capacity"; return Result::Invalid; }
+            for (const auto &entry : entries) if (entry.occupied && entry.id == id) {
+                validation = "duplicate-id"; return Result::Invalid;
+            }
+            for (unsigned j = 0; j < i && j < accepted; ++j) if (read32(frame.payload + 8 * j + 4) == id) {
+                validation = "duplicate-id"; return Result::Invalid;
+            }
         }
-        for (unsigned i = 0; i < frame.argument; ++i)
-            for (auto &entry : entries) if (!entry.id) {
-                entry = {read32(frame.payload + 8 * i + 4), read32(frame.payload + 8 * i), false};
+        for (unsigned i = 0; i < accepted; ++i)
+            for (auto &entry : entries) if (!entry.occupied) {
+                entry = {read32(frame.payload + 8 * i + 4), read32(frame.payload + 8 * i), true, false};
                 break;
             }
+        validation = accepted == frame.argument ? "accepted" : "table-full";
         return Result::OK;
     }
     Result reserve(uint64_t generation, size_t bytes, uint32_t &id) {
@@ -110,7 +125,7 @@ public:
         if (!bytes || bytes > MaxDatagram) return Result::Invalid;
         RemoteIntent *best = nullptr;
         for (auto &entry : entries)
-            if (entry.id && !entry.busy && entry.bytes >= bytes && (!best || entry.bytes < best->bytes))
+            if (entry.occupied && !entry.busy && entry.capacity >= bytes && (!best || entry.capacity < best->capacity))
                 best = &entry;
         if (!best) return Result::Busy;
         best->busy = true; id = best->id; return Result::OK;
@@ -119,7 +134,7 @@ public:
         if (!epoch || generation != epoch) return Result::Stale;
         if (frame.channel != peer || (frame.command != RXDone && frame.command != RXDoneReuse) ||
             (frame.command == RXDoneReuse && !reuseNegotiated)) return Result::Invalid;
-        for (auto &entry : entries) if (entry.id == frame.argument) {
+        for (auto &entry : entries) if (entry.occupied && entry.id == frame.argument) {
             if (!entry.busy) return Result::Invalid;
             if (frame.command == RXDoneReuse) entry.busy = false;
             else entry = {};
@@ -131,7 +146,7 @@ public:
     // send keeps the intent busy until RX_DONE or a new remote generation.
     Result cancelUnpublished(uint64_t generation, uint32_t id) {
         if (generation != epoch || !epoch) return Result::Stale;
-        for (auto &entry : entries) if (entry.id == id && entry.busy) {
+        for (auto &entry : entries) if (entry.occupied && entry.id == id && entry.busy) {
             entry.busy = false; return Result::OK;
         }
         return Result::Invalid;
