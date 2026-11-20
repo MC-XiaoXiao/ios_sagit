@@ -6,7 +6,8 @@ namespace QcomSMEMProtocol {
 constexpr const char *Function = "QcomSMEMRequest";
 constexpr uint32_t GlobalHost = 0xfffe;
 constexpr uint32_t ModemHost = 1;
-enum ModemItem : uint32_t { ModemToApps = 428, AppsToModem = 435, GLINKDescriptor = 478,
+// MSM8998 SMP2P describes the inbound item first (435) and outbound last (428).
+enum ModemItem : uint32_t { AppsToModem = 428, ModemToApps = 435, GLINKDescriptor = 478,
                             GLINKTransmit = 479, GLINKReceive = 480 };
 constexpr uint64_t Base = 0x86000000, Bytes = 0x200000;
 enum Operation : uint32_t { Lookup, Allocate, Snapshot };

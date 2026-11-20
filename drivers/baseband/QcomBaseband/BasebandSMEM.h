@@ -2,6 +2,7 @@
 // SMEM v11 global heap / v12 private partitions and SMP2P v1, Linux v6.12.
 #pragma once
 #include <BasebandProtocol.h>
+#include <SMEMProtocol.h>
 
 namespace Baseband {
 struct SMEMItem { size_t offset = 0, bytes = 0; bool cached = false; };
@@ -195,7 +196,8 @@ namespace SMP2P {
 constexpr size_t Bytes = 340, EntryBytes = 20, MaxEntries = 16;
 constexpr uint32_t Magic = 0x504d5324, SSRFeature = 1;
 constexpr uint16_t AP = 0, Modem = 1;
-constexpr uint32_t OutboundItem = 435, InboundItem = 428;
+constexpr uint32_t OutboundItem = QcomSMEMProtocol::AppsToModem;
+constexpr uint32_t InboundItem = QcomSMEMProtocol::ModemToApps;
 constexpr uint32_t Fatal = 1, Ready = 2, Handover = 4, StopAck = 8, ShutdownAck = 128;
 struct Observation {
     uint32_t state = 0, rising = 0, falling = 0, outboundFlags = 0;
