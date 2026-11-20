@@ -3,7 +3,7 @@
 #include "BasebandResourceIO.h"
 #include "BasebandSecureIO.h"
 #include "BasebandRegisters.h"
-#include "BasebandQRTR.h"
+#include "BasebandQRTRTrace.h"
 #include "BasebandAdmission.h"
 #include "BasebandRMTFSIO.h"
 #include "BasebandSysmon.h"
@@ -16,6 +16,7 @@
 
 namespace Baseband {
 struct NativeController::Context {
+    static constexpr uint32_t QRTRNode = 1, TFTPPort = 0x3003;
     IOService *owner; IOWorkLoop *loop;
     MemoryHandoff handoff;
     NativeActions actions;
@@ -28,6 +29,9 @@ struct NativeController::Context {
     NativeRMTFSStorage storage;
     TFTP::Files files;
     QRTR::PortAllocator ports;
+    QRTR::ReceiveTrace qrtrTrace;
+    uint64_t nextQRTRReport = 0;
+    bool retainedQRTRPacket = false;
     Admission<Context> admission{*this};
     SMP2P::ReadyGate ready;
     enum Abort : uint32_t { WatchdogAbort = 1, SignalAbort = 2 };
@@ -261,6 +265,43 @@ struct NativeController::Context {
             owner->setProperty(key,line);
         }
     }
+    void reportQRTR() {
+        if (!qrtrTrace.dirty) return;
+        qrtrTrace.dirty = false;
+        nextQRTRReport = registers.raw.nowUS() + 1000000;
+        owner->setProperty("BasebandQRTRRxControl", qrtrTrace.control, 64);
+        owner->setProperty("BasebandQRTRRxData", qrtrTrace.data, 64);
+        owner->setProperty("BasebandQRTRRxHello", qrtrTrace.hello, 64);
+        owner->setProperty("BasebandQRTRRxNewServer", qrtrTrace.newServer, 64);
+        owner->setProperty("BasebandPDMapperReadRequests", qrtrTrace.pdReads, 64);
+        owner->setProperty("BasebandTFTPRequests", qrtrTrace.tftpRequests, 64);
+        owner->setProperty("BasebandTFTPReady", qrtrTrace.tftpReady);
+        auto reportHeader = [&](const char *key, const QRTR::PacketHeader &header) {
+            char detail[20]{};
+            if (header.qmiID != UINT32_MAX) snprintf(detail, sizeof(detail), " qmi=0x%x", header.qmiID);
+            char line[160];
+            snprintf(line, sizeof(line), "v=%u t=%u src=%u:0x%x dst=%u:0x%x bytes=%u confirm=%u r=%u%s",
+                header.version, header.type, header.sourceNode, header.sourcePort, header.destinationNode,
+                header.destinationPort, header.bytes, unsigned(header.confirm), unsigned(header.result), detail);
+            owner->setProperty(key, line);
+        };
+        if (qrtrTrace.first.type) reportHeader("BasebandQRTRFirst", qrtrTrace.first);
+        if (qrtrTrace.firstHello.type) reportHeader("BasebandQRTRFirstHello", qrtrTrace.firstHello);
+        for (unsigned i = 0; i < QRTR::ReceiveTrace::History; ++i) {
+            const auto *header = qrtrTrace.atAge(i);
+            if (!header) break;
+            char key[24];
+            snprintf(key, sizeof(key), "BasebandQRTRRx%u", i);
+            reportHeader(key, *header);
+        }
+        const auto &server = qrtrTrace.lastServer;
+        if (server.used) {
+            char line[80];
+            snprintf(line, sizeof(line), "service=0x%x instance=0x%x node=%u port=0x%x",
+                server.service, server.instance, server.node, server.port);
+            owner->setProperty("BasebandQRTRLastServer", line);
+        }
+    }
     void reportPeer() {
         constexpr uint32_t knownState = SMP2P::Ready | SMP2P::Fatal | SMP2P::Handover |
             SMP2P::StopAck | SMP2P::ShutdownAck;
@@ -271,6 +312,7 @@ struct NativeController::Context {
         owner->setProperty("BasebandGLINKStage",transportStage);
         owner->setProperty("BasebandGLINKResult",uint32_t(transportResult),32);
         reportGLINK();
+        reportQRTR();
     }
     void reportCrashReason() {
         if (!signalsBound || reportedCrashReason || (!(signalState & SMP2P::Fatal) &&
@@ -435,6 +477,7 @@ struct NativeController::Context {
         owner->setProperty("BasebandSysmonQMIError", uint32_t(sysmon ? sysmon->qmiError() : 0), 32);
     }
     Result quiesceAndReset() {
+        if (!stoppedByFault) reportQRTR();
         signals.disable();
         const auto r = resources.quiesceAndReset(registers.coreMayRun);
         if (r != Result::OK) return pin();
@@ -443,22 +486,45 @@ struct NativeController::Context {
     Result release() {
         return admission.release();
     }
-    Result feedQRTR(const void *data,size_t bytes,uint64_t now,QRTR::Event &event) {
+    Result dispatchQRTR(const QRTR::Packet &packet,const void *data,size_t bytes,uint64_t now,QRTR::Event &event) {
         const uint64_t epoch = handoff.epoch;
-        QRTR::Packet packet;
-        auto r = QRTR::parse(data,bytes,packet);
-        if (r != Result::OK) return r;
         if (QRTR::legacyResume(packet))
             return QRTR::feedLegacyResume(*router,packet,epoch,data,bytes,now,event,locator,rmtfs,tftp);
         if (locator) {
             if (locator->owns(packet)) return locator->feed(epoch,data,bytes,now);
             if (packet.type != QRTR::Data && packet.type != QRTR::ResumeTX) {
-                r = locator->feed(epoch,data,bytes,now);
+                const auto r = locator->feed(epoch,data,bytes,now);
                 if (r != Result::OK && r != Result::NotReady && r != Result::Unsupported) return r;
             }
         }
         return rmtfs ? QRTR::feedServices(*router,*rmtfs,*tftp,epoch,data,bytes,now,event) :
             QRTR::feedService(*router,*tftp,epoch,data,bytes,now,event);
+    }
+    Result feedQRTR(const uint8_t *data,size_t bytes,uint64_t now,QRTR::Event &event) {
+        QRTR::Packet packet;
+        const auto parsed = QRTR::parse(data,bytes,packet);
+        if (parsed != Result::OK) return parsed;
+        uint32_t qmiID = UINT32_MAX;
+        bool pdRead = false, tftpRequest = false;
+        if (!retainedQRTRPacket && packet.type == QRTR::Data) {
+            const bool locatorPacket = locator && locator->owns(packet);
+            if (locatorPacket || (rmtfs && rmtfs->owns(packet))) {
+                QMI::Message message;
+                if (QMI::parse(packet.payload, packet.bytes, message, true) == Result::OK) {
+                    qmiID = message.id;
+                    pdRead = locatorPacket && message.type == QMI::Request && message.id == PDMapper::GetDomainList;
+                }
+            } else if (packet.destinationPort == TFTPPort && tftp->owns(packet) && packet.bytes >= 2) {
+                const auto op = TFTP::be16(packet.payload);
+                tftpRequest = op == TFTP::RRQ || op == TFTP::WRQ;
+            }
+        }
+        const auto result = dispatchQRTR(packet,data,bytes,now,event);
+        if (event.type == QRTR::EventType::Response || event.type == QRTR::EventType::Indication)
+            qmiID = event.message.id;
+        qrtrTrace.received(packet,data,result,retainedQRTRPacket,QRTRNode,qmiID,pdRead,tftpRequest);
+        retainedQRTRPacket = result == Result::Busy;
+        return result;
     }
     Result progressLocator(uint64_t now) {
         if (!locator) return Result::OK;
@@ -490,18 +556,18 @@ struct NativeController::Context {
             if (r != Result::OK) return admit(r);
             transportStage = "router-start";
             router = new QRTR::Router<Link>(*link, &ports); if (!router) return Result::NoMemory;
-            r = router->start(handoff.epoch, 1, now); if (r != Result::OK) return r;
+            r = router->start(handoff.epoch, QRTRNode, now); if (r != Result::OK) return r;
             if (rmtfsEnabled) {
                 rmtfs = new RMTFS::ServiceEndpoint<Link, NativeRMTFSStorage>(*link, storage);
                 if (!rmtfs) return Result::NoMemory;
-                r = rmtfs->start(handoff.epoch, 1, 0x3001, now); if (r != Result::OK) return r;
+                r = rmtfs->start(handoff.epoch, QRTRNode, 0x3001, now); if (r != Result::OK) return r;
             }
             tftp = new TFTP::Server<Link>(*link, files, &ports); if (!tftp) return Result::NoMemory;
-            r = tftp->start(handoff.epoch, 1, 0x3003, now); if (r != Result::OK) return r;
+            r = tftp->start(handoff.epoch, QRTRNode, TFTPPort, now); if (r != Result::OK) return r;
             if (owner->getProvider()->getProperty("qcom,wlan-only")) {
                 locator = new PDMapper::Server<Link>(*link);
                 if (!locator) return Result::NoMemory;
-                r = locator->start(handoff.epoch,1,now);
+                r = locator->start(handoff.epoch,QRTRNode,now);
                 if (r != Result::OK) return r;
             }
             sysmon = new Sysmon::Client<Link>(*link, *router); if (!sysmon) return Result::NoMemory;
@@ -509,6 +575,7 @@ struct NativeController::Context {
             ssr = new SSR::Client<Link>(*link); if (!ssr) return Result::NoMemory;
             r = ssr->start(handoff.epoch, now); if (r != Result::OK) return r;
             linkStarted = true;
+            qrtrTrace.dirty = true;
         }
         for (unsigned batch = 0; batch < 4; ++batch) {
             if (__atomic_load_n(&abort, __ATOMIC_ACQUIRE)) return Result::IO;
@@ -534,6 +601,7 @@ struct NativeController::Context {
             if ((batch & 1) && (r = progressLocator(now)) != Result::OK) return r;
             r = rmtfs ? QRTR::progressServices(*router, *rmtfs, *tftp, serviceCursor, handoff.epoch, now, event) :
                 QRTR::progressService(*router, *tftp, handoff.epoch, now, event);
+            qrtrTrace.publishedTFTP(tftp->published());
             if (r != Result::OK && r != Result::Busy && r != Result::NotReady) return r;
             sysmon->onEvent(handoff.epoch, event);
             onWLANEvent(event);
@@ -555,11 +623,12 @@ struct NativeController::Context {
         const auto r = sample();
         if (r != Result::OK && r != Result::NotReady && r != Result::Busy) return r;
         if (!ready.ready()) return Result::Stale;
-        transportResult = pumpTransport(registers.raw.nowUS());
+        const auto now = registers.raw.nowUS();
+        transportResult = pumpTransport(now);
         if (!reportedTransport && link && link->connected()) {
             reportedTransport = true;
             reportPeer();
-        }
+        } else if (now >= nextQRTRReport) reportQRTR();
         return transportResult;
     }
 };
