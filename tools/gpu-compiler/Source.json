@@ -384,7 +384,7 @@
     "max_anisotropy": 16,
     "anisotropy_encoding": "Mesa fd5 floor-power-of-two cap; ANISO filter only when linear filtering is selected",
     "normalized_and_pixel_coordinates": true,
-    "pixel_coordinates_restrictions": "edge modes, no mip filter, anisotropy one",
+    "pixel_coordinates_restrictions": "Each axis uses clamp-to-edge or clamp-to-zero. Min and mag filters match, mip filtering is disabled, and anisotropy is one.",
     "border_colors": [
       "transparent-black",
       "opaque-black",
@@ -866,14 +866,15 @@
       "2D",
       "2DArray",
       "Cube",
-      "CubeArray"
+      "CubeArray",
+      "3D (direct NIR)"
     ],
     "read_forms": [
       "legacy without sampler or planar offset",
       "current with get_read_sampler and zero planar offset"
     ],
-    "coordinates": "32-bit integer coord/face/element/mip; float32 sample directions and gradients",
-    "texel": "float4, direct or {float4,i8} with unavailable residency byte",
+    "coordinates": "Integer read/write coordinates, cube face, array slice and mip are 32 bits or 16 bits with the .i16 qualifier. Narrow indices are zero-extended for bounds checks. Sampling uses float32 coordinates and gradients.",
+    "texel": "Read/write float4, half4 or uint4. Reads accept a direct texel or a {texel,i8} aggregate with an unavailable residency byte.",
     "operations": [
       "read",
       "compute-only write",
@@ -905,7 +906,7 @@
       "argument-buffer handles",
       "dynamic sample offsets or nonzero read-planar offsets",
       "dynamic/nonzero per-call min-LOD",
-      "16-bit coordinates/texels",
+      "16-bit integer texel results",
       "sparse residency results",
       "graphics image writes"
     ],
