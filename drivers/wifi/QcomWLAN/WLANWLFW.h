@@ -187,12 +187,16 @@ public:
         // Board data is pinned to the exact chip/board IDs before transmission.
         for (uint32_t offset = 0, segment = 0; offset < configuration.boardBytes; ++segment) {
             const uint32_t count = configuration.boardBytes - offset > 6144 ? 6144 : configuration.boardBytes - offset;
+            const bool end = offset + count == configuration.boardBytes;
             TLVWriter download(request,sizeof(request));
             download.scalar(1,1,1); download.scalar(0x10,0,4);
             download.scalar(0x11,configuration.boardBytes,4); download.scalar(0x12,segment,4);
             download.array(0x13,configuration.board + offset,count,2,count);
-            download.scalar(0x14,offset + count == configuration.boardBytes,1);
-            result = exchange(QMI::BoardDownload,download,response);
+            download.scalar(0x14,end,1);
+            // MSM8998 can report a CRC failure at EOF and still use the BDF.
+            // Require an accepted prefix and the actual FirmwareReady indication.
+            const uint16_t crcError = end && segment ? QMI::ErrorMalformedMessage : 0;
+            result = exchange(QMI::BoardDownload,download,response,crcError);
             if (result != Result::Success) return fault(result);
             offset += count;
         }
