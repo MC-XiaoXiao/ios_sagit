@@ -588,45 +588,107 @@ inline std::string airFloatName(bool half,unsigned lanes) {
 inline std::string airFloatSuffix(bool half,unsigned lanes) {
     return (lanes==1?std::string():"v"+std::to_string(lanes))+(half?"f16":"f32");
 }
-inline unsigned airIntegerMath(const std::string &name,unsigned lanes,std::string &operation) {
-    if(lanes<1 || lanes>4)return 0;
-    auto suffix=(lanes==1?std::string():"v"+std::to_string(lanes))+"i32";
+inline std::string airHalfWordBitcast(const std::string &value,unsigned lanes,bool toHalf) {
+    std::string result=(toHalf?airFloatType(true,lanes):airIntegerType(lanes))+"(";
+    for(unsigned i=0;i<lanes;++i) {
+        auto word="("+value+")"+(lanes==1?std::string():std::string(".")+"xyzw"[i]);
+        if(i)result+=",";
+        result+=toHalf?"unpackFloat2x16("+word+").x":"(packFloat2x16(f16vec2("+word+", 0.0)) & 65535u)";
+    }
+    return result+")";
+}
+inline unsigned airIntegerMath(const std::string &name,unsigned bits,unsigned lanes,std::string &operation) {
+    if((bits!=8 && bits!=16 && bits!=32) || lanes<1 || lanes>4)return 0;
+    auto suffix=(lanes==1?std::string():"v"+std::to_string(lanes))+"i"+std::to_string(bits);
     for(const char *op:{"min","max"})for(const char *sign:{"s","u"}) {
         if(name==std::string("air.")+op+"."+sign+"."+suffix || name==std::string("llvm.")+sign+op+"."+suffix) {
             operation=std::string(sign)+op;return 2;
         }
     }
-    if(name=="air.reverse_bits."+suffix || name=="llvm.bitreverse."+suffix) {
+    if(bits==32 && (name=="air.reverse_bits."+suffix || name=="llvm.bitreverse."+suffix)) {
         operation="reverse";return 1;
     }
     return 0;
 }
-inline std::string airIntegerMathExpression(const std::string &op,const std::vector<std::string> &args,unsigned lanes) {
+inline std::string airIntegerMathExpression(const std::string &op,const std::vector<std::string> &args,unsigned bits,unsigned lanes) {
     if(op=="reverse")return "bitfieldReverse("+args[0]+")";
-    auto input=airIntegerType(lanes,op[0]=='s'),output=airIntegerType(lanes);
-    return output+"("+op.substr(1)+"("+input+"("+args[0]+"),"+input+"("+args[1]+")))";
+    auto input=[&](const std::string &x) {
+        return op[0]=='s'?airSignedInteger(x,bits,lanes):airIntegerMask(x,bits,lanes);
+    };
+    return airIntegerType(lanes)+"("+op.substr(1)+"("+input(args[0])+","+input(args[1])+"))";
 }
 // Additional math observed in iOS18 QuartzCore AIR. Both LLVM readers check
 // exact signatures before using this shared expression builder.
 inline unsigned airExtraMath(const std::string &name,const std::string &suffix,std::string &operation) {
-    if(suffix.size()>=3 && suffix.substr(suffix.size()-3)=="f32" && name=="llvm.copysign."+suffix) {
+    if(name=="llvm.copysign."+suffix) {
         operation="copysign";return 2;
     }
+    if(name=="llvm.minnum."+suffix || name=="llvm.maxnum."+suffix) {
+        operation=name.rfind("llvm.minnum.",0)==0?"fmin2":"fmax2";return 2;
+    }
+    if(name=="air.fast_pow."+suffix && suffix.size()>=3 && suffix.compare(suffix.size()-3,3,"f32")==0) {
+        operation="fast_pow";return 2;
+    }
     static constexpr struct {const char *name;unsigned count;} operations[]={
-        {"exp",1},{"log",1},{"atan2",2},{"powr",2},{"fmin3",3},{"fmax3",3},{"sign",1}};
+        {"exp",1},{"log",1},{"atan2",2},{"powr",2},{"fmin3",3},{"fmax3",3},{"sign",1},
+        {"round",1},{"rint",1},{"tanh",1}};
     for(const auto &item:operations)
         if(name==std::string("air.")+item.name+"."+suffix || name==std::string("air.fast_")+item.name+"."+suffix) {
             operation=item.name;return item.count;
         }
     return 0;
 }
-inline std::string airExtraMathExpression(const std::string &op,const std::vector<std::string> &args,bool half,unsigned lanes,bool fast) {
+inline std::string airExtraMathExpression(const std::string &op,const std::vector<std::string> &args,bool half,unsigned lanes,
+        bool fast,std::string &header,std::set<std::string> &helpers) {
     // Transcendentals use the existing f32 hardware path and round once at
     // a half result. Min/max retain half operands and nested Metal ordering.
-    const bool extrema=op=="fmin3" || op=="fmax3";
+    const bool extrema=op=="fmin3" || op=="fmax3" || op=="fmin2" || op=="fmax2";
     auto arg=[&](unsigned i){return half && !extrema?airFloatType(false,lanes)+"("+args[i]+")":args[i];};
+    // These helpers operate on single lanes so scalar and vector overloads have
+    // identical rounding and preserve signed zero. Emit only the ones in use.
+    if(op=="round" || op=="tanh" || (op=="copysign" && half)) {
+        const bool bitCopy=op=="copysign";
+        const std::string function=bitCopy?"_q_copysign_half":"_q_"+op;
+        if(helpers.insert(function).second) {
+            if(bitCopy)header+=R"(float16_t _q_copysign_half(float16_t x, float16_t y) {
+    uint xy = packFloat2x16(f16vec2(x, y));
+    return unpackFloat2x16((xy & 32767u) | ((xy >> 16) & 32768u)).x;
+}
+)";
+            else if(op=="round")header+=R"(float _q_round(float x) {
+    float a = abs(x), whole = floor(a);
+    float mag = whole + float(a - whole >= 0.5);
+    return uintBitsToFloat(floatBitsToUint(mag) | (floatBitsToUint(x) & 2147483648u));
+}
+)";
+            else header+=R"(float _q_tanh(float x) {
+    float a = abs(x), mag;
+    if (a <= 1.0) {
+        float z = a*a;
+        float num = 135135.0 + z*(17325.0 + z*(378.0 + z));
+        float den = 135135.0 + z*(62370.0 + z*(3150.0 + 28.0*z));
+        mag = a*(num/den);
+    } else {
+        float e = exp2(-2.8853900817779268*a);
+        mag = (1.0-e)/(1.0+e);
+    }
+    return uintBitsToFloat(floatBitsToUint(mag) | (floatBitsToUint(x) & 2147483648u));
+}
+)";
+        }
+        std::string result=airFloatType(half,lanes)+"(";
+        for(unsigned i=0;i<lanes;++i) {
+            auto component=lanes==1?std::string():std::string(".")+"xyzw"[i];
+            auto x="("+args[0]+")"+component;
+            auto operands=bitCopy?x+",("+args[1]+")"+component:"float("+x+")";
+            result+=(i?",":"")+function+"("+operands+")";
+        }
+        return result+")";
+    }
     std::string value;
-    if(op=="sign") {
+    if(op=="rint") {
+        value="uintBitsToFloat(floatBitsToUint(roundEven(abs("+arg(0)+"))) | (floatBitsToUint("+arg(0)+") & 2147483648u))";
+    } else if(op=="sign") {
         // Metal sign preserves both zeros and returns +0 for NaN.
         value=airFloatType(false,lanes)+"(";
         for(unsigned i=0;i<lanes;++i) {
@@ -639,12 +701,15 @@ inline std::string airExtraMathExpression(const std::string &op,const std::vecto
         value="uintBitsToFloat((floatBitsToUint("+arg(0)+") & 2147483647u) | (floatBitsToUint("+arg(1)+") & 2147483648u))";
     } else if(extrema) {
         auto combine=[&](const std::string &a,const std::string &b) {
-            auto result=std::string(op=="fmin3"?"min(":"max(")+a+","+b+")";
+            auto result=std::string(op.compare(0,4,"fmin")==0?"min(":"max(")+a+","+b+")";
             // Unlike GLSL min/max, Metal returns the numeric operand if
             // exactly one is NaN. Fast AIR permits the existing no-NaN path.
             return fast?result:"mix(mix("+result+","+a+",isnan("+b+")),"+b+",isnan("+a+"))";
         };
-        value=combine(arg(0),combine(arg(1),arg(2)));
+        value=combine(arg(0),args.size()==2?arg(1):combine(arg(1),arg(2)));
+    } else if(op=="fast_pow") {
+        // Metal's fast float pow is specified as exp2(y * log2(x)).
+        value="exp2("+arg(1)+"*log2("+arg(0)+"))";
     } else {
         auto function=op=="atan2"?"atan":op=="powr"?"pow":op.c_str();
         value=std::string(function)+"("+arg(0)+(args.size()==2?","+arg(1):"")+")";

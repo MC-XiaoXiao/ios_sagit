@@ -155,7 +155,7 @@ class Lower {
   std::string globals;
   std::map<const Value *,AIRValue> storage;
   std::set<const Value *> resolving;
-  std::set<std::string> atomicHelpers;
+  std::set<std::string> emittedHelpers;
   bool haveSystem = false, haveInstance = false;
   std::vector<QGPUVarying> varyings;
   std::set<unsigned> attributeSlots;
@@ -358,6 +358,8 @@ class Lower {
     }
     if (lanes(from) != lanes(to))
       fail("bitcast cannot change vector shape");
+    if ((half(from) && scalar(to)->isIntegerTy(16)) || (half(to) && scalar(from)->isIntegerTy(16)))
+      return GPU::Compiler::airHalfWordBitcast(x,lanes(to),half(to));
     if (scalar(from)->isFloatTy() && scalar(to)->isIntegerTy(32))
       return "floatBitsToUint(" + x + ")";
     if (scalar(to)->isFloatTy() && scalar(from)->isIntegerTy(32))
@@ -425,12 +427,12 @@ class Lower {
     std::string word=dynamic?"_q_dynamic_word("+std::to_string(b.dynamicSlot)+"u,"+p.text+",0u)":(b.sharedWords?"_q_shared_word(":"_q_word(")+p.text+",0u)";
     if (sign && (op=="min" || op=="max")) {
       std::string function=(dynamic?std::string("_qdynamic"):(b.sharedWords?"_qshared":"_qbuffer")+std::to_string(b.slot))+"_s"+op;
-      if (atomicHelpers.insert(function).second) declarations+=GPU::Compiler::signedAtomicHelper(function,array,op);
+      if (emittedHelpers.insert(function).second) declarations+=GPU::Compiler::signedAtomicHelper(function,array,op);
       return function+"("+word+",uint("+value+"))";
     }
     if (dynamic) {
       auto function="_qdynamic_atomic_"+op;
-      if (atomicHelpers.insert(function).second) declarations+=GPU::Compiler::dynamicAtomicHelper(function,op);
+      if (emittedHelpers.insert(function).second) declarations+=GPU::Compiler::dynamicAtomicHelper(function,op);
       return function+"("+word+",uint("+value+"),uint("+compare+"))";
     }
     return GPU::Compiler::atomicExpression(op,array+"["+word+"]",value,compare);
@@ -721,15 +723,17 @@ class Lower {
       assign(i,"sin("+expr(i.getArgOperand(0))+")");return;
     }
     std::string integerMath;
-    auto integerCount=GPU::Compiler::airIntegerMath(name.str(),lanes(i.getType()),integerMath);
+    auto *intType=dyn_cast<IntegerType>(scalar(i.getType()));
+    unsigned intBits=intType?intType->getBitWidth():0;
+    auto integerCount=GPU::Compiler::airIntegerMath(name.str(),intBits,lanes(i.getType()),integerMath);
     if(integerCount) {
-      if(i.arg_size()!=integerCount || !scalar(i.getType())->isIntegerTy(32))fail("invalid integer math signature");
+      if(i.arg_size()!=integerCount)fail("invalid integer math signature");
       std::vector<std::string> args;
       for(auto &argument:i.args()) {
         if(argument->getType()!=i.getType())fail("integer math types disagree");
         args.push_back(expr(argument));
       }
-      assign(i,GPU::Compiler::airIntegerMathExpression(integerMath,args,lanes(i.getType())));return;
+      assign(i,GPU::Compiler::airIntegerMathExpression(integerMath,args,intBits,lanes(i.getType())));return;
     }
     std::string extraMath;
     auto extraCount=GPU::Compiler::airExtraMath(name.str(),GPU::Compiler::airFloatSuffix(half(i.getType()),lanes(i.getType())),extraMath);
@@ -742,7 +746,7 @@ class Lower {
       }
       const bool noNaNs=name.starts_with("air.fast_") || (f.hasFnAttribute("no-nans-fp-math") &&
           f.getFnAttribute("no-nans-fp-math").getValueAsString()=="true");
-      assign(i,GPU::Compiler::airExtraMathExpression(extraMath,args,half(i.getType()),lanes(i.getType()),noNaNs));return;
+      assign(i,GPU::Compiler::airExtraMathExpression(extraMath,args,half(i.getType()),lanes(i.getType()),noNaNs,declarations,emittedHelpers));return;
     }
     std::string fn;
     unsigned count = 1;
@@ -816,6 +820,17 @@ class Lower {
   }
   void instruction(Instruction &i) {
     if (isa<AllocaInst>(&i)) { get(&i);return; }
+    if (auto *freeze = dyn_cast<FreezeInst>(&i)) {
+      auto *t = i.getType();
+      auto *element = scalar(t);
+      if (lanes(t) > 4 || !(floating(t) || element->isIntegerTy(1) || element->isIntegerTy(8) ||
+                             element->isIntegerTy(16) || element->isIntegerTy(32)))
+        fail("freeze requires a supported numeric scalar or vector");
+      // Numeric undef/poison constants already materialize as zero. Capture
+      // the result once so every use of this freeze observes the same value.
+      assign(i, expr(freeze->getOperand(0)));
+      return;
+    }
     if (auto *rmw=dyn_cast<AtomicRMWInst>(&i)) {
       if (!i.getType()->isIntegerTy(32) || rmw->getOrdering()!=AtomicOrdering::Monotonic) fail("only relaxed int32 atomicrmw is supported");
       const std::map<AtomicRMWInst::BinOp,std::pair<std::string,bool>> ops={

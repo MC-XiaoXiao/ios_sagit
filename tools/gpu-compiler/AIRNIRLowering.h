@@ -2026,17 +2026,26 @@ void Direct::call(LLVMValueRef i) {
     if (n.rfind("air.", 0) != 0 && n.rfind("llvm.", 0) != 0)
         fail("NIR uninlined function " + n);
     std::string integerMath;
-    unsigned integerCount = airIntegerMath(n, lanes(t), integerMath);
+    const unsigned intBits = LLVMGetTypeKind(scalar(t)) == LLVMIntegerTypeKind ? LLVMGetIntTypeWidth(scalar(t)) : 0;
+    unsigned integerCount = airIntegerMath(n, intBits, lanes(t), integerMath);
     if (integerCount) {
-        if (count != integerCount || !integer(scalar(t), 32))fail("NIR integer math signature");
+        if (count != integerCount)fail("NIR integer math signature");
         for (unsigned j = 0; j < count; ++j)
             if (LLVMTypeOf(LLVMGetOperand(i, j)) != t)fail("NIR integer math operand");
         auto a = arg(i, 0);
-        auto d = count == 2 ? arg(i, 1) : nullptr;
-        set(i, integerMath == "reverse" ? nir_bitfield_reverse(&b, a)
-               : integerMath == "smin" ? nir_imin(&b, a, d)
+        if (integerMath == "reverse") {
+            set(i, nir_bitfield_reverse(&b, a));
+            return;
+        }
+        auto widen = [&](nir_def *value) {
+            return integerMath[0]=='s' ? nir_i2i32(&b, value) : nir_u2u32(&b, value);
+        };
+        a = widen(a);
+        auto d = widen(arg(i, 1));
+        auto result = integerMath == "smin" ? nir_imin(&b, a, d)
                : integerMath == "smax" ? nir_imax(&b, a, d)
-               : integerMath == "umin" ? nir_umin(&b, a, d) : nir_umax(&b, a, d));
+               : integerMath == "umin" ? nir_umin(&b, a, d) : nir_umax(&b, a, d);
+        set(i, nir_u2uN(&b, result, intBits));
         return;
     }
     std::string extra;
@@ -2055,19 +2064,46 @@ void Direct::call(LLVMValueRef i) {
                 nir_bcsel(&b, nir_flt(&b, x, zero), nir_imm_floatN_t(&b, -1.0, bits(t)),
                     nir_bcsel(&b, nir_flt(&b, zero, x), nir_imm_floatN_t(&b, 1.0, bits(t)), zero)));
         } else if (extra == "copysign") {
-            result = nir_ior(&b, nir_iand_imm(&b, x, 0x7fffffff), nir_iand_imm(&b, arg(i, 1), 0x80000000));
-        } else if (extra == "fmin3" || extra == "fmax3") {
+            uint32_t signBit = 1u << (bits(t) - 1);
+            result = nir_ior(&b, nir_iand_imm(&b, x, signBit-1), nir_iand_imm(&b, arg(i, 1), signBit));
+        } else if (extra == "fmin3" || extra == "fmax3" || extra == "fmin2" || extra == "fmax2") {
             auto extrema = [&](nir_def *a, nir_def *d) {
-                auto value = extra == "fmin3" ? nir_fmin(&b, a, d) : nir_fmax(&b, a, d);
+                auto value = extra.compare(0,4,"fmin")==0 ? nir_fmin(&b, a, d) : nir_fmax(&b, a, d);
                 return nir_bcsel(&b, nir_fneu(&b, a, a), d, nir_bcsel(&b, nir_fneu(&b, d, d), a, value));
             };
-            result = extrema(x, extrema(arg(i, 1), arg(i, 2)));
+            result = extrema(x, count==2 ? arg(i, 1) : extrema(arg(i, 1), arg(i, 2)));
         } else {
             x = nir_f2f32(&b, x);
-            if (extra == "exp")
+            if (extra == "tanh" || extra == "round" || extra == "rint") {
+                auto a = nir_fabs(&b, x);
+                nir_def *mag;
+                if (extra == "tanh") {
+                    // The [7/6] Pade approximant on [0,1] avoids subtracting
+                    // two almost equal exponentials. The tail saturates at 1.
+                    auto z = nir_fmul(&b, a, a);
+                    auto step = [&](float c, nir_def *inner) {
+                        return nir_fadd_imm(&b, nir_fmul(&b, z, inner), c);
+                    };
+                    auto num = step(135135, step(17325, nir_fadd_imm(&b, z, 378)));
+                    auto den = step(135135, step(62370, step(3150, nir_imm_float(&b, 28))));
+                    auto nearZero = nir_fmul(&b, a, nir_fdiv(&b, num, den));
+                    auto e = nir_fexp2(&b, nir_fmul_imm(&b, a, -2.8853900817779268));
+                    auto tail = nir_fdiv(&b, nir_fsub(&b, nir_imm_float(&b, 1), e), nir_fadd_imm(&b, e, 1));
+                    mag = nir_bcsel(&b, nir_fge(&b, nir_imm_float(&b, 1), a), nearZero, tail);
+                } else if (extra == "round") {
+                    auto whole = nir_ffloor(&b, a);
+                    auto up = nir_fge_imm(&b, nir_fsub(&b, a, whole), 0.5);
+                    mag = nir_fadd(&b, whole, nir_b2f32(&b, up));
+                } else {
+                    mag = nir_fround_even(&b, a);
+                }
+                result = nir_ior(&b, mag, nir_iand_imm(&b, x, 0x80000000));
+            } else if (extra == "exp")
                 result = nir_fexp2(&b, nir_fmul_imm(&b, x, 1.4426950408889634));
             else if (extra == "log")
                 result = nir_fmul_imm(&b, nir_flog2(&b, x), 0.6931471805599453);
+            else if (extra == "fast_pow")
+                result = nir_fexp2(&b, nir_fmul(&b, arg(i, 1), nir_flog2(&b, x)));
             else if (extra == "powr")
                 result = nir_fpow(&b, x, nir_f2f32(&b, arg(i, 1)));
             else if (extra == "atan2")
@@ -2145,6 +2181,14 @@ void Direct::instruction(LLVMValueRef i) {
     auto t = LLVMTypeOf(i);
     if (op == LLVMPHI || branch(i) || op == LLVMSwitch)
         return;
+    if (op == LLVMFreeze) {
+        auto element = scalar(t);
+        if (lanes(t) > 4 || !(floating(t) || integer(element, 1) || integer(element, 8) ||
+                              integer(element, 16) || integer(element, 32)))
+            fail("NIR freeze requires a supported numeric scalar or vector");
+        set(i, arg(i, 0));
+        return;
+    }
     if (op == LLVMAtomicRMW) {
         if (!integer(t, 32) || LLVMGetOrdering(i) != LLVMAtomicOrderingMonotonic)
             fail("NIR atomicrmw requires relaxed int32");

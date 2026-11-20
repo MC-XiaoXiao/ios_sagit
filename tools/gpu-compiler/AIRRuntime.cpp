@@ -111,7 +111,7 @@ class Lower {
     std::string globals;
     std::map<LLVMValueRef,Value> storage;
     std::set<LLVMValueRef> resolving;
-    std::set<std::string> atomicHelpers;
+    std::set<std::string> emittedHelpers;
     bool system=false,instance=false;
     std::vector<std::string> outputTargets;
     std::string varying(LLVMValueRef metadata,LLVMTypeRef t,bool output) {
@@ -283,6 +283,8 @@ class Lower {
             auto result=airHalfBitcast(s,lanes(from),true);if(!result.empty())return result;
         }
         if (lanes(from)!=lanes(to)) fail("bitcast changes vector shape");
+        if ((half(from) && integer(scalar(to),16)) || (half(to) && integer(scalar(from),16)))
+            return airHalfWordBitcast(s,lanes(to),half(to));
         if (LLVMGetTypeKind(scalar(from))==LLVMFloatTypeKind && integer(scalar(to),32)) return "floatBitsToUint("+s+")";
         if (LLVMGetTypeKind(scalar(to))==LLVMFloatTypeKind && integer(scalar(from),32)) return "uintBitsToFloat("+s+")";
         fail("unsupported bitcast");
@@ -340,12 +342,12 @@ class Lower {
         std::string word=dynamic?"_q_dynamic_word("+std::to_string(b.dynamicSlot)+"u,"+p.text+",0u)":(b.sharedWords?"_q_shared_word(":"_q_word(")+p.text+",0u)";
         if (sign && (op=="min" || op=="max")) {
             std::string function=(dynamic?std::string("_qdynamic"):(b.sharedWords?"_qshared":"_qbuffer")+std::to_string(b.slot))+"_s"+op;
-            if (atomicHelpers.insert(function).second) header+=signedAtomicHelper(function,array,op);
+            if (emittedHelpers.insert(function).second) header+=signedAtomicHelper(function,array,op);
             return function+"("+word+",uint("+value+"))";
         }
         if (dynamic) {
             auto function="_qdynamic_atomic_"+op;
-            if (atomicHelpers.insert(function).second) header+=dynamicAtomicHelper(function,op);
+            if (emittedHelpers.insert(function).second) header+=dynamicAtomicHelper(function,op);
             return function+"("+word+",uint("+value+"),uint("+compare+"))";
         }
         return atomicExpression(op,array+"["+word+"]",value,compare);
@@ -569,15 +571,17 @@ class Lower {
             auto target=memory(output,t,true);body+=target.first+" = cos("+expr(input)+");\n";
             assign(i,"sin("+expr(input)+")");return;
         }
-        std::string integerMath;auto integerCount=airIntegerMath(n,lanes(LLVMTypeOf(i)),integerMath);
+        auto intType=scalar(LLVMTypeOf(i));
+        unsigned intBits=LLVMGetTypeKind(intType)==LLVMIntegerTypeKind?LLVMGetIntTypeWidth(intType):0;
+        std::string integerMath;auto integerCount=airIntegerMath(n,intBits,lanes(LLVMTypeOf(i)),integerMath);
         if(integerCount) {
-            if(count!=integerCount || !integer(scalar(LLVMTypeOf(i)),32))fail("invalid integer math signature");
+            if(count!=integerCount)fail("invalid integer math signature");
             std::vector<std::string> args;
             for(unsigned index=0;index<count;++index) {
                 if(LLVMTypeOf(LLVMGetOperand(i,index))!=LLVMTypeOf(i))fail("integer math types disagree");
                 args.push_back(expr(LLVMGetOperand(i,index)));
             }
-            assign(i,airIntegerMathExpression(integerMath,args,lanes(LLVMTypeOf(i))));return;
+            assign(i,airIntegerMathExpression(integerMath,args,intBits,lanes(LLVMTypeOf(i))));return;
         }
         std::string extraMath;auto resultType=LLVMTypeOf(i);
         auto extraCount=airExtraMath(n,airFloatSuffix(half(resultType),lanes(resultType)),extraMath);
@@ -592,7 +596,7 @@ class Lower {
             auto attribute=LLVMGetStringAttributeAtIndex(f,LLVMAttributeFunctionIndex,"no-nans-fp-math",sizeof("no-nans-fp-math")-1);
             unsigned length=0;auto value=attribute?LLVMGetStringAttributeValue(attribute,&length):nullptr;
             const bool noNaNs=n.rfind("air.fast_",0)==0 || (value && std::string(value,length)=="true");
-            assign(i,airExtraMathExpression(extraMath,args,half(resultType),lanes(resultType),noNaNs));return;
+            assign(i,airExtraMathExpression(extraMath,args,half(resultType),lanes(resultType),noNaNs,header,emittedHelpers));return;
         }
         std::string math;unsigned argc=1;
         if(n=="air.saturate."+airFloatSuffix(half(LLVMTypeOf(i)),lanes(LLVMTypeOf(i))) ||
@@ -623,6 +627,14 @@ class Lower {
         auto op=LLVMGetInstructionOpcode(i);auto t=LLVMTypeOf(i);
         auto arg=[&](unsigned n) { return LLVMGetOperand(i,n); };
         if (op==LLVMAlloca) { get(i);return; }
+        if (op==LLVMFreeze) {
+            auto element=scalar(t);
+            if (lanes(t)>4 || !(floating(t) || integer(element,1) || integer(element,8) ||
+                                 integer(element,16) || integer(element,32)))
+                fail("freeze requires a supported numeric scalar or vector");
+            assign(i,expr(arg(0)));
+            return;
+        }
         if (op==LLVMAtomicRMW) {
             if (!integer(t,32) || LLVMGetOrdering(i)!=LLVMAtomicOrderingMonotonic) fail("only relaxed int32 atomicrmw is supported");
             const std::map<LLVMAtomicRMWBinOp,std::pair<std::string,bool>> ops={
