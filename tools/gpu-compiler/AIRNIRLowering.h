@@ -223,6 +223,8 @@ class Direct {
             nir_iadd(&b, nir_umul_high(&b, c(a, 0), u(stride)), nir_imul_imm(&b, c(a, 1), stride)));
     }
     NV get(LLVMValueRef v) {
+        if (!v)
+            fail("NIR missing LLVM value");
         if (values.count(v) && values.at(v).kind != NV::Unavailable)
             return values.at(v);
         auto t = LLVMTypeOf(v);
@@ -421,7 +423,12 @@ class Direct {
         LLVMDisposeMessage(printed);
         fail("NIR unsupported value: " + error);
     }
-    nir_def *arg(LLVMValueRef i, unsigned n) { return read(get(LLVMGetOperand(i, n))); }
+    nir_def *arg(LLVMValueRef i, unsigned n) {
+        auto value=i && n<unsigned(LLVMGetNumOperands(i))?LLVMGetOperand(i,n):nullptr;
+        if (!value)
+            fail("NIR missing operand " + std::to_string(n) + " in " + AIRSpecialization::describe(i));
+        return read(get(value));
+    }
     void gep(LLVMValueRef i) {
         NV p = pointerOffset(get(LLVMGetOperand(i, 0)));
         if (p.kind != NV::Pointer)
@@ -2276,7 +2283,7 @@ void Direct::call(LLVMValueRef i) {
 void Direct::instruction(LLVMValueRef i) {
     auto op = LLVMGetInstructionOpcode(i);
     auto t = LLVMTypeOf(i);
-    if (op == LLVMPHI || branch(i) || op == LLVMSwitch)
+    if (op == LLVMPHI || branch(i) || op == LLVMSwitch || op == LLVMUnreachable)
         return;
     if (op == LLVMFreeze) {
         auto element = scalar(t);
@@ -2471,6 +2478,12 @@ void Direct::instruction(LLVMValueRef i) {
     if (op == LLVMZExt || op == LLVMSExt || op == LLVMTrunc || op == LLVMUIToFP || op == LLVMSIToFP ||
         op == LLVMFPToUI || op == LLVMFPToSI || op == LLVMFPTrunc || op == LLVMFPExt || op == LLVMBitCast) {
         auto from = LLVMTypeOf(LLVMGetOperand(i, 0));
+        if (op == LLVMBitCast && LLVMGetTypeKind(t) != LLVMPointerTypeKind) {
+            if (!matrixType(t) && (lanes(from) > 4 || lanes(t) > 4))
+                fail("NIR LLVM bitcast requires at most four vector lanes");
+            if (bits(from) < 8 || bits(t) < 8)
+                fail("NIR LLVM bitcast requires byte-aligned components");
+        }
         auto v = get(LLVMGetOperand(i, 0));
         if (op == LLVMBitCast) {
             if(v.kind==NV::Matrix && (lanes(from)!=lanes(t) || bits(from)!=bits(t)))fail("NIR matrix bitcast changes element ownership");
@@ -2841,7 +2854,7 @@ void Direct::flow() {
                 instruction(i);
             auto term = LLVMGetBasicBlockTerminator(blocks[at]);
             auto op = LLVMGetInstructionOpcode(term);
-            if (op == LLVMRet)
+            if (op == LLVMRet || op == LLVMUnreachable)
                 nir_jump(&b, nir_jump_return);
             else if (branch(term)) {
                 if (LLVMGetNumSuccessors(term) == 1)
@@ -2968,7 +2981,7 @@ void Direct::flow() {
                 instruction(i);
             auto term = LLVMGetBasicBlockTerminator(blocks[at]);
             auto op = LLVMGetInstructionOpcode(term);
-            if (op == LLVMRet) {
+            if (op == LLVMRet || op == LLVMUnreachable) {
                 if (!activeLoops.empty())
                     nir_jump(&b, nir_jump_return);
                 return;
