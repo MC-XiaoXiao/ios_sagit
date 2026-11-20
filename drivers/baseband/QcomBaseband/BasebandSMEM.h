@@ -201,11 +201,18 @@ constexpr uint32_t InboundItem = QcomSMEMProtocol::ModemToApps;
 constexpr uint32_t Fatal = 1, Ready = 2, Handover = 4, StopAck = 8, ShutdownAck = 128;
 struct Observation {
     uint32_t state = 0, rising = 0, falling = 0, outboundFlags = 0;
+    uint32_t ipaState = 0;
     bool restart = false, negotiatedSSR = false;
+    bool ipaValid = false, ipaPresent = false;
 };
 class Monitor {
     uint32_t previous = 0;
     bool initialized = false, restartDone = false;
+    static bool matches(const uint8_t *entry, const char (&name)[16]) {
+        for (unsigned i = 0; i < 16; ++i)
+            if (entry[i] != uint8_t(name[i])) return false;
+        return true;
+    }
 public:
     void reset() { previous = 0; initialized = false; restartDone = false; }
     Result sample(const void *buffer, size_t bytes, Observation &out) {
@@ -222,17 +229,22 @@ public:
         bool found = false;
         uint32_t current = 0;
         const char expected[16] = "slave-kernel";
+        const char ipa[16] = "ipa";
+        unsigned ipaEntries = 0;
         for (unsigned i = 0; i < count; ++i) {
             const auto *e = p + 20 + EntryBytes * i;
-            bool equal = true;
-            for (unsigned j = 0; j < 16; ++j)
-                if (e[j] != uint8_t(expected[j])) equal = false;
-            if (equal) {
+            if (matches(e, expected)) {
                 if (found) return Result::Invalid;
                 found = true; current = read32(e + 16);
+            } else if (matches(e, ipa)) {
+                ++ipaEntries;
+                out.ipaState = read32(e + 16);
             }
         }
         if (!found) return Result::NotReady;
+        out.ipaValid = ipaEntries <= 1;
+        out.ipaPresent = ipaEntries == 1;
+        if (!out.ipaPresent) out.ipaState = 0;
         const bool done = (read32(p + 16) & 1) != 0, ssr = features & SSRFeature;
         out.restart = initialized && ssr && done != restartDone;
         out.negotiatedSSR = ssr;

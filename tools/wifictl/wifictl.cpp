@@ -100,6 +100,7 @@ bool diagnostics() {
         "BasebandSignalStep", "BasebandFailedSMEMItem", "BasebandFailedSMEMStatus",
         "BasebandReadyReason", "BasebandReadyElapsedMS", "BasebandSMP2PStage", "BasebandSMP2PResult",
         "BasebandSMP2PState", "BasebandGLINKStage", "BasebandGLINKResult", "BasebandWatchdogSeen",
+        "BasebandMSSReadyTimeMS", "BasebandIPAService", "BasebandIPASMP2P",
         "BasebandGLINKPumpStep", "BasebandGLINKRxHead", "BasebandGLINKRxTail", "BasebandGLINKRxAvailable",
         "BasebandGLINKRxFrames", "BasebandGLINKRxBytes", "BasebandGLINKNegotiation", "BasebandGLINKFeatures",
         "BasebandGLINKRxCommand", "BasebandGLINKRxChannel", "BasebandGLINKRxArgument",

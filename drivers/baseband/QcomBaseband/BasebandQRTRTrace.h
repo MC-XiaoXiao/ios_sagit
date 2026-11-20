@@ -18,6 +18,8 @@ struct ReceiveTrace {
     static constexpr unsigned History = 4;
     PacketHeader first{}, firstHello{}, recent[History]{};
     Server lastServer{};
+    Server ipaServer{};
+    uint64_t ipaServerTimeMS = 0;
     uint32_t resumeNode = 0, resumePort = 0;
     uint64_t resumes = 0, acceptedResumes = 0;
     uint64_t control = 0, data = 0, hello = 0, newServer = 0, pdReads = 0, tftpRequests = 0;
@@ -29,7 +31,7 @@ struct ReceiveTrace {
     }
 
     void received(const Packet &packet, const uint8_t *wire, Result result, bool retry,
-                  uint32_t localNode, uint32_t qmiID, bool pdRead, bool tftpRequest) {
+                  uint32_t localNode, uint32_t qmiID, bool pdRead, bool tftpRequest, uint64_t nowMS) {
         const uint64_t count = control + data;
         if (retry) {
             auto &last = recent[(count - 1) % History];
@@ -66,7 +68,13 @@ struct ReceiveTrace {
                     const Server server{read32(packet.payload + 4), read32(packet.payload + 8),
                         read32(packet.payload + 12), read32(packet.payload + 16), true};
                     if (server.service && server.node != localNode && server.node != Broadcast &&
-                        server.port && server.port < Control) lastServer = server;
+                        server.port && server.port < Control) {
+                        lastServer = server;
+                        if (!ipaServer.used && server.service == 0x31 && !server.node && !packet.sourceNode) {
+                            ipaServer = server;
+                            ipaServerTimeMS = nowMS;
+                        }
+                    }
                 }
             }
             pdReads += pdRead;

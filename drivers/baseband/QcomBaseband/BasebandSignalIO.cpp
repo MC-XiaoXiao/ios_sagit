@@ -224,7 +224,6 @@ Result NativeSignals::sample(uint64_t generation, SMP2P::Observation &observatio
     observation = {};
     if (!context || generation != context->epoch) return Result::Stale;
     auto &c = *context;
-    if (!negotiate) c.owner->setProperty("BasebandSignalStep","smp2p-baseline");
     if (!c.inbound.data) {
         c.sampleStage = "lookup";
         const auto r = c.item(QcomSMEMProtocol::ModemToApps, 0, c.inbound);
@@ -242,15 +241,13 @@ Result NativeSignals::sample(uint64_t generation, SMP2P::Observation &observatio
         read16(image + 10) != SMP2P::AP || read16(image + 12) != SMP2P::MaxEntries ||
         read16(image + 14) > SMP2P::MaxEntries) return Result::Invalid;
     const uint32_t features = read32(image + 4) >> 8;
-    if (negotiate) {
-        c.sampleStage = "features";
-        if (c.negotiated && features != c.remoteFeatures) return Result::Stale;
-        if (!c.negotiated) {
-            // Both peers must advertise SSR before the AP acknowledges restarts.
-            if (!c.outbound.store32(4, 1 | ((features & SMP2P::SSRFeature) << 8))) return Result::Quarantined;
-            c.outbound.release(); if (!c.outbound.notify()) return Result::Quarantined;
-            c.remoteFeatures = features; c.negotiated = true;
-        }
+    if (negotiate) c.sampleStage = "features";
+    if (c.negotiated && features != c.remoteFeatures) return Result::Stale;
+    if (negotiate && !c.negotiated) {
+        // Both peers must advertise SSR before the AP acknowledges restarts.
+        if (!c.outbound.store32(4, 1 | ((features & SMP2P::SSRFeature) << 8))) return Result::Quarantined;
+        c.outbound.release(); if (!c.outbound.notify()) return Result::Quarantined;
+        c.remoteFeatures = features; c.negotiated = true;
     }
     c.sampleStage = "peer-entry";
     r = c.monitor.sample(image, sizeof(image), observation);

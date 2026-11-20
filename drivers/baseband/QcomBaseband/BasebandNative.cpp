@@ -39,9 +39,13 @@ struct NativeController::Context {
     QRTR::ReceiveTrace qrtrTrace;
     FactoryWLANMAC factoryWLANMAC;
     uint64_t nextQRTRReport = 0;
-    bool retainedQRTRPacket = false;
+    bool retainedQRTRPacket = false, reportedIPAService = false;
     Admission<Context> admission{*this};
     SMP2P::ReadyGate ready;
+    uint64_t mssReadyTimeMS = 0;
+    uint64_t ipaFirstMS = 0, ipaLastMS = 0, ipaQueryMS = 0, ipaSetupMS = 0, ipaChanges = 0;
+    uint32_t ipaState = 0, ipaSeenBits = 0;
+    bool ipaObserved = false, ipaPresent = false, ipaDirty = false;
     enum Abort : uint32_t { WatchdogAbort = 1, SignalAbort = 2 };
     uint32_t abort = 0;
     bool signalsBound = false, deasserted = false, pinned = false, activationAttempted = false;
@@ -221,6 +225,22 @@ struct NativeController::Context {
         pinned = true; memory.quarantine(); storage.quarantine(); signals.disable();
         owner->setProperty("BasebandNativeQuarantined", true); return Result::Quarantined;
     }
+    void observeIPA(const SMP2P::Observation &observation) {
+        if (!observation.ipaValid || observation.restart || stoppedByFault ||
+            (ipaObserved && ipaPresent == observation.ipaPresent && ipaState == observation.ipaState)) return;
+        const auto nowMS = registers.raw.nowUS() / 1000;
+        if (ipaObserved) ++ipaChanges;
+        else ipaFirstMS = nowMS;
+        ipaObserved = ipaDirty = true;
+        ipaPresent = observation.ipaPresent;
+        ipaState = observation.ipaState;
+        ipaLastMS = nowMS;
+        // The modem's IPA SMP2P entry uses bit 0 for clock query and bit 1 for setup ready.
+        const uint32_t firstBits = ipaState & ~ipaSeenBits;
+        if (firstBits & 1) ipaQueryMS = nowMS;
+        if (firstBits & 2) ipaSetupMS = nowMS;
+        ipaSeenBits |= ipaState;
+    }
     Result sample() {
         SMP2P::Observation observation;
         signalResult = signals.sample(handoff.epoch, observation);
@@ -229,6 +249,8 @@ struct NativeController::Context {
             signalState = observation.state;
             signalResult = deasserted && observation.restart && boot.state() == State::Running ?
                 Result::Stale : ready.observe(observation);
+            if (ready.ready() && !mssReadyTimeMS) mssReadyTimeMS = registers.raw.nowUS() / 1000;
+            if (mssReadyTimeMS) observeIPA(observation);
         }
         return signalResult;
     }
@@ -284,9 +306,24 @@ struct NativeController::Context {
         }
     }
     void reportQRTR() {
+        if (qrtrTrace.dirty || ipaDirty) nextQRTRReport = registers.raw.nowUS() + 1000000;
+        if (ipaDirty) {
+            char line[208];
+            snprintf(line, sizeof(line), "present=%u value=0x%x seen=0x%x changes=%llu firstMS=%llu lastMS=%llu queryMS=%llu setupMS=%llu",
+                unsigned(ipaPresent), ipaState, ipaSeenBits, (unsigned long long)ipaChanges,
+                (unsigned long long)ipaFirstMS, (unsigned long long)ipaLastMS,
+                (unsigned long long)ipaQueryMS, (unsigned long long)ipaSetupMS);
+            ipaDirty = !owner->setProperty("BasebandIPASMP2P", line);
+        }
+        const auto &ipa = qrtrTrace.ipaServer;
+        if (ipa.used && !reportedIPAService) {
+            char line[96];
+            snprintf(line, sizeof(line), "instance=0x%x node=%u port=0x%x firstMS=%llu", ipa.instance,
+                ipa.node, ipa.port, (unsigned long long)qrtrTrace.ipaServerTimeMS);
+            reportedIPAService = owner->setProperty("BasebandIPAService", line);
+        }
         if (!qrtrTrace.dirty) return;
         qrtrTrace.dirty = false;
-        nextQRTRReport = registers.raw.nowUS() + 1000000;
         owner->setProperty("BasebandQRTRRxControl", qrtrTrace.control, 64);
         owner->setProperty("BasebandQRTRRxData", qrtrTrace.data, 64);
         owner->setProperty("BasebandQRTRRxHello", qrtrTrace.hello, 64);
@@ -470,6 +507,7 @@ struct NativeController::Context {
         if (r == Result::OK) {
             signals.captureSupplementalCrashBaseline(handoff.epoch);
             SMP2P::Observation before;
+            owner->setProperty("BasebandSignalStep","smp2p-baseline");
             const auto sampled = signalResult = signals.sample(handoff.epoch, before, false);
             if (sampled == Result::OK || sampled == Result::NotReady) ready.baseline(sampled == Result::OK, before);
             else r = sampled;
@@ -533,6 +571,7 @@ struct NativeController::Context {
             if (ready.ready()) {
                 if (__atomic_load_n(&abort,__ATOMIC_ACQUIRE) & WatchdogAbort)
                     return finish(Result::IO,"watchdog");
+                owner->setProperty("BasebandMSSReadyTimeMS",mssReadyTimeMS,64);
                 return finish(Result::OK,"ready");
             }
             const auto transport = transportResult = pumpTransport(registers.raw.nowUS());
@@ -626,7 +665,7 @@ struct NativeController::Context {
         const auto result = dispatchQRTR(packet,data,bytes,now,event);
         if (event.type == QRTR::EventType::Response || event.type == QRTR::EventType::Indication)
             qmiID = event.message.id;
-        qrtrTrace.received(packet,data,result,retainedQRTRPacket,QRTRNode,qmiID,pdRead,tftpRequest);
+        qrtrTrace.received(packet,data,result,retainedQRTRPacket,QRTRNode,qmiID,pdRead,tftpRequest,now / 1000);
         retainedQRTRPacket = result == Result::Busy;
         return result;
     }
@@ -809,6 +848,10 @@ Result NativeController::start() {
     auto &c = *context;
     c.owner->removeProperty("BasebandBootFailure");
     c.owner->removeProperty("BasebandBootCleanupResult");
+    c.owner->removeProperty("BasebandRuntimeFailureTimeMS");
+    c.owner->removeProperty("BasebandMSSReadyTimeMS");
+    c.owner->removeProperty("BasebandIPAService");
+    c.owner->removeProperty("BasebandIPASMP2P");
     c.reportedCrashReason = false;
     c.owner->removeProperty("BasebandCrashReason");
     c.owner->removeProperty("BasebandCrashReasonResult");
@@ -832,6 +875,11 @@ Result NativeController::poll() {
     const auto r = context->progress();
     if (r == Result::OK || r == Result::Busy || r == Result::NotReady) return r;
     const uint64_t failureTimeMS = context->registers.raw.nowUS() / 1000;
+    if (__atomic_load_n(&context->abort,__ATOMIC_ACQUIRE) & Context::WatchdogAbort) {
+        SMP2P::Observation observation;
+        if (context->signals.sample(context->handoff.epoch, observation, false) == Result::OK)
+            context->observeIPA(observation);
+    }
     context->reportCrashReason();
     context->stoppedByFault = true; context->owner->setProperty("BasebandRuntimeFailure", uint32_t(r), 32);
     context->owner->setProperty("BasebandRuntimeFailureTimeMS", failureTimeMS, 64);
