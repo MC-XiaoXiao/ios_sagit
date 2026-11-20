@@ -194,8 +194,9 @@ void QcomWLAN::pollWork(thread_call_param_t object,thread_call_param_t) {
             self->publishState();
             if (self->fNative) thread_call_enter(self->fNativeWorker);
         } else {
-            if (self->fRadioReady != self->fPlatform.ready()) self->publishState();
-            if (++self->fNativePolls >= 20) {
+            const bool readyChanged = self->fRadioReady != self->fPlatform.ready();
+            if (readyChanged) self->publishState();
+            if (readyChanged || ++self->fNativePolls >= 20) {
                 self->fNativePolls = 0;
                 if (self->fNative || self->fPlatform.nativeMAC()) thread_call_enter(self->fNativeWorker);
             }
@@ -295,14 +296,19 @@ void QcomWLAN::nativeWork(thread_call_param_t object,thread_call_param_t) {
     }
     uint8_t mac[6];
     memcpy(mac,address,sizeof(mac));
+    self->setProperty("WLANNativeAttachStage","attaching");
     IOLockUnlock(self->fLock);
     auto *native = WLANApple80211::publish(self,mac);
-    if (!native) return;
+    if (!native) {
+        self->setProperty("WLANNativeAttachStage","attach-failed");
+        return;
+    }
     IOLockLock(self->fLock);
     if (self->fActive && self->fLifecycle.accepts(epoch) && self->fPlatform.nativeMAC() &&
         !__atomic_load_n(&self->fStopping,__ATOMIC_ACQUIRE)) {
         self->fNative = native;
         self->fNativeEpoch = epoch;
+        self->setProperty("WLANNativeAttachStage","attached");
         self->fPlatform.setReceiveHandler(native,receive);
         IOLockUnlock(self->fLock);
         native->registerService();
