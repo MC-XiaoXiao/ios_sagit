@@ -5,6 +5,9 @@
 namespace QcomSMEMProtocol {
 constexpr const char *Function = "QcomSMEMRequest";
 constexpr uint32_t GlobalHost = 0xfffe;
+constexpr uint32_t ModemHost = 1;
+enum ModemItem : uint32_t { ModemToApps = 428, AppsToModem = 435, GLINKDescriptor = 478,
+                            GLINKTransmit = 479, GLINKReceive = 480 };
 constexpr uint64_t Base = 0x86000000, Bytes = 0x200000;
 enum Operation : uint32_t { Lookup, Allocate, Snapshot };
 // Kernel-only synchronous protocol. Callers retain/open QcomSMEM while using
@@ -18,6 +21,14 @@ struct Request {
     void *buffer = nullptr, *mapping = nullptr;
 };
 constexpr uint32_t Cached = 1, Created = 2;
+inline Request modemItem(ModemItem item, uint32_t bytes = 0) {
+    Request request;
+    request.operation = bytes ? Allocate : Lookup;
+    request.host = ModemHost;
+    request.item = item;
+    request.bytes = bytes;
+    return request;
+}
 inline bool valid(const Request &r) {
     if (r.version != 1 || r.size != sizeof(Request) || r.operation > Snapshot || r.item >= 512 ||
         r.reserved || r.flags || r.offset || r.length || r.mapping ||
@@ -32,11 +43,12 @@ inline bool permitted(const Request &r, bool modem) {
             ((r.host == 2 && r.item >= 478 && r.item <= 480) ||
              ((r.host == 2 || r.host == GlobalHost) && r.item == 429)));
     }
-    if (r.operation == Snapshot) return false;
+    if (r.operation == Snapshot || r.host != ModemHost) return false;
     if (r.operation == Allocate)
-        return (r.host == GlobalHost && r.item == 435 && r.bytes == 340) ||
-            (r.host == 1 && ((r.item == 478 && r.bytes == 32) || (r.item == 479 && r.bytes == 16384)));
-    return (r.host == 1 && r.item >= 478 && r.item <= 480) ||
-        (r.host == GlobalHost && (r.item == 428 || r.item == 435));
+        return (r.item == AppsToModem && r.bytes == 340) ||
+               (r.item == GLINKDescriptor && r.bytes == 32) ||
+               (r.item == GLINKTransmit && r.bytes == 16384);
+    return r.item == ModemToApps || r.item == AppsToModem ||
+           (r.item >= GLINKDescriptor && r.item <= GLINKReceive);
 }
 } // namespace QcomSMEMProtocol

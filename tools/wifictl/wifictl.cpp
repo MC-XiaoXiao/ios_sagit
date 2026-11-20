@@ -68,7 +68,9 @@ bool diagnostics() {
     const char *const baseband[] = {"BasebandState", "BasebandHardwareReady", "BasebandBootStep",
         "BasebandBootResult", "BasebandRuntimeResult", "BasebandMissingRequirements",
         "BasebandFailedClockOperation", "BasebandFailedClockID", "BasebandFailedClockStatus",
-        "BasebandFailedAXIPort", "BasebandNativeQuarantined", "BasebandResourcesQuarantined",
+        "BasebandFailedAXIPort", "BasebandSignalStep", "BasebandFailedSMEMItem", "BasebandFailedSMEMStatus",
+        "BasebandQ6Step", "BasebandQ6XOStatus", "BasebandPBLStatus", "BasebandMBAStatus",
+        "BasebandNativeQuarantined", "BasebandResourcesQuarantined",
         "BasebandPDMapperReady"};
     const char *const interface[] = {"IOInterfaceName", "BSD Name", "IO80211InterfaceRole", "IOInterfaceFlags"};
     const bool haveWLAN = diagnostics("QcomWLAN", wlan);

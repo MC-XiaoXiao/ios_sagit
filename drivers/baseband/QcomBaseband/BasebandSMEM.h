@@ -5,14 +5,107 @@
 
 namespace Baseband {
 struct SMEMItem { size_t offset = 0, bytes = 0; bool cached = false; };
+
+namespace SMEMWire {
+constexpr uint32_t Page = 4096, Items = 512, LegacyTOC = 208, LegacyHeader = LegacyTOC + 16 * Items;
+constexpr uint16_t Global = 0xfffe;
+struct Layout { uint32_t count = 0, free = 0, available = 0; };
+
+inline const uint8_t *entry(const uint8_t *toc, unsigned index) { return toc + 32 + 48 * index; }
+
+inline Result layout(const uint8_t *header, const uint8_t *toc, uint32_t bytes, Layout &out) {
+    out = {};
+    const auto version = read32(header + 92) >> 16;
+    if ((version != 11 && version != 12) || read32(header + 192) != 1 || read32(header + 204))
+        return Result::Unsupported;
+    const bool hasTable = read32(toc) == 0x434f5424;
+    if (version == 11) {
+        out.free = read32(header + 196);
+        out.available = read32(header + 200);
+        if (out.free < LegacyHeader || (out.free & 7) || !range(out.free, out.available, hasTable ? bytes - Page : bytes))
+            return Result::Invalid;
+    }
+    if (!hasTable) return version == 11 ? Result::OK : Result::Unsupported;
+    if (read32(toc + 4) != 1) return Result::Unsupported;
+    out.count = read32(toc + 8);
+    if (!out.count || out.count > (Page - 32) / 48) return Result::Invalid;
+    const uint32_t legacyEnd = out.free + out.available;
+    bool tableMarker = false, heapMarker = false;
+    for (unsigned i = 0; i < out.count; ++i) {
+        const auto *row = entry(toc, i);
+        const uint32_t offset = read32(row), size = read32(row + 4), line = read32(row + 16);
+        const auto a = read16(row + 12), b = read16(row + 14);
+        if (a == 0xffff && b == 0xffff) {
+            // Sagit's v11 table describes the legacy heap and its own final
+            // page as reserved extents. Neither has a partition header.
+            if (version != 11 || line) return Result::Invalid;
+            for (unsigned word = 5; word < 12; ++word)
+                if (read32(row + 4 * word)) return Result::Invalid;
+            const auto flags = read32(row + 8);
+            if (offset == bytes - Page && size == Page && flags == 1 && !tableMarker) tableMarker = true;
+            else if (!offset && size == legacyEnd && !(size & (Page - 1)) && flags == 3 && !heapMarker)
+                heapMarker = true;
+            else return Result::Invalid;
+            continue;
+        }
+        if (!size) continue;
+        if (((a >= 20 || b >= 20) && !(a == Global && b == Global)) ||
+            !offset || (offset & 7) || offset < legacyEnd || size < 32 ||
+            !range(offset, size, bytes - Page) || line < 8 || line > Page || (line & (line - 1)))
+            return Result::Invalid;
+        for (unsigned j = 0; j < i; ++j) {
+            const auto *old = entry(toc, j);
+            if (overlaps(offset, size, read32(old), read32(old + 4))) return Result::Invalid;
+        }
+    }
+    return Result::OK;
+}
+
+inline Result select(const uint8_t *toc, const Layout &layout, uint16_t local, uint16_t remote,
+                     const uint8_t *&selected) {
+    selected = nullptr;
+    const uint8_t *global = nullptr;
+    for (unsigned i = 0; i < layout.count; ++i) {
+        const auto *row = entry(toc, i);
+        if (!read32(row + 4)) continue;
+        const auto a = read16(row + 12), b = read16(row + 14);
+        if (a == Global && b == Global) {
+            if (global) return Result::Invalid;
+            global = row;
+        } else if (a != 0xffff && ((a == local && b == remote) || (a == remote && b == local))) {
+            if (selected) return Result::Invalid;
+            selected = row;
+        }
+    }
+    if (!selected && !layout.free) selected = global;
+    return selected || layout.free ? Result::OK : Result::NotReady;
+}
+}
+
 // Parses an immutable snapshot taken while holding the SMEM hardware lock.
 // Offsets are relative to that snapshot. This does not allocate remotely
 // shared items or claim their ownership from a device-tree property.
 class SMEMSnapshot {
     const uint8_t *data = nullptr;
     size_t bytes = 0;
-    unsigned version = 0;
-    static constexpr size_t LegacyTOC = 208, LegacyItems = 512, LegacyHeader = LegacyTOC + 16 * LegacyItems;
+    uint32_t physical = 0;
+    SMEMWire::Layout layout{};
+    Result legacy(const uint8_t *snapshot, uint32_t free, uint32_t base, uint16_t item, SMEMItem &out) const {
+        for (unsigned i = 0; i < SMEMWire::Items; ++i) {
+            const auto *entry = snapshot + SMEMWire::LegacyTOC + 16 * i;
+            if (!read32(entry)) continue;
+            const auto offset = read32(entry + 4), size = read32(entry + 8), aux = read32(entry + 12);
+            if (read32(entry) != 1 || !size || ((offset | size) & 7) ||
+                (i >= 8 && offset < SMEMWire::LegacyHeader) || !range(offset, size, free) ||
+                ((aux & ~3u) && (aux & ~3u) != base)) return Result::Invalid;
+            for (unsigned j = 8; j < i; ++j) {
+                const auto *old = snapshot + SMEMWire::LegacyTOC + 16 * j;
+                if (read32(old) && overlaps(offset, size, read32(old + 4), read32(old + 8))) return Result::Invalid;
+            }
+            if (i == item) out = {offset, size, false};
+        }
+        return out.bytes ? Result::OK : Result::NotReady;
+    }
     Result partition(size_t offset, size_t length, uint32_t cacheline,
                      uint16_t host0, uint16_t host1, uint16_t item, SMEMItem &out) const {
         if (length < 32 || !range(offset, length, bytes - 4096))
@@ -65,81 +158,34 @@ class SMEMSnapshot {
     }
 public:
     Result bind(const void *snapshot, size_t length, uint32_t physical = 0x86000000) {
-        data = nullptr; bytes = 0; version = 0;
+        data = nullptr; bytes = 0; layout = {};
         if (!snapshot || length < 8192 || (length & 4095) || length > 16 * 1024 * 1024)
             return Result::Invalid;
         const auto *p = static_cast<const uint8_t *>(snapshot);
         const auto *toc = p + length - 4096;
-        if (read32(toc) != 0x434f5424) {
-            // Stock SBLs may expose the legacy global allocator. Private
-            // partitions are absent; Linux routes every host through this TOC.
-            if (length < LegacyHeader || read32(p + 192) != 1 || read32(p + 204) ||
-                (read32(p + 64 + 7 * 4) >> 16) != 11) return Result::Unsupported;
-            const uint32_t free = read32(p + 196), available = read32(p + 200);
-            if (free < LegacyHeader || (free & 7) || !range(free, available, length)) return Result::Invalid;
-            for (unsigned i = 0; i < LegacyItems; ++i) {
-                const auto *entry = p + LegacyTOC + 16 * i;
-                if (!read32(entry)) continue;
-                const uint32_t offset = read32(entry + 4), size = read32(entry + 8), aux = read32(entry + 12);
-                // A separate auxiliary region needs a separate mapping and
-                // physical reservation. Never reinterpret it as the main heap.
-                if (read32(entry) != 1 || !size || (offset & 7) || (size & 7) ||
-                    (i >= 8 && offset < LegacyHeader) || !range(offset, size, free) ||
-                    ((aux & ~3u) && (aux & ~3u) != physical)) return Result::Invalid;
-                for (unsigned j = 8; j < i; ++j) {
-                    const auto *old = p + LegacyTOC + 16 * j;
-                    if (i >= 8 && read32(old) && overlaps(offset, size, read32(old + 4), read32(old + 8))) return Result::Invalid;
-                }
-            }
-            data = p; bytes = length; version = 11; return Result::OK;
+        const auto result = SMEMWire::layout(p, toc, uint32_t(length), layout);
+        if (result != Result::OK) return result;
+        if (layout.free && !layout.count) {
+            SMEMItem unused{};
+            const auto checked = legacy(p, layout.free, physical, SMEMWire::Items, unused);
+            if (checked != Result::NotReady) return checked;
         }
-        if (read32(toc + 4) != 1) return Result::Unsupported;
-        const uint32_t count = read32(toc + 8);
-        if (!count || count > (4096 - 32) / 48) return Result::Invalid;
-        for (uint32_t i = 0; i < count; ++i) {
-            const auto *e = toc + 32 + 48 * i;
-            const uint32_t start = read32(e), size = read32(e + 4), line = read32(e + 16);
-            if (!size) continue;
-            if (!start || (start & 7) || size < 32 ||
-                !range(start, size, length - 4096) ||
-                line < 8 || line > 4096 || (line & (line - 1)))
-                return Result::Invalid;
-            for (uint32_t j = 0; j < i; ++j) {
-                const auto *old = toc + 32 + 48 * j;
-                if (overlaps(start, size, read32(old), read32(old + 4)))
-                    return Result::Invalid;
-            }
-        }
-        data = p; bytes = length; version = 12; return Result::OK;
+        data = p; bytes = length; this->physical = physical; return Result::OK;
     }
     Result find(uint16_t local, uint16_t remote, uint16_t item, SMEMItem &out) const {
         out = {};
         if (!data) return Result::NotReady;
-        if (version == 11) {
-            if (item >= LegacyItems) return Result::Invalid;
-            const auto *entry = data + LegacyTOC + 16 * item;
-            if (!read32(entry)) return Result::NotReady;
-            out = {read32(entry + 4), read32(entry + 8), false}; return Result::OK;
-        }
+        if (item >= SMEMWire::Items) return Result::Invalid;
         const auto *toc = data + bytes - 4096;
-        const uint32_t count = read32(toc + 8);
         const uint8_t *selected = nullptr;
-        const uint8_t *global = nullptr;
-        for (uint32_t i = 0; i < count; ++i) {
-            const auto *e = toc + 32 + 48 * i;
-            if (!read32(e + 4)) continue;
-            const uint16_t a = read16(e + 12), b = read16(e + 14);
-            if (a == 0xfffe && b == 0xfffe) {
-                if (global) return Result::Invalid;
-                global = e;
-            }
-            if ((a == local && b == remote) || (a == remote && b == local)) {
-                if (selected) return Result::Invalid;
-                selected = e;
-            }
+        const auto result = SMEMWire::select(toc, layout, local, remote, selected);
+        if (result != Result::OK) return result;
+        if (!selected) {
+            SMEMItem found{};
+            const auto checked = legacy(data, layout.free, physical, item, found);
+            if (checked == Result::OK) out = found;
+            return checked;
         }
-        if (!selected) selected = global;
-        if (!selected) return Result::NotReady;
         return partition(read32(selected), read32(selected + 4), read32(selected + 16),
                          read16(selected + 12), read16(selected + 14), item, out);
     }

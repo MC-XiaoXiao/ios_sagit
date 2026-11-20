@@ -63,14 +63,21 @@ struct NativeSignals::Context {
         *reinterpret_cast<volatile uint32_t *>(mailbox->getVirtualAddress() + 8) = 1u << bit;
         __asm__ volatile("dsb oshst" ::: "memory"); return true;
     }
-    Result item(uint32_t host, uint32_t id, uint32_t allocate, Item &out) {
-        QcomSMEMProtocol::Request request;
-        request.operation = allocate ? QcomSMEMProtocol::Allocate : QcomSMEMProtocol::Lookup;
-        request.host = host; request.item = id; request.bytes = allocate;
-        const auto r = smem->callPlatformFunction(QcomSMEMProtocol::Function, true, &request, owner, nullptr, nullptr);
-        if (r != kIOReturnSuccess) return converted(r);
-        if ((request.flags & QcomSMEMProtocol::Cached) || !request.mapping || !request.length ||
-            (request.offset & 7) || !range(request.offset, request.length, QcomSMEMProtocol::Bytes)) return Result::Invalid;
+    Result item(QcomSMEMProtocol::ModemItem id, uint32_t bytes, Item &out) {
+        auto request = QcomSMEMProtocol::modemItem(id, bytes);
+        auto r = smem->callPlatformFunction(QcomSMEMProtocol::Function, true, &request, owner, nullptr, nullptr);
+        if (r == kIOReturnSuccess && ((request.flags & QcomSMEMProtocol::Cached) || !request.mapping ||
+            !request.length || (request.offset & 7) ||
+            !range(request.offset, request.length, QcomSMEMProtocol::Bytes)))
+            r = kIOReturnBadArgument;
+        if (r != kIOReturnSuccess) {
+            // A missing modem-owned item is normal before the modem boots.
+            if (bytes || (r != kIOReturnNotReady && r != kIOReturnBusy)) {
+                owner->setProperty("BasebandFailedSMEMItem",uint32_t(id),32);
+                owner->setProperty("BasebandFailedSMEMStatus",uint32_t(r),32);
+            }
+            return converted(r);
+        }
         out.offset = request.offset; out.bytes = request.length;
         out.data = static_cast<volatile uint8_t *>(request.mapping); return Result::OK;
     }
@@ -82,6 +89,7 @@ Result NativeSignals::bind(IOService *owner, IOWorkLoop *loop, uint64_t generati
                           IOInterruptEventSource::Action watchdog, IOFilterInterruptEventSource::Filter watchdogFilter) {
     if (context || !owner || !loop || !generation || generation <= lastEpoch || !smp || !glink || !watchdog)
         return Result::Invalid;
+    owner->setProperty("BasebandSignalStep","mailbox");
     auto *provider = owner->getProvider();
     if (!provider || provider->getDeviceMemoryCount() != 4) return Result::Invalid;
     auto *range = provider->getDeviceMemoryWithIndex(2);
@@ -97,12 +105,14 @@ Result NativeSignals::bind(IOService *owner, IOWorkLoop *loop, uint64_t generati
     c.opened = true;
     c.mailbox = provider->mapDeviceMemoryWithIndex(2, kIOMapAnywhere | kIOMapInhibitCache);
     if (!c.mailbox || c.mailbox->getLength() != 4096 || !c.mailbox->getVirtualAddress()) { close(); return Result::IO; }
-    auto r = c.item(QcomSMEMProtocol::GlobalHost, SMP2P::OutboundItem, SMP2P::Bytes, c.outbound);
-    if (r == Result::OK) r = c.item(1, 478, 32, c.descriptor);
-    if (r == Result::OK) r = c.item(1, 479, GLINK::ModemFIFOBytes, c.tx);
+    owner->setProperty("BasebandSignalStep","smem-items");
+    auto r = c.item(QcomSMEMProtocol::AppsToModem, SMP2P::Bytes, c.outbound);
+    if (r == Result::OK) r = c.item(QcomSMEMProtocol::GLINKDescriptor, 32, c.descriptor);
+    if (r == Result::OK) r = c.item(QcomSMEMProtocol::GLINKTransmit, GLINK::ModemFIFOBytes, c.tx);
     if (r != Result::OK) { close(); return r; }
     if ((c.outbound.bytes != 340 && c.outbound.bytes != 344) || c.descriptor.bytes != 32 ||
         c.tx.bytes != GLINK::ModemFIFOBytes) { close(); return Result::Invalid; }
+    owner->setProperty("BasebandSignalStep","glink-descriptor");
     uint32_t txTail = 0, rxHead = 0;
     if (!c.descriptor.read32(0, txTail) || !c.descriptor.read32(12, rxHead)) { close(); return Result::IO; }
     c.descriptor.acquire();
@@ -110,6 +120,7 @@ Result NativeSignals::bind(IOService *owner, IOWorkLoop *loop, uint64_t generati
     if (r != Result::OK && r != Result::NotReady) { close(); return r; }
     // Disable IRQs during setup; the Board enables them before releasing Q6
     // reset, after installing its state/dispatch handlers.
+    owner->setProperty("BasebandSignalStep","interrupts");
     const IOInterruptEventSource::Action actions[] = {watchdog, smp, glink};
     for (unsigned i = 0; i < 3; ++i) {
         c.events[i] = i == 0 && watchdogFilter ?
@@ -120,6 +131,7 @@ Result NativeSignals::bind(IOService *owner, IOWorkLoop *loop, uint64_t generati
         c.added[i] = true; c.events[i]->disable();
     }
     lastEpoch = generation;
+    owner->setProperty("BasebandSignalStep","smp2p-publish");
     r = SMP2P::publish(c.outbound);
     if (r != Result::OK) return r; // Board retains this object until reset/drain cleanup.
     if (!c.descriptor.store32(4, 0) || !c.descriptor.store32(8, 0)) return Result::Quarantined;
@@ -130,8 +142,9 @@ Result NativeSignals::sample(uint64_t generation, SMP2P::Observation &observatio
     observation = {};
     if (!context || generation != context->epoch) return Result::Stale;
     auto &c = *context;
+    if (!negotiate) c.owner->setProperty("BasebandSignalStep","smp2p-baseline");
     if (!c.inbound.data) {
-        const auto r = c.item(QcomSMEMProtocol::GlobalHost, SMP2P::InboundItem, 0, c.inbound);
+        const auto r = c.item(QcomSMEMProtocol::ModemToApps, 0, c.inbound);
         if (r != Result::OK) return r;
         if (c.inbound.bytes != 340 && c.inbound.bytes != 344) return Result::Invalid;
     }
@@ -167,7 +180,7 @@ Result NativeSignals::bindRings(uint64_t generation, GLINK::MemoryRing &transmit
     c.descriptor.acquire();
     auto fresh = c.peer.observe(txTail, rxHead);
     if (fresh != Result::OK) return fresh;
-    const auto r = c.item(1, 480, 0, c.rx); if (r != Result::OK) return r;
+    const auto r = c.item(QcomSMEMProtocol::GLINKReceive, 0, c.rx); if (r != Result::OK) return r;
     if (c.rx.bytes != GLINK::ModemFIFOBytes) return Result::Invalid;
     const Context::Item *items[] = {&c.outbound, &c.inbound, &c.descriptor, &c.tx, &c.rx};
     for (unsigned i = 0; i < 5; ++i) for (unsigned j = 0; j < i; ++j)

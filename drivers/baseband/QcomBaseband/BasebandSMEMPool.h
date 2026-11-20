@@ -14,9 +14,8 @@ template<class IO> class SMEMPool {
     uint32_t bytes;
     uint32_t physical;
     bool pinned = false;
-    uint8_t toc[4096]{};
-    static constexpr uint16_t Global = 0xfffe;
-    static constexpr uint32_t Items = 512, LegacyTOC = 208, LegacyHeader = 8400;
+    uint8_t toc[SMEMWire::Page]{};
+    static constexpr auto Items = SMEMWire::Items, LegacyTOC = SMEMWire::LegacyTOC, LegacyHeader = SMEMWire::LegacyHeader;
     struct Partition {
         uint32_t offset = 0, size = 0, line = 0, uncached = 0, cached = 0;
         bool legacy = false;
@@ -26,42 +25,19 @@ template<class IO> class SMEMPool {
     }
     Result table(uint16_t host, Partition &out) {
         if (bytes < 12288 || (bytes & 4095) || bytes > 16 * 1024 * 1024 ||
-            (host >= 20 && host != Global) || host == 0) return Result::Invalid;
-        auto r = read(bytes - 4096, toc, sizeof(toc)); if (r != Result::OK) return r;
-        if (read32(toc) != 0x434f5424) {
-            uint8_t h[208]; r = read(0, h, sizeof(h)); if (r != Result::OK) return r;
-            if ((read32(h + 92) >> 16) != 11 || read32(h + 192) != 1 || read32(h + 204))
-                return Result::Unsupported;
-            const uint32_t free = read32(h + 196), available = read32(h + 200);
-            if (free < LegacyHeader || (free & 7) || !range(free, available, bytes)) return Result::Invalid;
-            out = {0, bytes, 8, free, available, true}; return Result::OK;
+            (host >= 20 && host != SMEMWire::Global) || host == 0) return Result::Invalid;
+        uint8_t header[LegacyTOC];
+        auto r = read(0, header, sizeof(header)); if (r != Result::OK) return r;
+        r = read(bytes - SMEMWire::Page, toc, sizeof(toc)); if (r != Result::OK) return r;
+        SMEMWire::Layout layout;
+        r = SMEMWire::layout(header, toc, bytes, layout); if (r != Result::OK) return r;
+        const uint8_t *selected = nullptr;
+        r = SMEMWire::select(toc, layout, host == SMEMWire::Global ? host : 0, host, selected);
+        if (r != Result::OK) return r;
+        if (!selected) {
+            out = {0, layout.free + layout.available, 8, layout.free, layout.available, true};
+            return Result::OK;
         }
-        if (read32(toc + 4) != 1) return Result::Unsupported;
-        const auto count = read32(toc + 8);
-        if (!count || count > (4096 - 32) / 48) return Result::Invalid;
-        const uint8_t *privatePart = nullptr, *globalPart = nullptr;
-        for (unsigned i = 0; i < count; ++i) {
-            const auto *p = toc + 32 + 48 * i;
-            const uint32_t at = read32(p), size = read32(p + 4), line = read32(p + 16);
-            if (!size) continue;
-            if (!at || (at & 7) || size < 32 || !range(at, size, bytes - 4096) ||
-                line < 8 || line > 4096 || (line & (line - 1))) return Result::Invalid;
-            for (unsigned j = 0; j < i; ++j) {
-                const auto *old = toc + 32 + 48 * j;
-                if (overlaps(at, size, read32(old), read32(old + 4))) return Result::Invalid;
-            }
-            const auto a = read16(p + 12), b = read16(p + 14);
-            if (a == Global && b == Global) {
-                if (globalPart) return Result::Invalid;
-                globalPart = p;
-            }
-            if (host != Global && ((a == 0 && b == host) || (b == 0 && a == host))) {
-                if (privatePart) return Result::Invalid;
-                privatePart = p;
-            }
-        }
-        const auto *selected = privatePart ? privatePart : globalPart;
-        if (!selected) return Result::NotReady;
         out.offset = read32(selected); out.size = read32(selected + 4); out.line = read32(selected + 16);
         uint8_t h[32]; r = read(out.offset, h, sizeof(h)); if (r != Result::OK) return r;
         if (read32(h) != 0x54525024 || read16(h + 4) != read16(selected + 12) ||

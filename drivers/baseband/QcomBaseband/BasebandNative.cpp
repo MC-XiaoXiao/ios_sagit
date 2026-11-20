@@ -40,6 +40,9 @@ struct NativeController::Context {
     struct Registers {
         Context &c;
         RegisterIO raw;
+        const char *step = nullptr;
+        bool sawXO = false, sawPBL = false, sawMBA = false;
+        uint32_t xo = 0, pbl = 0, mba = 0;
         explicit Registers(Context &owner) : c(owner) {}
         bool check() {
             if (__atomic_load_n(&c.abort, __ATOMIC_ACQUIRE)) return false;
@@ -52,8 +55,40 @@ struct NativeController::Context {
             }
             return true;
         }
-        bool read(unsigned s, uint32_t o, uint32_t &v) { return check() && raw.read(s, o, v); }
-        bool write(unsigned s, uint32_t o, uint32_t v) { return check() && raw.write(s, o, v); }
+        bool read(unsigned s, uint32_t o, uint32_t &v) {
+            const bool read = check() && raw.read(s, o, v);
+            // Cache observations made by the boot protocol. Diagnostics
+            // never access registers after shutdown or without clocks.
+            if (s == 0 && o == Q6::XO) {
+                step = "q6-xo";
+                if (read) { sawXO = true; xo = v; }
+            } else if (s == 1 && o == Q6::PBLStatus) {
+                step = "pbl-status";
+                if (read) { sawPBL = true; pbl = v; }
+            } else if (s == 1 && o == Q6::MBAStatus) {
+                switch (c.boot.state()) {
+                case State::MBAStarting: step = "mba-status"; break;
+                case State::Metadata: step = "mba-metadata"; break;
+                case State::Loading: step = "mpss-load"; break;
+                case State::Authenticating: step = "mpss-auth"; break;
+                default: break;
+                }
+                if (read) { sawMBA = true; mba = v; }
+            }
+            return read;
+        }
+        bool write(unsigned s, uint32_t o, uint32_t v) {
+            if (s == 1 && o == Q6::MBAImage) step = "q6-bootstrap";
+            if (s == 1 && o == Q6::Command) step = v == 1 ? "mba-metadata" : "mpss-load";
+            if (s == 0 && o == Q6::Power) step = "q6-power";
+            return check() && raw.write(s, o, v);
+        }
+        void report() {
+            if (step) c.owner->setProperty("BasebandQ6Step",step);
+            if (sawXO) c.owner->setProperty("BasebandQ6XOStatus",xo,32);
+            if (sawPBL) c.owner->setProperty("BasebandPBLStatus",pbl,32);
+            if (sawMBA) c.owner->setProperty("BasebandMBAStatus",mba,32);
+        }
         uint64_t nowUS() { return raw.nowUS(); }
         void delayUS(unsigned us) { raw.delayUS(us); }
     } registers{*this};
@@ -240,7 +275,10 @@ struct NativeController::Context {
         signals.enable();
         activationAttempted = true;
         const auto r = resources.deassertReset();
-        if (r == Result::OK) { deasserted = true; lastSignalPoll = 0; }
+        if (r == Result::OK) {
+            deasserted = true; lastSignalPoll = 0;
+            owner->setProperty("BasebandBootStep","q6-boot");
+        }
         return r;
     }
     Result waitReady(uint64_t epoch, unsigned timeout) {
@@ -431,6 +469,7 @@ Result NativeController::start() {
     if (!context) return Result::NotReady;
     auto &c = *context;
     const auto r = c.boot.start(c.handoff.epoch, c.mba, c.modem, c.handoff.layout);
+    c.registers.report();
     if (r == Result::OK) c.linkDeadline = c.registers.raw.nowUS() + 5000000;
     if (r == Result::Quarantined) c.pin();
     return r;
