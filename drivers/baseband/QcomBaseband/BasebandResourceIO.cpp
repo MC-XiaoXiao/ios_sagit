@@ -16,7 +16,17 @@ struct NativeResources::Context {
         owner->retain(); bus->retain();
     }
     ~Context() { bus->release(); owner->release(); }
-    Result cold() { return axi.cold(allowColdReset); }
+    Result cold() { return axi.cold(); }
+    Result heldReset() { return axi.heldReset(); }
+    Result reset(bool asserted) {
+        auto r = registers.reset(asserted);
+        if (r != Result::OK) return r;
+        bool state = !asserted;
+        r = registers.resetState(state);
+        if (r != Result::OK || state != asserted) return Result::Quarantined;
+        if (!asserted) owner->setProperty("BasebandBootStep","mss-active-clocks");
+        return Result::OK;
+    }
     Result request(ClockController::Controller kind, ClockController::Operation op,
                    uint32_t id, uint64_t &value, unsigned flags) {
         using namespace ClockController;
@@ -70,19 +80,23 @@ Result NativeResources::preflight() {
 Result NativeResources::acquire() { return !context ? Result::NotReady : result(context->lease.acquire()); }
 Result NativeResources::validate() { return !context ? Result::NotReady : result(context->lease.validate()); }
 Result NativeResources::deassertReset() {
-    if (!context || !context->lease.ready()) return Result::NotReady;
-    auto r = validate(); if (r != Result::OK) return r;
-    r = cold(); if (r != Result::OK) return r;
-    r = context->registers.reset(false);
-    if (r != Result::OK) return result(r == Result::Timeout || r == Result::IO ? Result::Quarantined : r);
-    bool reset = true;
-    r = context->registers.resetState(reset);
-    return result(r == Result::OK && !reset ? Result::OK : Result::Quarantined);
+    if (!context) return Result::NotReady;
+    auto r = context->lease.activate();
+    if (r != Result::OK || !context->allowColdReset) return result(r);
+    // Use the now-clocked TCSR port status to admit the cold Q6 boot.
+    context->owner->setProperty("BasebandBootStep","mss-axi-idle");
+    uint32_t port = 0;
+    r = context->axi.waitIdle(port);
+    if (r != Result::OK) context->owner->setProperty("BasebandFailedAXIPort",port,32);
+    return result(r);
 }
 Result NativeResources::quiesceAndReset() {
     if (!context || !context->lease.ready()) return Result::NotReady;
     const auto r = validate();
-    return r == Result::OK ? result(context->axi.quiesceAndReset()) : r;
+    if (r != Result::OK) return r;
+    // Before interfaces are enabled the Q6 boot sequence has not run, or
+    // activate() already reset it after a failed gate operation.
+    return result(context->lease.interfacesReady() ? context->axi.quiesceAndReset() : context->axi.heldReset());
 }
 Result NativeResources::release() {
     return !context ? Result::NotReady : quarantined() ? Result::Quarantined : result(context->lease.release());

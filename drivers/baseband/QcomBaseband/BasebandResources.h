@@ -28,9 +28,9 @@ template<class IO> class ResourceLease {
     bool allowColdReset;
     uint64_t token = 0;
     uint16_t retained = 0;
-    bool active = false, pinned = false;
+    bool prepared = false, interfaces = false, pinned = false;
     Result failure = Result::OK;
-    static constexpr unsigned Steps = 14;
+    static constexpr unsigned ProxySteps = 9, Steps = 14;
     static bool ambiguous(Result r) { return r == Result::IO || r == Result::Timeout || r == Result::Quarantined || r == Result::Stale; }
     Result quarantine(Result r) { pinned = true; failure = r; return Result::Quarantined; }
     Result state(ClockController::Operation op) {
@@ -70,20 +70,21 @@ template<class IO> class ResourceLease {
         if (!token) return Result::OK;
         auto r = state(ClockController::ValidateModemState);
         if (r != Result::OK) return quarantine(r);
-        if ((r = io.cold()) != Result::OK) return quarantine(r);
+        if ((r = io.heldReset()) != Result::OK) return quarantine(r);
         for (unsigned i = Steps; i-- > 0;) if (retained & (1u << i)) {
             if ((r = step(i, false)) != Result::OK) return quarantine(r);
             retained &= ~(1u << i);
         }
         if ((r = state(ClockController::ReleaseModemState)) != Result::OK) return quarantine(r);
-        active = false; return Result::OK;
+        prepared = interfaces = false; return Result::OK;
     }
 public:
     ResourceLease(IO &backend, const ResourcePolicy &p, bool coldReset = false)
         : io(backend), policy(p), allowColdReset(coldReset) {}
     bool quarantined() const { return pinned; }
-    bool held() const { return token || retained || active; }
-    bool ready() const { return active && !pinned; }
+    bool held() const { return token || retained || prepared; }
+    bool ready() const { return prepared && !pinned; }
+    bool interfacesReady() const { return interfaces && !pinned; }
     Result lastFailure() const { return failure; }
     Result acquire() {
         if (pinned) return Result::Quarantined;
@@ -91,22 +92,44 @@ public:
         if (!policy.valid()) return Result::Invalid;
         auto r = state(allowColdReset ? ClockController::RetainColdModemState : ClockController::RetainModemState);
         if (r != Result::OK) return ambiguous(r) ? quarantine(r) : r;
-        if (!allowColdReset) r = io.cold();
-        for (unsigned i = 0; r == Result::OK && i < Steps; ++i) {
+        r = allowColdReset ? io.heldReset() : io.cold();
+        if (r != Result::OK) return quarantine(r);
+        for (unsigned i = 0; r == Result::OK && i < ProxySteps; ++i) {
             r = step(i, true);
             if (r == Result::OK) retained |= 1u << i;
         }
-        if (r == Result::OK && allowColdReset) r = io.cold();
         if (r != Result::OK) {
             failure = r;
             if (ambiguous(r)) return quarantine(r);
             return unwind() == Result::OK ? r : Result::Quarantined;
         }
-        active = true; return Result::OK;
+        prepared = true; return Result::OK;
+    }
+    Result activate() {
+        if (interfacesReady()) return Result::Busy;
+        auto r = validate();
+        if (r != Result::OK) return r;
+        if ((r = io.heldReset()) != Result::OK) return quarantine(r);
+        if ((r = io.reset(false)) != Result::OK) return quarantine(r);
+        // Linux's MSM8998 reset_clks list is empty. These active clocks
+        // cannot start with MSS_RESTART asserted, even with proxy votes held.
+        for (unsigned i = ProxySteps; i < Steps; ++i) {
+            r = step(i, true);
+            if (r != Result::OK) {
+                // The Q6 core boot command has not run. Restore its external
+                // reset before returning, including when a gate is uncertain.
+                const auto reset = io.reset(true);
+                if (reset != Result::OK) return quarantine(reset);
+                return ambiguous(r) ? quarantine(r) : r;
+            }
+            retained |= 1u << i;
+        }
+        interfaces = true;
+        return Result::OK;
     }
     Result validate() {
         if (pinned) return Result::Quarantined;
-        if (!active) return Result::NotReady;
+        if (!prepared) return Result::NotReady;
         const auto r = state(ClockController::ValidateModemState);
         return r == Result::OK ? r : quarantine(r);
     }

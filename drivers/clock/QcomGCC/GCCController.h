@@ -420,7 +420,7 @@ public:
             if(!clocks[i].allowed)return Unsupported;
             if(clocks[i].fault)return IOFailure;
             if(clocks[i].refs)return Busy;
-            if(!reset && (branches[i].id==171 || branches[i].id==174)) {
+            if(allowColdReset && (branches[i].id==171 || branches[i].id==174)) {
                 const uint32_t value=read(branches[i].reg);
                 if(value==UINT32_MAX || !(value&0x80000000U) || (value&branches[i].mask))
                     return NotReady;
