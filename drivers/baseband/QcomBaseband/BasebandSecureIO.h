@@ -20,6 +20,9 @@ public:
     Result confirmHost(const Region &);
     Result assign(const Region &, Ownership from, Ownership to);
     Result acquireRFSA(Region &);
+    bool rfsaReady() const;
+    Result readRFSA(uint64_t physical, void *, size_t) const;
+    Result writeRFSA(uint64_t physical, const void *, size_t);
     Result retireRFSA(bool remoteStopped);
     bool close();
     bool quarantined() const;

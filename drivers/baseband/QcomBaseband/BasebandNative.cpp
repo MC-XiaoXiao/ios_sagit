@@ -6,6 +6,7 @@
 #include "BasebandQRTRTrace.h"
 #include "BasebandAdmission.h"
 #include "BasebandRMTFSIO.h"
+#include "BasebandVolatileRMTFS.h"
 #include "BasebandSysmon.h"
 #include "BasebandShutdown.h"
 #include "BasebandSSR.h"
@@ -28,6 +29,8 @@ struct NativeController::Context {
     NativeMemory memory;
     NativeSignals signals;
     NativeRMTFSStorage storage;
+    VolatileRMTFSStorage volatileStorage;
+    RMTFS::StorageIO *filesystem = nullptr;
     Region filesystemBuffer{};
     TFTP::Files files;
     QRTR::PortAllocator ports;
@@ -40,7 +43,7 @@ struct NativeController::Context {
     enum Abort : uint32_t { WatchdogAbort = 1, SignalAbort = 2 };
     uint32_t abort = 0;
     bool signalsBound = false, deasserted = false, pinned = false, activationAttempted = false;
-    bool rmtfsEnabled = true;
+    bool wlanOnly = false;
     bool linkStarted = false, stoppedByFault = false, gracefulStopping = false;
     bool reportedLocator = false, reportedWLANImage = false, reportedTransport = false;
     bool reportedCrashReason = false;
@@ -113,7 +116,8 @@ struct NativeController::Context {
     using Link = GLINK::Link<GLINK::MemoryRing>;
     Link *link = nullptr;
     QRTR::Router<Link> *router = nullptr;
-    RMTFS::ServiceEndpoint<Link, NativeRMTFSStorage> *rmtfs = nullptr;
+    using FilesystemService = RMTFS::ServiceEndpoint<Link, RMTFS::StorageIO>;
+    FilesystemService *rmtfs = nullptr;
     Sysmon::Client<Link> *sysmon = nullptr;
     SSR::Client<Link> *ssr = nullptr;
     TFTP::Server<Link> *tftp = nullptr;
@@ -293,6 +297,15 @@ struct NativeController::Context {
             owner->setProperty("BasebandRFSAReady", rfsa->published());
             owner->setProperty("BasebandRFSAAnswered", rfsa->answeredRequests(), 64);
         }
+        if (rmtfs) {
+            const auto &response = rmtfs->responseStats();
+            owner->setProperty("BasebandRMTFSReady", rmtfs->published());
+            owner->setProperty("BasebandRMTFSAnswers", response.count, 64);
+            if (response.count) {
+                owner->setProperty("BasebandRMTFSCommand", uint32_t(response.command), 32);
+                owner->setProperty("BasebandRMTFSError", uint32_t(response.error), 32);
+            }
+        }
         auto reportHeader = [&](const char *key, const QRTR::PacketHeader &header) {
             char detail[20]{};
             if (header.qmiID != UINT32_MAX) snprintf(detail, sizeof(detail), " qmi=0x%x", header.qmiID);
@@ -378,11 +391,13 @@ struct NativeController::Context {
     }
     Result confirmHost(const Region &r) { return secure.confirmHost(r); }
     Result mapConfirmedMemory() { return memory.bindConfirmed(handoff.layout); }
-    bool hasAmbiguity() { return secure.quarantined() || resources.quarantined() || storage.quarantined(); }
+    bool hasAmbiguity() {
+        return secure.quarantined() || resources.quarantined() || storage.quarantined() || volatileStorage.quarantined();
+    }
     void closeSignals() { signals.close(); signalsBound = false; }
     bool closeMemory() {
         if (deasserted || (rmtfs && rmtfs->stopped() != Result::OK) || storage.retireShared(true) != Result::OK) return false;
-        if (!rmtfsEnabled && secure.retireRFSA(true) != Result::OK) return false;
+        if (wlanOnly && secure.retireRFSA(true) != Result::OK) return false;
         filesystemBuffer = {};
         return memory.close();
     }
@@ -413,7 +428,7 @@ struct NativeController::Context {
             else r = sampled;
         }
         if (r != Result::OK) return r;
-        if (rmtfsEnabled) {
+        if (!wlanOnly) {
             r = storage.acquireShared(secure);
             if (r == Result::OK) filesystemBuffer = {RMTFS::SharedBase, RMTFS::SharedBytes};
         } else {
@@ -422,6 +437,7 @@ struct NativeController::Context {
             const auto shared = secure.acquireRFSA(filesystemBuffer);
             owner->setProperty("BasebandRFSABufferResult", uint32_t(shared), 32);
             if (shared == Result::Quarantined || secure.quarantined()) return Result::Quarantined;
+            if (filesystem) r = shared;
         }
         return r;
     }
@@ -606,10 +622,11 @@ struct NativeController::Context {
             transportStage = "router-start";
             router = new QRTR::Router<Link>(*link, &ports, &controlPeer); if (!router) return Result::NoMemory;
             r = router->start(handoff.epoch, QRTRNode, now); if (r != Result::OK) return r;
-            if (rmtfsEnabled) {
-                rmtfs = new RMTFS::ServiceEndpoint<Link, NativeRMTFSStorage>(*link, storage, &controlPeer);
+            if (filesystem) {
+                rmtfs = new FilesystemService(*link, *filesystem, &controlPeer);
                 if (!rmtfs) return Result::NoMemory;
-                r = rmtfs->start(handoff.epoch, QRTRNode, 0x3001, now); if (r != Result::OK) return r;
+                r = rmtfs->start(handoff.epoch, QRTRNode, 0x3001, filesystemBuffer, now);
+                if (r != Result::OK) return r;
             }
             if (filesystemBuffer.valid()) {
                 rfsa = new RFSA::Server<Link>(*link, &controlPeer);
@@ -619,7 +636,7 @@ struct NativeController::Context {
             }
             tftp = new TFTP::Server<Link>(*link, files, &ports, &controlPeer); if (!tftp) return Result::NoMemory;
             r = tftp->start(handoff.epoch, QRTRNode, TFTPPort, now); if (r != Result::OK) return r;
-            if (owner->getProvider()->getProperty("qcom,wlan-only")) {
+            if (wlanOnly) {
                 locator = new PDMapper::Server<Link>(*link, &controlPeer);
                 if (!locator) return Result::NoMemory;
                 r = locator->start(handoff.epoch,QRTRNode,now);
@@ -654,8 +671,12 @@ struct NativeController::Context {
             } else if (r != Result::NotReady) return r;
             transportStage = "qrtr-services";
             if ((batch & 1) && (r = progressLocalServices(now)) != Result::OK) return r;
+            const bool filesystemPublished = rmtfs && rmtfs->published();
+            const auto filesystemAnswers = rmtfs ? rmtfs->responseStats().count : 0;
             r = rmtfs ? QRTR::progressServices(*router, *rmtfs, *tftp, serviceCursor, handoff.epoch, now, event) :
                 QRTR::progressService(*router, *tftp, handoff.epoch, now, event);
+            if (rmtfs && (rmtfs->published() != filesystemPublished || rmtfs->responseStats().count != filesystemAnswers))
+                qrtrTrace.dirty = true;
             qrtrTrace.publishedTFTP(tftp->published());
             if (r != Result::OK && r != Result::Busy && r != Result::NotReady) return r;
             sysmon->onEvent(handoff.epoch, event);
@@ -703,19 +724,28 @@ Result NativeController::bind(IOService *owner, IOWorkLoop *loop, const MemoryHa
         !c.registers.raw.bind(owner->getProvider())) { close(); return Result::Invalid; }
     auto r = c.resources.bind(owner, record.policy);
     RMTFS::StoragePolicy storagePolicy;
+    c.wlanOnly = owner->getProvider()->getProperty("qcom,wlan-only") != nullptr;
     if (r == Result::OK) {
-        r = readRMTFSPolicy(storagePolicy, record.epoch);
-        if (r == Result::NotReady && owner->getProvider()->getProperty("qcom,wlan-only")) {
-            c.rmtfsEnabled = false; r = Result::OK;
+        if (c.wlanOnly) {
+            r = readVolatileRMTFSPolicy(storagePolicy, record.epoch);
+            if (r == Result::OK) c.filesystem = &c.volatileStorage;
+            else if (r == Result::NotReady) r = Result::OK;
+        } else {
+            r = readRMTFSPolicy(storagePolicy, record.epoch);
+            if (r == Result::OK) r = c.storage.bind(owner, storagePolicy, &c.abort);
+            if (r == Result::OK) c.filesystem = &c.storage;
         }
     }
-    if (r == Result::OK && c.rmtfsEnabled) r = c.storage.bind(owner, storagePolicy, &c.abort);
     if (r == Result::OK) r = readTFTPFiles(c.files, record);
     auto *matching = IOService::serviceMatching("QcomSCM");
     auto *scm = r == Result::OK && matching ? IOService::waitForMatchingService(matching, 5000000000ULL) : nullptr;
     OSSafeReleaseNULL(matching);
-    if (r == Result::OK) r = scm ? c.secure.bind(owner, scm, record.layout, c.rmtfsEnabled) : Result::NotReady;
+    if (r == Result::OK) r = scm ? c.secure.bind(owner, scm, record.layout, !c.wlanOnly) : Result::NotReady;
     OSSafeReleaseNULL(scm);
+    if (r == Result::OK && c.filesystem == &c.volatileStorage) {
+        r = c.volatileStorage.bind(owner, storagePolicy, c.secure, &c.abort);
+        owner->setProperty("BasebandRMTFSSnapshotResult", uint32_t(r), 32);
+    }
     if (r != Result::OK) close();
     return r;
 }
@@ -758,8 +788,8 @@ Result NativeController::stop() {
     return r == Result::Quarantined ? c.pin() : r;
 }
 bool NativeController::quarantined() const {
-    return context && (context->pinned || context->boot.quarantined() || context->resources.quarantined() ||
-        context->secure.quarantined() || context->storage.quarantined() || (context->rmtfs && context->rmtfs->quarantined()));
+    return context && (context->pinned || context->boot.quarantined() || context->hasAmbiguity() ||
+        (context->rmtfs && context->rmtfs->quarantined()));
 }
 bool NativeController::canRetryBoot() const {
     return !quarantined() && (!context || (!context->activationAttempted &&
@@ -769,7 +799,8 @@ bool NativeController::close() {
     if (!context) return true;
     if (quarantined() || context->admission.held() || context->boot.retainsResources()) return false;
     context->signals.close();
-    if (!context->storage.close() || !context->memory.close() || !context->secure.close() || !context->resources.close()) return false;
+    if (!context->storage.close() || !context->volatileStorage.close() || !context->memory.close() ||
+        !context->secure.close() || !context->resources.close()) return false;
     delete context; context = nullptr; return true;
 }
 State NativeController::state() const {
@@ -784,8 +815,8 @@ uint32_t NativeController::missing() const {
         result &= ~(ReservedMemory | SecureOwnership | Clocks | Reset | SMP2PTransport);
         if (context->link && context->link->connected()) result &= ~GLINKTransport;
         const auto &c = *context;
-        if (c.tftp && c.tftp->published() && (!c.rmtfsEnabled ||
-            (c.storage.ready() && c.rmtfs && c.rmtfs->published()))) result &= ~RemoteFilesystem;
+        if (c.tftp && c.tftp->published() && (!c.filesystem ||
+            (c.filesystem->ready() && c.rmtfs && c.rmtfs->published()))) result &= ~RemoteFilesystem;
     }
     return result;
 }

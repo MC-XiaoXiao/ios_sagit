@@ -8,7 +8,7 @@ Result readRMTFSPolicy(RMTFS::StoragePolicy &, uint64_t epoch);
 // IOMedia and one prepared DMA buffer stay retained through every completed
 // synchronous operation. The caller serializes this object on its work loop.
 // All four original NV partitions require an exact explicit boot policy.
-class NativeRMTFSStorage {
+class NativeRMTFSStorage final : public RMTFS::StorageIO {
     struct Context;
     Context *context = nullptr;
 public:
@@ -22,14 +22,14 @@ public:
     bool close();
     void quarantine();
     bool quarantined() const;
-    bool ready() const;
-    Result open(unsigned part);
-    Result close(unsigned part);
-    Result size(unsigned part, uint64_t &bytes);
-    Result read(unsigned part, uint64_t offset, void *buffer, size_t bytes);
-    Result write(unsigned part, uint64_t offset, const void *buffer, size_t bytes);
-    Result sync(unsigned part);
-    Result readShared(uint64_t physical, void *, size_t);
-    Result writeShared(uint64_t physical, const void *, size_t);
+    bool ready() const override;
+    Result open(unsigned part) override;
+    Result close(unsigned part) override;
+    Result size(unsigned part, uint64_t &bytes) override;
+    Result read(unsigned part, uint64_t offset, void *buffer, size_t bytes) override;
+    Result write(unsigned part, uint64_t offset, const void *buffer, size_t bytes) override;
+    Result sync(unsigned part) override;
+    Result readShared(uint64_t physical, void *buffer, size_t bytes) override;
+    Result writeShared(uint64_t physical, const void *buffer, size_t bytes) override;
 };
 } // namespace Baseband

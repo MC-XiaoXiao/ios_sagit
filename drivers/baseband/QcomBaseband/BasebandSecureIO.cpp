@@ -138,6 +138,15 @@ struct NativeAssignment::Context {
         return share ? change(target, Ownership::Host, Ownership::Shared, false, 6) :
                        change(target, Ownership::Shared, Ownership::Host, false, 7);
     }
+    Result rfsaBytes(uint64_t address, size_t bytes, uint8_t *&out) const {
+        if (pinned) return Result::Quarantined;
+        const auto *active = rfsa.activeRegion();
+        if (!active || !rfsaMemory) return Result::NotReady;
+        if (!bytes || address < active->address || !range(address - active->address, bytes, active->bytes))
+            return Result::Invalid;
+        out = static_cast<uint8_t *>(rfsaMemory->getBytesNoCopy()) + (address - active->address);
+        return Result::OK;
+    }
 };
 NativeAssignment::~NativeAssignment() {
     // An unresolved monitor transaction can retain command physical memory.
@@ -188,6 +197,29 @@ Result NativeAssignment::acquireRFSA(Region &region) {
     if (context->pinned) return Result::Quarantined;
     if (context->rmtfsScope) return Result::Unsupported;
     return context->rfsa.acquire(region);
+}
+bool NativeAssignment::rfsaReady() const {
+    return context && !context->pinned && context->rfsa.activeRegion();
+}
+Result NativeAssignment::readRFSA(uint64_t physical, void *out, size_t bytes) const {
+    if (!context) return Result::NotReady;
+    if (!out) return Result::Invalid;
+    uint8_t *data = nullptr;
+    const auto r = context->rfsaBytes(physical, bytes, data);
+    if (r != Result::OK) return r;
+    __asm__ volatile("dmb oshld" ::: "memory");
+    memcpy(out, data, bytes);
+    return Result::OK;
+}
+Result NativeAssignment::writeRFSA(uint64_t physical, const void *in, size_t bytes) {
+    if (!context) return Result::NotReady;
+    if (!in) return Result::Invalid;
+    uint8_t *data = nullptr;
+    const auto r = context->rfsaBytes(physical, bytes, data);
+    if (r != Result::OK) return r;
+    memcpy(data, in, bytes);
+    __asm__ volatile("dsb oshst" ::: "memory");
+    return Result::OK;
 }
 Result NativeAssignment::retireRFSA(bool remoteStopped) {
     if (!context || !context->rfsaMemory) return Result::OK;

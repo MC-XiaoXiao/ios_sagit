@@ -3,6 +3,23 @@
 #include "BasebandRMTFS.h"
 
 namespace Baseband { namespace RMTFS {
+// Both native stores serve the same QRTR protocol on the baseband work loop.
+// The controller owns the selected store for the entire service lifetime.
+class StorageIO {
+public:
+    virtual bool ready() const = 0;
+    virtual Result open(unsigned part) = 0;
+    virtual Result close(unsigned part) = 0;
+    virtual Result size(unsigned part, uint64_t &bytes) = 0;
+    virtual Result read(unsigned part, uint64_t offset, void *buffer, size_t bytes) = 0;
+    virtual Result write(unsigned part, uint64_t offset, const void *buffer, size_t bytes) = 0;
+    virtual Result sync(unsigned part) = 0;
+    virtual Result readShared(uint64_t physical, void *buffer, size_t bytes) = 0;
+    virtual Result writeShared(uint64_t physical, const void *buffer, size_t bytes) = 0;
+protected:
+    ~StorageIO() = default;
+};
+
 constexpr uint32_t Readable = 1, Writable = 2;
 inline int hex(char c) {
     return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 :

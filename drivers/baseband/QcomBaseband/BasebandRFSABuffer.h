@@ -18,6 +18,7 @@ template<class IO> class Buffer {
     }
 public:
     explicit Buffer(IO &backend) : io(backend) {}
+    const Region *activeRegion() const { return shared && !pinned ? &region : nullptr; }
 
     Result acquire(Region &out) {
         out = {};
