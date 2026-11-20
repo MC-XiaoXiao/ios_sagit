@@ -295,35 +295,76 @@ inline size_t startScan(uint8_t *data,size_t capacity,const RadioScanRequest &re
     for (unsigned i = 0; i < 6; ++i) bssid[i] = 0xff;
     return writer.size();
 }
+enum BeaconIEPriority { BeaconSSID, BeaconRSN, BeaconJoinParameters, BeaconOther, BeaconPriorityCount };
+inline BeaconIEPriority beaconIEPriority(const uint8_t *element) {
+    switch (element[0]) {
+    case 0: return BeaconSSID;
+    case 48: return BeaconRSN;
+    case 1: case 50: // Supported Rates, Extended Supported Rates
+    case 3: case 7: // DS Parameter Set, Country
+    case 244: return BeaconJoinParameters; // RSN Extension
+    case 221: {
+        constexpr uint8_t wpa[] = {0x00,0x50,0xf2,0x01};
+        if (element[1] >= sizeof(wpa) && same(element + 2,wpa,sizeof(wpa))) return BeaconJoinParameters;
+        break;
+    }
+    }
+    return BeaconOther;
+}
 inline bool parseBeacon(Span frame,uint16_t frequency,int8_t rssi,RadioBSS &out) {
-    if (frame.size < 36 || frame.size - 36 > sizeof(out.ies)) return false;
+    if (!frame.data || frame.size < 36) return false;
     const auto subtype = read16(frame.data) & 0x00ff;
     if ((subtype != BeaconSubtype && subtype != ProbeResponseSubtype) || !unicast(frame.data + 16) || !frequency) return false;
-    bool sawSSID = false;
+    const bool compact = frame.size - 36 > sizeof(out.ies);
+    size_t budget[BeaconPriorityCount]{};
+    const uint8_t *ssid = nullptr;
     for (size_t i = 36; i < frame.size;) {
         if (frame.size - i < 2) return false;
-        const unsigned id = frame.data[i++], count = frame.data[i++];
-        if (count > frame.size - i) return false;
-        if (id == 0) {
-            if (sawSSID || count > sizeof(out.ssid)) return false;
-            sawSSID = true;
-            out.ssidLength = uint8_t(count);
-            copy(out.ssid,frame.data + i,count);
-            uint8_t visible = 0;
-            for (unsigned n = 0; n < count; ++n) visible |= out.ssid[n];
-            if (!visible) out.ssidLength = 0;
+        const auto *element = frame.data + i;
+        const unsigned bytes = 2u + element[1];
+        if (bytes > frame.size - i) return false;
+        if (element[0] == 0) {
+            if (ssid || element[1] > sizeof(out.ssid)) return false;
+            ssid = element;
         }
-        i += count;
+        if (compact) budget[beaconIEPriority(element)] += bytes;
+        i += bytes;
     }
-    if (!sawSSID) return false;
+    if (!ssid) return false;
+    uint8_t visible = 0;
+    for (unsigned n = 0; n < ssid[1]; ++n) visible |= ssid[2 + n];
+    out.ssidLength = visible ? ssid[1] : 0;
+    copy(out.ssid,ssid + 2,ssid[1]);
     copy(out.bssid,frame.data + 16,6);
     out.frequency = frequency;
     out.rssi = rssi;
     out.tsf = uint64_t(read32(frame.data + 24)) | uint64_t(read32(frame.data + 28)) << 32;
     out.beaconInterval = read16(frame.data + 32);
     out.capability = read16(frame.data + 34);
-    out.ieLength = uint16_t(frame.size - 36);
-    copy(out.ies,frame.data + 36,out.ieLength);
+    if (!compact) {
+        out.ieLength = uint16_t(frame.size - 36);
+        copy(out.ies,frame.data + 36,out.ieLength);
+        return true;
+    }
+    // The result ABI has 768 IE bytes. Reserve space for identity, security
+    // and station parameters first. Export complete elements in wire order.
+    size_t available = sizeof(out.ies);
+    for (auto &bytes : budget) {
+        if (bytes > available) bytes = available;
+        available -= bytes;
+    }
+    out.ieLength = 0;
+    for (size_t i = 36; i < frame.size;) {
+        const auto *element = frame.data + i;
+        const unsigned bytes = 2u + element[1];
+        auto &remaining = budget[beaconIEPriority(element)];
+        if (bytes <= remaining) {
+            copy(out.ies + out.ieLength,element,bytes);
+            out.ieLength += uint16_t(bytes);
+            remaining -= bytes;
+        }
+        i += bytes;
+    }
     return true;
 }
 }
