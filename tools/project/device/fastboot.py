@@ -1,6 +1,7 @@
 """Bounded USB Fastboot operations. No serial console or device profile required."""
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 import re
@@ -16,6 +17,7 @@ class Fastboot:
     executable: str = 'fastboot'
     timeout: float = 90
     commands: list[dict] = field(default_factory=list)
+    pack_oversize_efi: Callable[[bytes, int], Path] | None = None
 
     def run(self, *words: str, serial: str | None = None, timeout: float | None = None) -> str:
         argv = [self.executable] + (['-s', serial] if serial else []) + list(map(str, words))
@@ -99,8 +101,15 @@ class Fastboot:
         data = payload.read_bytes()
         check_efi(data)
         self.require_edk2(serial)
-        if len(data) > min(self.limit(serial, 'max-download-size'), MAX_IMAGE):
-            raise ValueError('EFI exceeds the Fastboot download limit; use a compressed boot image')
+        limit = min(self.limit(serial, 'max-download-size'), MAX_IMAGE)
+        if len(data) > limit:
+            if self.pack_oversize_efi is None:
+                raise ValueError('EFI exceeds the Fastboot download limit; use a compressed boot image')
+            payload = self.pack_oversize_efi(data, limit)
+            data = payload.read_bytes()
+            check_efi(data)
+            if len(data) > limit:
+                raise ValueError(f'packed EFI is {len(data)} bytes; Fastboot download limit is {limit}')
         self.run('stage', str(payload.resolve()), serial=serial)
         crc = zlib.crc32(data)
         output = self.run('oem', 'crc32', serial=serial)

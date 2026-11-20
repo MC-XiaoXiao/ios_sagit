@@ -10,6 +10,7 @@ import re
 import time
 
 from project.build.boot_format import check_efi
+from project.build.efi_ram import pack_ram_efi
 from project.device.fastboot import Fastboot
 from project.device import bridge, usb_console
 
@@ -60,6 +61,10 @@ def main(argv=None) -> int:
     parser.add_argument('--dt', type=Path, help='RAM Apple DT override with --kernel; requires an expected DT hash')
     parser.add_argument('--expected-dt-sha256', help='required DT identity, or dt_sha256 in --receipt')
     parser.add_argument('--expected-kernel-sha256', help='required SHA256 of the kernel override')
+    parser.add_argument('--expected-bridge-crc32', action='append', default=[], metavar='KIND=CRC32',
+                        help='require an embedded kernel, dt, ramdisk or trustcache CRC before overrides')
+    parser.add_argument('--require-boot-arg', metavar='NAME=VALUE',
+                        help='verify a unique running kernel boot argument before console commands')
     parser.add_argument('--timeout', type=float, default=45, help='Fastboot deadline in seconds')
     parser.add_argument('--console-seconds', type=float, default=90, help='total console readiness and command deadline')
     parser.add_argument('--command', action='append', default=[], help='root Bash command, executed once after readiness')
@@ -69,6 +74,19 @@ def main(argv=None) -> int:
         parser.error('timeouts must be finite and positive')
     if args.no_console and args.command:
         parser.error('--command requires console collection')
+    if args.no_console and args.require_boot_arg:
+        parser.error('--require-boot-arg requires console collection')
+    if args.require_boot_arg and not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]*=[A-Za-z0-9._-]+',
+                                                  args.require_boot_arg):
+        parser.error('--require-boot-arg requires a single NAME=VALUE token')
+    bridge_expected = {}
+    for item in args.expected_bridge_crc32:
+        kind, _, crc = item.partition('=')
+        if kind not in ('kernel', 'dt', 'ramdisk', 'trustcache') or not re.fullmatch(r'[a-fA-F0-9]{8}', crc):
+            parser.error('--expected-bridge-crc32 requires KIND=CRC32 with eight hexadecimal digits')
+        if kind in bridge_expected:
+            parser.error(f'duplicate --expected-bridge-crc32 for {kind}')
+        bridge_expected[kind] = crc.lower()
     if args.expected_kernel_sha256 and not args.kernel:
         parser.error('--expected-kernel-sha256 requires --kernel')
     if args.dt and not args.kernel:
@@ -153,13 +171,31 @@ def main(argv=None) -> int:
     report = {'success': False, 'persistent_written': False, 'uart_used': False,
               'input': str(args.efi.resolve()), 'sha256': digest, 'bytes': len(data),
               'phase': 'prepared', 'commands': client.commands, 'console_attempts': []}
+    del data
     if kernel_data is not None:
         report['kernel'] = {'input': str(args.kernel.resolve()), 'sha256': kernel_digest,
                             'bytes': len(kernel_data)}
     if dt_data is not None:
         report['dt'] = {'input': str(args.dt.resolve()), 'sha256': dt_digest, 'bytes': len(dt_data)}
+    if bridge_expected:
+        report['bridge_crc32'] = {'expected': bridge_expected, 'observed': {}}
+    if args.require_boot_arg:
+        report['required_boot_arg'] = args.require_boot_arg
     def save():
         (args.output / 'session.json').write_text(json.dumps(report, indent=2) + '\n')
+
+    def pack_oversize_efi(image: bytes, limit: int) -> Path:
+        if hashlib.sha256(image).hexdigest() != digest:
+            raise ValueError('EFI snapshot changed before packaging; no EFI uploaded')
+        report['phase'] = 'packing-efi'
+        save()
+        packed = args.output / 'packed.efi'
+        report['packed_efi'] = pack_ram_efi(image, packed, max_bytes=limit)
+        report['phase'] = 'launch-pending'
+        save()
+        return packed
+
+    client.pack_oversize_efi = pack_oversize_efi
     save()
     try:
         serial = client.select(args.serial, wait=True)
@@ -173,10 +209,22 @@ def main(argv=None) -> int:
         report['efi_launch_acknowledged'] = True
         report['phase'] = 'efi-launch-acknowledged'
         save()
-        if kernel_data is not None:
+        if kernel_data is not None or bridge_expected:
             report['phase'] = 'bridge-wait'
             save()
             wait_bridge(client, serial, args.timeout)
+        if bridge_expected:
+            report['phase'] = 'bridge-identity-pending'
+            save()
+            for kind, expected_crc in bridge_expected.items():
+                crc = client.getvar(serial, f'bridge-crc32:{kind}').lower()
+                report['bridge_crc32']['observed'][kind] = crc
+                if crc != expected_crc:
+                    raise ValueError(f'embedded bridge {kind} CRC32 differs: {crc} != {expected_crc}; '
+                                     'no override uploaded and boot was not continued')
+            report['bridge_identity_verified'] = True
+            save()
+        if kernel_data is not None:
             report['phase'] = 'kernel-upload-pending'
             save()
             report['kernel']['upload'] = bridge.upload(client, serial, 'kernel', kernel_snapshot)
@@ -188,7 +236,8 @@ def main(argv=None) -> int:
                 report['dt']['upload'] = bridge.upload(client, serial, 'dt', dt_snapshot)
                 report['phase'] = 'dt-verified'
                 save()
-            # No fallback to the EFI's bundled kernel after an uncertain upload.
+        if kernel_data is not None or bridge_expected:
+            # No continue after an uncertain upload or failed identity check.
             client.run('continue', serial=serial)
             report['kernel_boot_acknowledged'] = True
             report['phase'] = 'kernel-boot-requested'
@@ -231,7 +280,14 @@ def main(argv=None) -> int:
             report['phase'] = 'root-ready'
             report['root_bash_verified'] = True
             save()
-            if args.command:
+            commands = args.command
+            if args.require_boot_arg:
+                verify = ('boot_args=$(/usr/sbin/sysctl -n kern.bootargs) && '
+                          f'case " $boot_args " in *" {args.require_boot_arg} "*) true ;; '
+                          '*) printf "%s\\n" "Expected kernel boot argument is absent"; false ;; esac')
+                # Keep the check and the caller's commands on one CDC connection.
+                commands = [verify, *commands]
+            if commands:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise TimeoutError('console deadline expired before user commands; none sent')
@@ -242,8 +298,10 @@ def main(argv=None) -> int:
                     options += ['--serial', args.console_serial]
                 report['phase'] = 'commands-pending'
                 save()
-                if usb_console.main([*options, *args.command]):
+                if usb_console.main([*options, *commands]):
                     raise RuntimeError('USB command batch failed; see console.json; commands were not retried')
+                if args.require_boot_arg:
+                    report['boot_identity_verified'] = True
             report['phase'] = 'console-complete'
         report['success'] = True
         outcome = 'RAM EFI launch acknowledged' if args.no_console else 'RAM USB diagnostic session completed'
