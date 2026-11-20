@@ -27,7 +27,7 @@ void writeProperty(mach_port_t service, const char *name) {
     if (!value) return;
     const auto type = CFGetTypeID(value);
     if (type == CFStringGetTypeID()) {
-        char text[128];
+        char text[4097]; // Up to 1024 modem crash-reason characters in UTF-8.
         if (CFStringGetCString(static_cast<CFStringRef>(value), text, sizeof(text), kCFStringEncodingUTF8))
             printf("  %s=%s\n", name, text);
     } else if (type == CFBooleanGetTypeID()) {
@@ -76,7 +76,8 @@ bool diagnostics() {
         "WLANWMIScanProbeResponseCount", "WLANWMIScanBSSCount"};
     const char *const baseband[] = {"BasebandState", "BasebandHardwareReady", "BasebandBootStep",
         "BasebandBootResult", "BasebandBootFailure", "BasebandBootCleanupResult",
-        "BasebandRuntimeResult", "BasebandRuntimeFailure", "BasebandMissingRequirements",
+        "BasebandRuntimeResult", "BasebandRuntimeFailure", "BasebandCrashReason", "BasebandCrashReasonResult",
+        "BasebandCrashReasonBytes", "BasebandMissingRequirements",
         "BasebandFailedClockOperation", "BasebandFailedClockID", "BasebandFailedClockStatus",
         "BasebandFailedAXIStep", "BasebandFailedAXIPort", "BasebandFailedAXIResult",
         "BasebandSignalStep", "BasebandFailedSMEMItem", "BasebandFailedSMEMStatus",

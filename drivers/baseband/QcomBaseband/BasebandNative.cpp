@@ -36,6 +36,7 @@ struct NativeController::Context {
     bool rmtfsEnabled = true;
     bool linkStarted = false, stoppedByFault = false, gracefulStopping = false;
     bool reportedLocator = false, reportedWLANImage = false, reportedTransport = false;
+    bool reportedCrashReason = false;
     uint64_t lastSignalPoll = 0, linkDeadline = 0;
     uint32_t signalState = 0;
     Result signalResult = Result::NotReady, transportResult = Result::NotReady;
@@ -271,7 +272,18 @@ struct NativeController::Context {
         owner->setProperty("BasebandGLINKResult",uint32_t(transportResult),32);
         reportGLINK();
     }
+    void reportCrashReason() {
+        if (!signalsBound || reportedCrashReason || (!(signalState & SMP2P::Fatal) &&
+            !(__atomic_load_n(&abort,__ATOMIC_ACQUIRE) & WatchdogAbort))) return;
+        char text[1025];
+        uint32_t itemBytes = 0;
+        const auto r = signals.crashReason(handoff.epoch, text, sizeof(text), itemBytes);
+        owner->setProperty("BasebandCrashReasonResult", uint32_t(r), 32);
+        owner->setProperty("BasebandCrashReasonBytes", itemBytes, 32);
+        if (r == Result::OK) reportedCrashReason = owner->setProperty("BasebandCrashReason", text);
+    }
     void recordBootFailure(Result r) {
+        reportCrashReason();
         owner->setProperty("BasebandBootFailure",uint32_t(r),32);
         registers.report();
         reportPeer();
@@ -588,6 +600,10 @@ Result NativeController::start() {
     auto &c = *context;
     c.owner->removeProperty("BasebandBootFailure");
     c.owner->removeProperty("BasebandBootCleanupResult");
+    c.reportedCrashReason = false;
+    c.owner->removeProperty("BasebandCrashReason");
+    c.owner->removeProperty("BasebandCrashReasonResult");
+    c.owner->removeProperty("BasebandCrashReasonBytes");
     const auto r = c.boot.start(c.handoff.epoch, c.mba, c.modem, c.handoff.layout);
     c.registers.report();
     if (r == Result::OK) c.linkDeadline = c.registers.raw.nowUS() + 5000000;
@@ -601,6 +617,7 @@ Result NativeController::poll() {
     if (!context || context->boot.state() != State::Running || context->stoppedByFault) return Result::NotReady;
     const auto r = context->progress();
     if (r == Result::OK || r == Result::Busy || r == Result::NotReady) return r;
+    context->reportCrashReason();
     context->stoppedByFault = true; context->owner->setProperty("BasebandRuntimeFailure", uint32_t(r), 32);
     context->reportPeer();
     const auto stopped = stop();

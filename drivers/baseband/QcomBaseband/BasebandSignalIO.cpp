@@ -179,6 +179,32 @@ Result NativeSignals::sample(uint64_t generation, SMP2P::Observation &observatio
     return r;
 }
 const char *NativeSignals::sampleStage() const { return context ? context->sampleStage : "unbound"; }
+Result NativeSignals::crashReason(uint64_t generation, char *text, size_t capacity, uint32_t &itemBytes) {
+    itemBytes = 0;
+    if (!context || generation != context->epoch) return Result::Stale;
+    if (!text || capacity < 2) return Result::Invalid;
+    text[0] = '\0';
+    auto &c = *context;
+    // Linux qcom_q6v5 reads MPSS_CRASH_REASON_SMEM from the global heap.
+    QcomSMEMProtocol::Request request;
+    request.item = QcomSMEMProtocol::ModemCrashReason;
+    const auto status = c.smem->callPlatformFunction(QcomSMEMProtocol::Function, true, &request, c.owner, nullptr, nullptr);
+    if (status != kIOReturnSuccess) return converted(status);
+    if ((request.flags & QcomSMEMProtocol::Cached) || !request.mapping || !request.length ||
+        !range(request.offset, request.length, QcomSMEMProtocol::Bytes)) return Result::Invalid;
+    itemBytes = uint32_t(request.length);
+    const auto *data = static_cast<const volatile char *>(request.mapping);
+    const size_t limit = request.length < capacity - 1 ? size_t(request.length) : capacity - 1;
+    __asm__ volatile("dmb oshld" ::: "memory");
+    size_t copied = 0;
+    for (; copied < limit; ++copied) {
+        const auto ch = data[copied];
+        if (!ch) break;
+        text[copied] = ch;
+    }
+    text[copied] = '\0';
+    return copied ? Result::OK : Result::NotReady;
+}
 const char *NativeSignals::glinkStage() const { return context ? context->glinkStage : "unbound"; }
 Result NativeSignals::stopRequest(uint64_t generation, bool requested) {
     return !context || generation != context->epoch ? Result::Stale : SMP2P::stop(context->outbound, requested);
