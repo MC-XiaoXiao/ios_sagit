@@ -828,8 +828,10 @@ Result NativeController::poll() {
     if (!context || context->boot.state() != State::Running || context->stoppedByFault) return Result::NotReady;
     const auto r = context->progress();
     if (r == Result::OK || r == Result::Busy || r == Result::NotReady) return r;
+    const uint64_t failureTimeMS = context->registers.raw.nowUS() / 1000;
     context->reportCrashReason();
     context->stoppedByFault = true; context->owner->setProperty("BasebandRuntimeFailure", uint32_t(r), 32);
+    context->owner->setProperty("BasebandRuntimeFailureTimeMS", failureTimeMS, 64);
     context->reportPeer();
     const auto stopped = stop();
     return stopped == Result::OK ? r : Result::Quarantined;

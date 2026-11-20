@@ -87,7 +87,8 @@ bool diagnostics() {
         "WLANWMIScanProbeResponseCount", "WLANWMIScanBSSCount"};
     const char *const baseband[] = {"BasebandState", "BasebandHardwareReady", "BasebandBootStep",
         "BasebandBootResult", "BasebandBootFailure", "BasebandBootCleanupResult",
-        "BasebandRuntimeResult", "BasebandRuntimeFailure", "BasebandCrashReason", "BasebandCrashReasonResult",
+        "BasebandRuntimeResult", "BasebandRuntimeFailure", "BasebandRuntimeFailureTimeMS",
+        "BasebandCrashReason", "BasebandCrashReasonResult",
         "BasebandCrashReasonBytes", "BasebandCrashReasonSource", "BasebandCrashReasonGlobalIOReturn",
         "BasebandCrashReasonIOReturn", "BasebandCrashReasonStage",
         "BasebandCrashReasonLookupStage", "BasebandSupplementalCrashResult", "BasebandSupplementalCrashItem",
