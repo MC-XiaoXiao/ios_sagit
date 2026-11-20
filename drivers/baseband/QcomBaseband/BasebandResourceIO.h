@@ -19,7 +19,7 @@ public:
     Result acquire();
     Result validate();
     Result deassertReset();
-    Result quiesceAndReset();
+    Result quiesceAndReset(bool coreMayRun);
     Result release();
     bool close();
     bool quarantined() const;

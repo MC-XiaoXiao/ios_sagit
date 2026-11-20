@@ -42,6 +42,7 @@ struct NativeController::Context {
         RegisterIO raw;
         const char *step = nullptr;
         bool sawXO = false, sawPBL = false, sawMBA = false;
+        bool coreMayRun = false;
         uint32_t xo = 0, pbl = 0, mba = 0;
         explicit Registers(Context &owner) : c(owner) {}
         bool check() {
@@ -81,7 +82,11 @@ struct NativeController::Context {
             if (s == 1 && o == Q6::MBAImage) step = "q6-bootstrap";
             if (s == 1 && o == Q6::Command) step = v == 1 ? "mba-metadata" : "mpss-load";
             if (s == 0 && o == Q6::Power) step = "q6-power";
-            return check() && raw.write(s, o, v);
+            if (!check()) return false;
+            // Treat a failed/ambiguous STOP_CORE release as a possible DMA
+            // start. Reset-only shutdown is allowed before this store.
+            if (Q6::releasesCore(s, o, v)) coreMayRun = true;
+            return raw.write(s, o, v);
         }
         void report() {
             if (step) c.owner->setProperty("BasebandQ6Step",step);
@@ -325,7 +330,7 @@ struct NativeController::Context {
     }
     Result quiesceAndReset() {
         signals.disable();
-        const auto r = resources.quiesceAndReset();
+        const auto r = resources.quiesceAndReset(registers.coreMayRun);
         if (r != Result::OK) return pin();
         deasserted = gracefulStopping = false; return Result::OK;
     }

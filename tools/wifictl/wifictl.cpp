@@ -68,7 +68,8 @@ bool diagnostics() {
     const char *const baseband[] = {"BasebandState", "BasebandHardwareReady", "BasebandBootStep",
         "BasebandBootResult", "BasebandRuntimeResult", "BasebandMissingRequirements",
         "BasebandFailedClockOperation", "BasebandFailedClockID", "BasebandFailedClockStatus",
-        "BasebandFailedAXIPort", "BasebandSignalStep", "BasebandFailedSMEMItem", "BasebandFailedSMEMStatus",
+        "BasebandFailedAXIStep", "BasebandFailedAXIPort", "BasebandFailedAXIResult",
+        "BasebandSignalStep", "BasebandFailedSMEMItem", "BasebandFailedSMEMStatus",
         "BasebandQ6Step", "BasebandQ6XOStatus", "BasebandPBLStatus", "BasebandMBAStatus",
         "BasebandNativeQuarantined", "BasebandResourcesQuarantined",
         "BasebandPDMapperReady"};

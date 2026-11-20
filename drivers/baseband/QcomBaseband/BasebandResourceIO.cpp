@@ -80,23 +80,22 @@ Result NativeResources::preflight() {
 Result NativeResources::acquire() { return !context ? Result::NotReady : result(context->lease.acquire()); }
 Result NativeResources::validate() { return !context ? Result::NotReady : result(context->lease.validate()); }
 Result NativeResources::deassertReset() {
-    if (!context) return Result::NotReady;
-    auto r = context->lease.activate();
-    if (r != Result::OK || !context->allowColdReset) return result(r);
-    // Use the now-clocked TCSR port status to admit the cold Q6 boot.
-    context->owner->setProperty("BasebandBootStep","mss-axi-idle");
-    uint32_t port = 0;
-    r = context->axi.waitIdle(port);
-    if (r != Result::OK) context->owner->setProperty("BasebandFailedAXIPort",port,32);
-    return result(r);
+    // MSM8998 has no QACCEPT phase. IDLE is a stop/drain observation
+    // and need not be asserted while the Q6 core is still stopped.
+    return context ? result(context->lease.activate()) : Result::NotReady;
 }
-Result NativeResources::quiesceAndReset() {
+Result NativeResources::quiesceAndReset(bool coreMayRun) {
     if (!context || !context->lease.ready()) return Result::NotReady;
     const auto r = validate();
     if (r != Result::OK) return r;
-    // Before interfaces are enabled the Q6 boot sequence has not run, or
-    // activate() already reset it after a failed gate operation.
-    return result(context->lease.interfacesReady() ? context->axi.quiesceAndReset() : context->axi.heldReset());
+    const auto host = context->owner;
+    const auto shutdown = context->axi.quiesceAndReset(coreMayRun);
+    if (shutdown != Result::OK) {
+        host->setProperty("BasebandFailedAXIStep",context->axi.lastFailedStep());
+        host->setProperty("BasebandFailedAXIPort",context->axi.lastFailedPort(),32);
+        host->setProperty("BasebandFailedAXIResult",uint32_t(context->axi.lastFailure()),32);
+    }
+    return result(shutdown);
 }
 Result NativeResources::release() {
     return !context ? Result::NotReady : quarantined() ? Result::Quarantined : result(context->lease.release());

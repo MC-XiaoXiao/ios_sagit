@@ -10,8 +10,13 @@ constexpr uint64_t Base = 0x04080000, RMBBase = 0x04180000;
 constexpr uint32_t Aperture = 0x1000, RMBAperture = 0x1000;
 constexpr uint32_t Reset = 0x14, GFMux = 0x20, Power = 0x30, Memory = 0x34,
     XO = 0x38, Strap = 0x110;
+constexpr uint32_t StopCore = 1u, CoreReset = 2u, BusReset = 4u;
 constexpr uint32_t MBAImage = 0, PBLStatus = 4, Command = 8, MBAStatus = 12,
     Metadata = 16, CodeStart = 20, CodeLength = 24;
+
+constexpr bool releasesCore(unsigned space, uint32_t offset, uint32_t value) {
+    return space == 0 && offset == Reset && !(value & StopCore);
+}
 
 // Caller holds clocks/CX/MX and has already acquired memory ownership and
 // deasserted GCC MSS_RESTART. This routine does not use the GPU's PAS ID 13.
@@ -45,7 +50,7 @@ public:
         if (!mba || (mba & 4095) || mba > UINT32_MAX) return Result::Invalid;
         if (!io.write(1, MBAImage, uint32_t(mba)) || !io.write(0, Strap, 0x20))
             return Result::IO;
-        Result r = modify(0, Reset, 0, 7);
+        Result r = modify(0, Reset, 0, StopCore | CoreReset | BusReset);
         if (r != Result::OK) return r;
         if ((r = modify(0, XO, 0, 1)) != Result::OK) return r;
         if ((r = wait(0, XO, 1u << 31, 0, 200)) != Result::OK) return r;
@@ -66,9 +71,9 @@ public:
         }
         if ((r = modify(0, Power, 1u << 21, 0)) != Result::OK ||
             (r = modify(0, Power, 1u << 20, 0)) != Result::OK ||
-            (r = modify(0, Reset, 2, 0)) != Result::OK ||
+            (r = modify(0, Reset, CoreReset, 0)) != Result::OK ||
             (r = modify(0, GFMux, 0, 2)) != Result::OK ||
-            (r = modify(0, Reset, 1, 0)) != Result::OK) return r;
+            (r = modify(0, Reset, StopCore, 0)) != Result::OK) return r;
         // PBL returns 1 on success; any other nonzero status is a failure.
         const uint64_t start = io.nowUS();
         for (unsigned i = 0; i <= 1000000; ++i) {
