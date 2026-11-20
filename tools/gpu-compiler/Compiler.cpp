@@ -53,6 +53,7 @@ bool compileEntries(const std::vector<Entry> &entries,uint64_t registry,std::vec
             info.bufferMask=entry.reflection.bufferMask;info.writeMask=entry.reflection.writeMask;
             info.instanceMask=entry.reflection.instanceMask;
             info.textureBindings=entry.reflection.textureBindings;
+            info.bufferBindings=entry.reflection.bufferBindings;
             if(info.framebufferMask&~entry.reflection.framebufferMask) {
                 error=entry.name+": undeclared framebuffer input";out.clear();return false;
             }

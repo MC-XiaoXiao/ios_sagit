@@ -1248,7 +1248,23 @@ public:
       }
       if (stage==1 && !position) fail("missing position output");
     }
-    std::set<unsigned> seen, slots, threadgroupSlots;
+    uint32_t logicalBufferMask=0;
+    for(auto &operand:args->operands()) {
+      auto *desc=node(operand);
+      if(!enabled(desc) || !has(desc,"air.buffer"))continue;
+      auto at=number(desc->getOperand(0));
+      if(at>=f.arg_size())fail("buffer argument index");
+      auto *type=f.getArg(unsigned(at))->getType();
+      if(!type->isPointerTy())fail("buffer argument type");
+      if(type->getPointerAddressSpace()==3)continue;
+      auto logical=number(field(desc,"air.location_index"));
+      if(logical>=QGPU_METAL_BUFFER_BINDING_COUNT || (logicalBufferMask&(1u<<logical)))
+        fail("invalid or duplicate Metal buffer binding");
+      logicalBufferMask|=1u<<logical;
+    }
+    GPU::Shader::BufferBindingMap bufferSlots;
+    if(!bufferSlots.addMask(logicalBufferMask))fail("more than eight enabled buffer bindings");
+    std::set<unsigned> seen, threadgroupSlots;
     std::set<std::string> computeInputs;
     GPU::Compiler::GraphicsTextureBindings textureSlots;
     if(stage) {
@@ -1275,13 +1291,12 @@ public:
         auto *location = field(desc, "air.location_index");
         if (!location)
           fail("missing buffer binding");
-        auto slot = number(location);
-        if (slot >= 8 || !arg->getType()->isPointerTy())
-          fail("unsupported buffer slot/type/stage");
+        auto logical = number(location);
         unsigned space = arg->getType()->getPointerAddressSpace();
         if ((space != 1 && space != 2 && space != 3) || (space==3 && stage) ||
-            !(space==3?threadgroupSlots:slots).insert(slot).second)
+            (space==3 && (logical>=GPU::Shader::MaxBindings || !threadgroupSlots.insert(unsigned(logical)).second)))
           fail("invalid or duplicate device/constant/threadgroup binding");
+        const unsigned slot=space==3?unsigned(logical):bufferSlots.physical(unsigned(logical));
         if (layout.getPointerSizeInBits(space) != 64)
           fail("buffer address space must use 64-bit AIR pointers");
         if (auto *addressSpace = field(desc, "air.address_space"))
@@ -1441,6 +1456,7 @@ public:
                         {"framebufferMask",framebufferMask},
                         {"imageUintMask",imageUintMask},
                         {"textureBindings",textureSlots.encoding()},
+                        {"bufferBindings",int64_t(bufferSlots.encoding(bufferMask))},
                         {"varyings",std::move(interface)},
                         {"strides", std::move(sizes)},
                         {"glsl", "#version 430\n" + std::string(usesHalf?"#extension GL_AMD_gpu_shader_half_float : require\n":"") + std::string(usesDiscard?"#extension GL_EXT_demote_to_helper_invocation : require\n":"") + (usesSIMD?GPU::Compiler::simdHeader():std::string()) + declarations +

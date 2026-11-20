@@ -40,6 +40,24 @@ bool has(LLVMValueRef n,const std::string &key) { for (auto v:node(n)) if (text(
 LLVMValueRef field(LLVMValueRef n,const std::string &key) {
     auto a=node(n);for (size_t i=0;i+1<a.size();++i) if (text(a[i])==key) return a[i+1];return nullptr;
 }
+Shader::BufferBindingMap airBufferBindings(LLVMValueRef function,const std::vector<LLVMValueRef> &declarations) {
+    uint32_t logicalMask=0;
+    for(auto md:declarations) {
+        if(!AIRSpecialization::enabled(md) || (!has(md,"air.buffer") && !has(md,"air.visible_function_table")))continue;
+        auto at=number(node(md).at(0));
+        if(at>=LLVMCountParams(function))fail("buffer argument index");
+        auto type=LLVMTypeOf(LLVMGetParam(function,unsigned(at)));
+        if(LLVMGetTypeKind(type)!=LLVMPointerTypeKind)fail("buffer argument type");
+        if(LLVMGetPointerAddressSpace(type)==3)continue;
+        auto logical=number(field(md,"air.location_index"));
+        if(logical>=QGPU_METAL_BUFFER_BINDING_COUNT || (logicalMask&(1u<<logical)))
+            fail("invalid or duplicate Metal buffer binding");
+        logicalMask|=1u<<logical;
+    }
+    Shader::BufferBindingMap bindings;
+    if(!bindings.addMask(logicalMask))fail("more than eight enabled buffer bindings");
+    return bindings;
+}
 unsigned lanes(LLVMTypeRef t) { return LLVMGetTypeKind(t)==LLVMVectorTypeKind?LLVMGetVectorSize(t):1; }
 LLVMTypeRef scalar(LLVMTypeRef t) { return LLVMGetTypeKind(t)==LLVMVectorTypeKind?LLVMGetElementType(t):t; }
 bool integer(LLVMTypeRef t,unsigned bits) { return LLVMGetTypeKind(t)==LLVMIntegerTypeKind && LLVMGetIntTypeWidth(t)==bits; }
@@ -892,27 +910,29 @@ public:
             }
             if (stage==1 && !position) fail("missing position output");
         }
-        std::set<unsigned> seen,slots,threadgroupSlots,attributeSlots;
+        const auto arguments=node(desc[2]);
+        const auto bufferSlots=airBufferBindings(f,arguments);
+        std::set<unsigned> seen,threadgroupSlots,attributeSlots;
         std::set<std::string> computeInputs;
         GraphicsTextureBindings textureSlots;
         if(stage) {
-            for(auto md:node(desc[2]))if(AIRSpecialization::enabled(md) && has(md,"air.texture"))
+            for(auto md:arguments)if(AIRSpecialization::enabled(md) && has(md,"air.texture"))
                 if(!textureSlots.add(number(field(md,"air.location_index"))))fail("invalid/duplicate texture binding or more than eight enabled textures");
             textureSlots.prepare();e.reflection.textureBindings=textureSlots.encoding();
         }
-        for (auto md:node(desc[2])) {
+        for (auto md:arguments) {
             if(has(md,"air.raster_order_group"))fail("raster-order groups require fragment interlock support");
             auto a=node(md);if (a.size()<2) fail("truncated parameter metadata");auto n=number(a[0]);
             if (n>=LLVMCountParams(f) || !seen.insert((unsigned)n).second) fail("invalid/duplicate parameter");
             auto arg=LLVMGetParam(f,(unsigned)n);auto t=LLVMTypeOf(arg);Value v;
             if(!AIRSpecialization::enabled(md)){v.kind=Value::Unavailable;values[arg]=v;continue;}
             if ((has(md,"air.buffer") || has(md,"air.visible_function_table"))) {
-                auto slot=number(field(md,"air.location_index"));
-                if (slot>=8 || LLVMGetTypeKind(t)!=LLVMPointerTypeKind) fail("unsupported buffer binding");
+                const auto logical=number(field(md,"air.location_index"));
                 unsigned space=LLVMGetPointerAddressSpace(t);
                 if ((space!=1 && space!=2 && space!=3) || (space==3 && stage) ||
-                    !(space==3?threadgroupSlots:slots).insert((unsigned)slot).second ||
+                    (space==3 && (logical>=Shader::MaxBindings || !threadgroupSlots.insert(unsigned(logical)).second)) ||
                     LLVMPointerSizeForAS(layout,space)!=8 || (field(md,"air.address_space") && number(field(md,"air.address_space"))!=space)) fail("invalid or duplicate buffer address space/binding");
+                const unsigned slot=space==3?unsigned(logical):bufferSlots.physical(unsigned(logical));
                 bool readonly=has(md,"air.read") || space==2 || LLVMGetEnumAttributeAtIndex(f,unsigned(n)+1,LLVMGetEnumAttributeKindForName("readonly",8));
                 if ((!readonly && !has(md,"air.write") && !has(md,"air.read_write")) || (stage==1 && !readonly) || (space==3 && readonly)) fail("unsupported buffer access");
                 auto kind=has(md,"air.visible_function_table")?std::string("uint"):text(field(md,"air.arg_type_name"));unsigned n=bufferComponents(kind),stride=4;
@@ -1004,6 +1024,7 @@ public:
         if (controlFlow) flowBody();
         else for (auto i=LLVMGetFirstInstruction(LLVMGetFirstBasicBlock(f));i;i=LLVMGetNextInstruction(i)) instruction(i);
         for (unsigned i=0;i<8;++i) if (!(e.reflection.bufferMask&(1u<<i))) e.reflection.strides[i]=0;
+        e.reflection.bufferBindings=bufferSlots.encoding(e.reflection.bufferMask);
         e.glsl="#version 430\n"+std::string(usesHalf?"#extension GL_AMD_gpu_shader_half_float : require\n":"")+std::string(usesDiscard?"#extension GL_EXT_demote_to_helper_invocation : require\n":"")+(usesSIMD?simdHeader():std::string())+header+"void main() {\n"+framebufferInputs+body+"}\n";return e;
     }
 };

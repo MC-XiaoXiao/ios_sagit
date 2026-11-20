@@ -41,6 +41,7 @@ class Direct {
     nir_builder b{};
     std::map<LLVMValueRef, NV> values;
     std::map<LLVMValueRef, NB> buffers;
+    Shader::BufferBindingMap bufferSlots;
     std::map<LLVMValueRef, unsigned> rootIDs;
     std::map<LLVMValueRef, AIRTextureBinding> textures;
     std::map<LLVMValueRef, unsigned> samplers;
@@ -1320,6 +1321,7 @@ class Direct {
         for (unsigned slot = 0; slot < 8; ++slot)
             if (!(reflection.bufferMask & (1u << slot)))
                 reflection.strides[slot] = 0;
+        reflection.bufferBindings=bufferSlots.encoding(reflection.bufferMask);
         nir_shader_gather_info(b.shader, b.impl);
         auto result = b.shader;
         b.shader = nullptr;
@@ -1332,6 +1334,7 @@ void Direct::interface(LLVMValueRef metadata) {
     if (desc.size() != 3)
         fail("NIR entry metadata");
     auto declarations = node(desc[2]);
+    bufferSlots=airBufferBindings(f,declarations);
     auto result = LLVMGetReturnType(LLVMGlobalGetValueType(f));
     auto out = node(desc[1]);
     if (!stage && (LLVMGetTypeKind(result) != LLVMVoidTypeKind || !out.empty()))
@@ -1442,13 +1445,14 @@ void Direct::interface(LLVMValueRef metadata) {
         }
         reflection.flags|=QGPU_TILE_SHADER;
     }
-    std::set<unsigned> seen, bufferSlots, sharedSlots, samplerSlots, framebufferSlots, attributeSlots;
+    std::set<unsigned> seen, sharedSlots, samplerSlots, framebufferSlots, attributeSlots;
     std::set<std::string> systemInputs;
     for (auto md : declarations) {
         auto fields = node(md);
-        unsigned at = number(fields.at(0));
-        if (at >= LLVMCountParams(f) || !seen.insert(at).second)
+        const auto argument = number(fields.at(0));
+        if (argument >= LLVMCountParams(f) || !seen.insert(unsigned(argument)).second)
             fail("NIR argument index");
+        const unsigned at=unsigned(argument);
         auto a = LLVMGetParam(f, at);
         auto t = LLVMTypeOf(a);
         NV value;
@@ -1465,15 +1469,14 @@ void Direct::interface(LLVMValueRef metadata) {
                 LLVMGetPointerAddressSpace(LLVMStructGetTypeAtIndex(t,0))!=4)fail("NIR implicit imageblock handle shape");
             value.kind=NV::Unavailable;
         } else if ((has(md, "air.buffer") || has(md,"air.visible_function_table"))) {
-            if (LLVMGetTypeKind(t) != LLVMPointerTypeKind)
-                fail("NIR buffer parameter type");
-            unsigned slot = number(field(md, "air.location_index"));
+            const auto logical=number(field(md,"air.location_index"));
             auto space = LLVMGetPointerAddressSpace(t);
-            if (slot >= 8 || (space != 1 && space != 2 && space != 3) || (space == 3 && stage) ||
-                !(space == 3 ? sharedSlots : bufferSlots).insert(slot).second ||
+            if ((space != 1 && space != 2 && space != 3) || (space == 3 && stage) ||
+                (space == 3 && (logical>=Shader::MaxBindings || !sharedSlots.insert(unsigned(logical)).second)) ||
                 LLVMPointerSizeForAS(layout, space) != 8 ||
                 (field(md, "air.address_space") && number(field(md, "air.address_space")) != space))
                 fail("NIR buffer metadata");
+            const unsigned slot=space==3?unsigned(logical):bufferSlots.physical(unsigned(logical));
             bool readonly = space == 2 || has(md, "air.read") || LLVMGetEnumAttributeAtIndex(f,at+1,LLVMGetEnumAttributeKindForName("readonly",8));
             if ((!readonly && !has(md, "air.write") && !has(md, "air.read_write")) ||
                 (stage == 1 && !readonly) || (space == 3 && readonly))
@@ -2892,6 +2895,7 @@ void mergeReflection(QGPUProgramImage &image, const QGPUProgramDescription &refl
         p.writeMask = reflection.writeMask;
         p.instanceMask = reflection.instanceMask;
         p.textureBindings = reflection.textureBindings;
+        p.bufferBindings = reflection.bufferBindings;
         p.flags|=reflection.flags&QGPU_SIMD_MATRIX;
         if(reflection.flags&QGPU_TILE_SHADER) {
             p.flags|=QGPU_TILE_SHADER|QGPU_DISPATCH_GEOMETRY;

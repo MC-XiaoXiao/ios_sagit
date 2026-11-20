@@ -26,6 +26,8 @@
 // A5xx shares SB4_SSBO between graphics stages. Metal binding namespaces are
 // independent: VS uses [0,8), FS uses [8,16); CS has its own state block.
 #define QGPU_STAGE_BUFFER_COUNT 8u
+// AIR and Metal use 31 logical indices. A stage can use eight at a time.
+#define QGPU_METAL_BUFFER_BINDING_COUNT 31u
 #define QGPU_STAGE_TEXTURE_COUNT 8u
 // Metal binding indices are independent of the shader's compact descriptor
 // set. At most eight textures may be enabled by one specialized AIR entry.

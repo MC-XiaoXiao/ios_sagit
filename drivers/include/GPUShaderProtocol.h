@@ -324,6 +324,7 @@ struct Program {
     uint32_t privateBytes; // per physical fiber and shader stage; not threadgroup memory
     QGPUAuxConstants aux;
     QGPUUniformConstants ubo;
+    uint64_t bufferBindings; // Physical slots index the packed Metal buffer bindings.
     const uint32_t *code, *immediates;
     const char *name;
     const Program *msaa;
@@ -333,6 +334,61 @@ struct Program {
 inline const Program &rasterProgram(const Program &p,uint32_t samples) {
     return samples>1 && p.msaa?*p.msaa:p;
 }
+// Each physical slot stores logical index + 1. Zero preserves identity.
+inline constexpr unsigned bufferBinding(uint64_t mapping,unsigned physical) {
+    const unsigned encoded=(mapping>>(physical*5))&31u;
+    return encoded?encoded-1:physical;
+}
+inline bool validBufferBindings(uint32_t mask,uint64_t mapping) {
+    if(mask>>MaxBindings || mapping>>(MaxBindings*5))return false;
+    if(!mapping)return true;
+    uint32_t logicalMask=0;
+    for(unsigned physical=0;physical<MaxBindings;++physical) {
+        const unsigned encoded=(mapping>>(physical*5))&31u;
+        if(!(mask&(1u<<physical))) {if(encoded)return false;continue;}
+        const unsigned logical=bufferBinding(mapping,physical);
+        if(encoded==physical+1 || (logicalMask&(1u<<logical)))return false;
+        logicalMask|=1u<<logical;
+    }
+    return true;
+}
+class BufferBindingMap {
+    uint32_t mask;
+    uint64_t mapping;
+public:
+    BufferBindingMap(uint32_t physicalMask=0,uint64_t bindings=0):mask(physicalMask),mapping(bindings) {}
+    unsigned physical(unsigned logical) const {
+        for(unsigned slot=0;slot<MaxBindings;++slot)
+            if((mask&(1u<<slot)) && bufferBinding(mapping,slot)==logical)return slot;
+        return MaxBindings;
+    }
+    unsigned add(unsigned logical) {
+        if(logical>=QGPU_METAL_BUFFER_BINDING_COUNT)return MaxBindings;
+        unsigned slot=physical(logical);
+        if(slot!=MaxBindings)return slot;
+        if(logical<MaxBindings && !(mask&(1u<<logical)))slot=logical;
+        else {
+            slot=0;
+            while(slot<MaxBindings && (mask&(1u<<slot)))++slot;
+        }
+        if(slot==MaxBindings)return slot;
+        mask|=1u<<slot;
+        if(logical!=slot)mapping|=uint64_t(logical+1)<<(slot*5);
+        return slot;
+    }
+    bool addMask(uint32_t logicalMask) {
+        if(logicalMask>>QGPU_METAL_BUFFER_BINDING_COUNT)return false;
+        for(unsigned logical=0;logical<QGPU_METAL_BUFFER_BINDING_COUNT;++logical)
+            if((logicalMask&(1u<<logical)) && add(logical)==MaxBindings)return false;
+        return true;
+    }
+    uint64_t encoding(uint32_t activeMask) const {
+        uint64_t result=0;
+        for(unsigned slot=0;slot<MaxBindings;++slot)
+            if(activeMask&(1u<<slot))result|=mapping&(uint64_t(31)<<(slot*5));
+        return result;
+    }
+};
 template<class P> inline uint32_t graphicsReadMask(const P &p) {return p.sampleMask|p.fetchMask;}
 template<class P> inline unsigned textureBinding(const P &p,unsigned physical) {
     return p.textureBindings?(p.textureBindings>>(physical*4))&15u:physical;
@@ -436,6 +492,7 @@ inline bool sameSemantic(const QGPUVarying &a, const QGPUVarying &b) {
 template<class P> inline uint32_t baseMemoryConstantWords(const P &p);
 template<class P> inline uint32_t memoryConstantWords(const P &p);
 template<class P> inline bool validInterface(const P &p) {
+    if(!validBufferBindings(p.bufferMask,p.bufferBindings))return false;
     GPU::PrivateMemory::Plan privateMemory;
     if(!GPU::PrivateMemory::plan(p.stage,p.privateBytes,privateMemory))return false;
     if(!GPU::AuxConstants::valid(p,memoryConstantWords(p)) ||

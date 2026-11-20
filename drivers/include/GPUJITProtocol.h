@@ -26,7 +26,8 @@
     QGPUConstantWindow constantWindows[QGPU_MAX_CONSTANT_WINDOWS]; \
     uint32_t privateBytes; \
     QGPUAuxConstants aux; \
-    QGPUUniformConstants ubo
+    QGPUUniformConstants ubo; \
+    uint64_t bufferBindings
 typedef struct QGPUProgramDescription { QGPU_PROGRAM_FIELDS; } QGPUProgramDescription;
 typedef struct QGPUProgramVariant {
     QGPUProgramDescription info;
@@ -50,7 +51,7 @@ typedef struct QGPUProgramImage {
 #include <GPUShaderProtocol.h>
 #include <stddef.h>
 namespace GPU { namespace JIT {
-constexpr uint32_t Version = 48, MaxPrograms = 256, FirstID = 0x80000000;
+constexpr uint32_t Version = 49, MaxPrograms = 256, FirstID = 0x80000000;
 constexpr uint32_t UploadChunkBytes=64*1024, UploadChunks=2;
 constexpr uint32_t uploadChunkBytes(unsigned index) {
     return index>=UploadChunks || index*UploadChunkBytes>=sizeof(QGPUProgramImage)?0:
@@ -59,10 +60,11 @@ constexpr uint32_t uploadChunkBytes(unsigned index) {
 }
 enum Selector : uint32_t { RegisterProgram = 0x1000, DeleteProgram = 0x1001 };
 struct ProgramData { uint32_t version, id; };
-static_assert(sizeof(QGPUVarying)==40 && sizeof(QGPUProgramDescription) == 2744 && sizeof(QGPUProgramImage) == 117592, "JIT image ABI");
+static_assert(sizeof(QGPUVarying)==40 && sizeof(QGPUProgramDescription) == 2752 && sizeof(QGPUProgramImage) == 117624, "JIT image ABI");
 static_assert(sizeof(QGPUProgramImage)<=UploadChunks*UploadChunkBytes && uploadChunkBytes(1)>0,"bounded two-part shader upload");
 static_assert(offsetof(Shader::Program, strides) == offsetof(QGPUProgramDescription, strides) &&
-              offsetof(Shader::Program, code) >= sizeof(QGPUProgramDescription), "program prefix ABI");
+              offsetof(Shader::Program, bufferBindings) == offsetof(QGPUProgramDescription, bufferBindings) &&
+              offsetof(Shader::Program, code) == sizeof(QGPUProgramDescription), "program prefix ABI");
 inline bool validDescription(const QGPUProgramDescription &p) {
     GPU::PrivateMemory::Plan privateMemory;
     if(!GPU::PrivateMemory::plan(p.stage,p.privateBytes,privateMemory))return false;
@@ -108,7 +110,7 @@ inline bool emptyVariant(const QGPUProgramVariant &variant) {
     return true;
 }
 inline bool compatibleConstantWindow(const QGPUProgramDescription &p,const QGPUProgramDescription &w) {
-    if(!validDescription(w) || p.stage!=Shader::Fragment || !p.constantWindowCount ||
+    if(!validDescription(w) || p.stage!=Shader::Fragment || !p.constantWindowCount || w.bufferBindings!=p.bufferBindings ||
         w.flags!=(p.flags|QGPU_CONSTANT_WINDOWS_REQUIRED))return false;
     const uint32_t a[]={p.stage,p.bufferMask,p.writeMask,p.imageUintMask,p.instanceMask,p.varyingCount,p.framebufferMask,
         p.textureBindings,p.textureCount,p.sampleMask,p.samplerMask,p.explicitSamplerMask,p.cubeSamplerMask,
@@ -146,7 +148,7 @@ inline bool valid(const QGPUProgramImage &image, uint64_t registry) {
         return emptyVariant(image.msaa) && emptyVariant(image.constantWindow) && emptyVariant(image.msaaConstantWindow);
     }
     if (m.stage!=p.stage || !(m.sampleFlags&QGPU_SAMPLE_MSAA) || (m.flags&QGPU_CONSTANT_WINDOWS_REQUIRED) || !validDescription(m) ||
-        m.bufferMask!=p.bufferMask || m.writeMask!=p.writeMask || m.instanceMask!=p.instanceMask || m.varyingCount!=p.varyingCount || m.framebufferMask!=p.framebufferMask || m.textureBindings!=p.textureBindings ||
+        m.bufferMask!=p.bufferMask || m.writeMask!=p.writeMask || m.instanceMask!=p.instanceMask || m.varyingCount!=p.varyingCount || m.framebufferMask!=p.framebufferMask || m.textureBindings!=p.textureBindings || m.bufferBindings!=p.bufferBindings ||
         ((m.flags^p.flags)&(QGPU_FRAMEBUFFER_TILE_ORIGIN|QGPU_TILE_SHADER|QGPU_SIMD_MATRIX))) return false;
     for (unsigned i=0;i<8;++i) if (m.strides[i]!=p.strides[i]) return false;
     if(m.constantWindowCount!=p.constantWindowCount)return false;

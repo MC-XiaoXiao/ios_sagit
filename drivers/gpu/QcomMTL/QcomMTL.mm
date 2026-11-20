@@ -847,6 +847,7 @@ static bool visibleTableMatches(QcomMTLBuffer *,QcomMTLFunction *);
     uint32_t _samples,_alphaToCoverage;
     GPU::Shader::RenderState _state;
     GPU::Shader::Draw _vertexInput;
+    uint64_t _vertexBufferBindings;
 }
 @property (atomic, strong) NSString *label;
 - (instancetype)initWithDevice:(QcomMTLDevice *)device descriptor:(MTLRenderPipelineDescriptor *)descriptor;
@@ -882,7 +883,7 @@ static bool visibleTableMatches(QcomMTLBuffer *,QcomMTLFunction *);
     MetalLifetime::Reference<QcomMTLTexture *> _tileTargets[8];
     QcomMTLCommandBuffer *_buffer; MetalLifetime::Reference<QcomMTLComputePipeline *> _pipeline;
     QcomMTLEncoderScope *_scope;
-    MetalLifetime::Reference<QcomMTLBuffer *> _buffers[GPU::Shader::MaxBindings]; NSUInteger _offsets[GPU::Shader::MaxBindings];
+    MetalLifetime::Reference<QcomMTLBuffer *> _buffers[QGPU_METAL_BUFFER_BINDING_COUNT]; NSUInteger _offsets[QGPU_METAL_BUFFER_BINDING_COUNT];
     uint32_t _threadgroupLengths[GPU::Shader::MaxBindings];
     MetalLifetime::Reference<QcomMTLTexture *> _textures[QGPU_COMPUTE_IMAGE_COUNT];
     MetalLifetime::Reference<QcomMTLSampler *> _samplers[QGPU_COMPUTE_IMAGE_COUNT];
@@ -909,8 +910,8 @@ static bool visibleTableMatches(QcomMTLBuffer *,QcomMTLFunction *);
     QcomMTLBuffer *_resolveParameters[2];
     const GPU::Shader::Program *_planeResolvePrograms[2];
     uint32_t _samples;
-    MetalLifetime::Reference<QcomMTLBuffer *> _buffers[GPU::Shader::MaxBindings]; NSUInteger _offsets[GPU::Shader::MaxBindings];
-    MetalLifetime::Reference<QcomMTLBuffer *> _fragmentBuffers[GPU::Shader::MaxBindings]; NSUInteger _fragmentOffsets[GPU::Shader::MaxBindings];
+    MetalLifetime::Reference<QcomMTLBuffer *> _buffers[QGPU_METAL_BUFFER_BINDING_COUNT]; NSUInteger _offsets[QGPU_METAL_BUFFER_BINDING_COUNT];
+    MetalLifetime::Reference<QcomMTLBuffer *> _fragmentBuffers[QGPU_METAL_BUFFER_BINDING_COUNT]; NSUInteger _fragmentOffsets[QGPU_METAL_BUFFER_BINDING_COUNT];
     MTLScissorRect _scissor; BOOL _ended;
     GPU::Shader::RenderState _state; BOOL _emptyViewport;
     MTLViewport _viewport;
@@ -1873,7 +1874,7 @@ QcomMTLLibrary *compileLibrary(QcomMTLDevice *device, NSData *data, BOOL msl, NS
     value.maxFramebufferStorageBits = 32*QGPU_COLOR_TARGET_COUNT;
     value.maxColorAttachments = QGPU_COLOR_TARGET_COUNT;
     value.maxVertexAttributes = QGPU_MAX_ATTRIBUTES;
-    value.maxVertexBuffers = value.maxFragmentBuffers = value.maxComputeBuffers = GPU::Shader::MaxBindings;
+    value.maxVertexBuffers = value.maxFragmentBuffers = value.maxComputeBuffers = QGPU_METAL_BUFFER_BINDING_COUNT;
     value.maxVertexTextures=QGPU_METAL_TEXTURE_BINDING_COUNT;value.maxVertexSamplers=QGPU_STAGE_SAMPLER_COUNT;
     value.maxVertexInlineDataSize=value.maxFragmentInlineDataSize=value.maxComputeInlineDataSize=4096;
     value.maxConstantBufferArguments=8;
@@ -3967,15 +3968,24 @@ static bool visibleTableMatches(QcomMTLBuffer *buffer,QcomMTLFunction *function)
     }
     if(!attachmentPresent)return nil;
     const auto &vp=*vertex->_program;
+    uint32_t logicalFetchMask=0;
     for (unsigned i=0;i<QGPU_MAX_ATTRIBUTES;++i) if (vp.attributeMask&(1u<<i)) {
-        auto attribute=d.vertexDescriptor.attributes[i];if (!attribute || attribute.bufferIndex>=GPU::Shader::MaxBindings ||
+        auto attribute=d.vertexDescriptor.attributes[i];if (!attribute || attribute.bufferIndex>=QGPU_METAL_BUFFER_BINDING_COUNT ||
             attribute.offset>2047 || attribute.format>UINT32_MAX) return nil;
-        auto layout=d.vertexDescriptor.layouts[attribute.bufferIndex];
-        if (!layout || layout.stride>2048 || layout.stepFunction>MTLVertexStepFunctionPerInstance || layout.stepRate>UINT32_MAX) return nil;
         _vertexInput.attributes[i]={uint32_t(attribute.format),uint32_t(attribute.offset),uint32_t(attribute.bufferIndex),0};
-        _vertexInput.layouts[attribute.bufferIndex]={uint32_t(layout.stride),uint32_t(layout.stepFunction),uint32_t(layout.stepRate),0};
+        logicalFetchMask|=1u<<attribute.bufferIndex;
+    }
+    GPU::Shader::BufferBindingMap vertexSlots(vp.bufferMask,vp.bufferBindings);
+    if(!vertexSlots.addMask(logicalFetchMask))return nil;
+    for (unsigned i=0;i<QGPU_MAX_ATTRIBUTES;++i) if (vp.attributeMask&(1u<<i)) {
+        auto &attribute=_vertexInput.attributes[i];
+        auto layout=d.vertexDescriptor.layouts[attribute.buffer];
+        if (!layout || layout.stride>2048 || layout.stepFunction>MTLVertexStepFunctionPerInstance || layout.stepRate>UINT32_MAX) return nil;
+        attribute.buffer=vertexSlots.physical(attribute.buffer);
+        _vertexInput.layouts[attribute.buffer]={uint32_t(layout.stride),uint32_t(layout.stepFunction),uint32_t(layout.stepRate),0};
     }
     uint32_t fetchBindings=0;if (!GPU::Shader::vertexLayout(vp,_vertexInput,fetchBindings)) return nil;
+    _vertexBufferBindings=vertexSlots.encoding(vp.bufferMask|fetchBindings);
     _state=GPU::Shader::defaultRenderState(1,1);
     const auto &color=_colorStates[0];_state.blend=color.blend;_state.writeMask=color.writeMask;
     _state.rgbOperation=color.rgbOperation;_state.alphaOperation=color.alphaOperation;
@@ -5613,7 +5623,7 @@ void resourceBarrier(QcomMTLCommandBuffer *buffer,const id<MTLResource> resource
 }
 - (void)setBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index {
     checkEncoder(_ended);
-    if (index >= GPU::Shader::MaxBindings || (offset & 3) ||
+    if (index >= QGPU_METAL_BUFFER_BINDING_COUNT || (offset & 3) ||
         (buffer && (![buffer isKindOfClass:[QcomMTLBuffer class]] || buffer.device != self.device || offset > buffer.length))) {
         [_buffer fail:failure(@"Invalid compute buffer binding", MTLCommandBufferErrorInvalidResource)]; return;
     }
@@ -5624,12 +5634,12 @@ void resourceBarrier(QcomMTLCommandBuffer *buffer,const id<MTLResource> resource
     [self setBuffer:(id<MTLBuffer>)table offset:0 atIndex:index];
 }
 - (void)setVisibleFunctionTables:(const id<MTLVisibleFunctionTable>[])tables withBufferRange:(NSRange)range {
-    if(!tables || !validRange(GPU::Shader::MaxBindings,range.location,range.length)){[_buffer fail:failure(@"Invalid visible function table range")];return;}
+    if(!tables || !validRange(QGPU_METAL_BUFFER_BINDING_COUNT,range.location,range.length)){[_buffer fail:failure(@"Invalid visible function table range")];return;}
     for(NSUInteger i=0;i<range.length;++i)[self setVisibleFunctionTable:tables[i] atBufferIndex:range.location+i];
 }
 - (void)setBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index {
     checkEncoder(_ended);
-    if (index>=GPU::Shader::MaxBindings || length>4096 || (length && !bytes)) {
+    if (index>=QGPU_METAL_BUFFER_BINDING_COUNT || length>4096 || (length && !bytes)) {
         [_buffer fail:failure(@"Invalid inline compute data",MTLCommandBufferErrorInvalidResource)];return;
     }
     if (!length) { [self setBuffer:nil offset:0 atIndex:index];return; }
@@ -5638,12 +5648,12 @@ void resourceBarrier(QcomMTLCommandBuffer *buffer,const id<MTLResource> resource
     [self setBuffer:snapshot offset:0 atIndex:index];
 }
 - (void)setBufferOffset:(NSUInteger)offset atIndex:(NSUInteger)index {
-    if (index >= GPU::Shader::MaxBindings || !_buffers[index].get()) { [_buffer fail:failure(@"Compute buffer not bound")]; return; }
+    if (index >= QGPU_METAL_BUFFER_BINDING_COUNT || !_buffers[index].get()) { [_buffer fail:failure(@"Compute buffer not bound")]; return; }
     [self setBuffer:_buffers[index].get() offset:offset atIndex:index];
 }
 - (void)setBuffers:(const id<MTLBuffer>[])buffers offsets:(const NSUInteger[])offsets withRange:(NSRange)range {
     checkEncoder(_ended);
-    if (!buffers || !offsets || !validRange(GPU::Shader::MaxBindings,range.location,range.length)) {
+    if (!buffers || !offsets || !validRange(QGPU_METAL_BUFFER_BINDING_COUNT,range.location,range.length)) {
         [_buffer fail:failure(@"Invalid compute binding range")]; return;
     }
     for (NSUInteger i = 0; i < range.length; ++i) [self setBuffer:buffers[i] offset:offsets[i] atIndex:range.location+i];
@@ -5709,7 +5719,7 @@ void resourceBarrier(QcomMTLCommandBuffer *buffer,const id<MTLResource> resource
         [_buffer fail:failure(@"Invalid A540 workgroup dimensions or thread count")]; return;
     }
     if (!groups.width || !groups.height || !groups.depth) return;
-    for(unsigned i=0;i<GPU::Shader::MaxBindings;++i)if(!visibleTableMatches(_buffers[i].get(),_pipeline.get()->_function)) {
+    for(unsigned i=0;i<QGPU_METAL_BUFFER_BINDING_COUNT;++i)if(!visibleTableMatches(_buffers[i].get(),_pipeline.get()->_function)) {
         [_buffer fail:failure(@"Visible function table belongs to a different pipeline")];return;
     }
     const auto *program = _pipeline.get()->_function->_program;
@@ -5776,7 +5786,8 @@ void resourceBarrier(QcomMTLCommandBuffer *buffer,const id<MTLResource> resource
         [_buffer fail:failure(@"Invalid compute grid, shared memory or texture bindings")];return;
     }
     for (NSUInteger i = 0; i < GPU::Shader::MaxBindings; ++i) if (program->bufferMask & (1u << i)) {
-        QcomMTLBuffer *buffer = _buffers[i].get(); NSUInteger offset = _offsets[i];
+        unsigned logical=GPU::Shader::bufferBinding(program->bufferBindings,unsigned(i));
+        QcomMTLBuffer *buffer = _buffers[logical].get(); NSUInteger offset = _offsets[logical];
         uint64_t required=0;
         if (!buffer || !GPU::Shader::bindingBytes(*program,(unsigned)i,elements,0,required) || !validRange(buffer.length,offset,required)) {
             [_buffer fail:failure(@"Compute grid exceeds a bound buffer", MTLCommandBufferErrorInvalidResource)]; return;
@@ -6330,7 +6341,7 @@ void resourceBarrier(QcomMTLCommandBuffer *buffer,const id<MTLResource> resource
     [self setVertexBuffer:(id<MTLBuffer>)table offset:0 atIndex:index];
 }
 - (void)setVertexVisibleFunctionTables:(const id<MTLVisibleFunctionTable>[])tables withBufferRange:(NSRange)range {
-    if(!tables || !validRange(GPU::Shader::MaxBindings,range.location,range.length)){[_buffer fail:failure(@"Invalid visible function table range")];return;}
+    if(!tables || !validRange(QGPU_METAL_BUFFER_BINDING_COUNT,range.location,range.length)){[_buffer fail:failure(@"Invalid visible function table range")];return;}
     for(NSUInteger i=0;i<range.length;++i)[self setVertexVisibleFunctionTable:tables[i] atBufferIndex:range.location+i];
 }
 - (void)setFragmentVisibleFunctionTable:(id<MTLVisibleFunctionTable>)table atBufferIndex:(NSUInteger)index {
@@ -6338,7 +6349,7 @@ void resourceBarrier(QcomMTLCommandBuffer *buffer,const id<MTLResource> resource
     [self setFragmentBuffer:(id<MTLBuffer>)table offset:0 atIndex:index];
 }
 - (void)setFragmentVisibleFunctionTables:(const id<MTLVisibleFunctionTable>[])tables withBufferRange:(NSRange)range {
-    if(!tables || !validRange(GPU::Shader::MaxBindings,range.location,range.length)){[_buffer fail:failure(@"Invalid visible function table range")];return;}
+    if(!tables || !validRange(QGPU_METAL_BUFFER_BINDING_COUNT,range.location,range.length)){[_buffer fail:failure(@"Invalid visible function table range")];return;}
     for(NSUInteger i=0;i<range.length;++i)[self setFragmentVisibleFunctionTable:tables[i] atBufferIndex:range.location+i];
 }
 - (void)setTileVisibleFunctionTable:(id<MTLVisibleFunctionTable>)table atBufferIndex:(NSUInteger)index {
@@ -6346,12 +6357,12 @@ void resourceBarrier(QcomMTLCommandBuffer *buffer,const id<MTLResource> resource
     [_tileEncoder setVisibleFunctionTable:table atBufferIndex:index];
 }
 - (void)setTileVisibleFunctionTables:(const id<MTLVisibleFunctionTable>[])tables withBufferRange:(NSRange)range {
-    if(!tables || !validRange(GPU::Shader::MaxBindings,range.location,range.length)){[_buffer fail:failure(@"Invalid visible function table range")];return;}
+    if(!tables || !validRange(QGPU_METAL_BUFFER_BINDING_COUNT,range.location,range.length)){[_buffer fail:failure(@"Invalid visible function table range")];return;}
     for(NSUInteger i=0;i<range.length;++i)[self setTileVisibleFunctionTable:tables[i] atBufferIndex:range.location+i];
 }
 - (void)setVertexBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index {
     checkEncoder(_ended);
-    if (index >= GPU::Shader::MaxBindings || (offset & 3) ||
+    if (index >= QGPU_METAL_BUFFER_BINDING_COUNT || (offset & 3) ||
         (buffer && (![buffer isKindOfClass:[QcomMTLBuffer class]] || buffer.device != self.device || offset > buffer.length))) {
         [_buffer fail:failure(@"Invalid vertex buffer binding", MTLCommandBufferErrorInvalidResource)]; return;
     }
@@ -6359,12 +6370,12 @@ void resourceBarrier(QcomMTLCommandBuffer *buffer,const id<MTLResource> resource
 }
 - (void)setVertexBufferOffset:(NSUInteger)offset atIndex:(NSUInteger)index {
     checkEncoder(_ended);
-    if (index >= GPU::Shader::MaxBindings || !_buffers[index].get()) { [_buffer fail:failure(@"Vertex buffer not bound")]; return; }
+    if (index >= QGPU_METAL_BUFFER_BINDING_COUNT || !_buffers[index].get()) { [_buffer fail:failure(@"Vertex buffer not bound")]; return; }
     [self setVertexBuffer:_buffers[index].get() offset:offset atIndex:index];
 }
 - (void)setVertexBuffers:(const id<MTLBuffer>[])buffers offsets:(const NSUInteger[])offsets withRange:(NSRange)range {
     checkEncoder(_ended);
-    if (!buffers || !offsets || !validRange(GPU::Shader::MaxBindings,range.location,range.length)) {
+    if (!buffers || !offsets || !validRange(QGPU_METAL_BUFFER_BINDING_COUNT,range.location,range.length)) {
         [_buffer fail:failure(@"Invalid vertex binding range")];return;
     }
     for (NSUInteger i=0;i<range.length;++i) [self setVertexBuffer:buffers[i] offset:offsets[i] atIndex:range.location+i];
@@ -6372,7 +6383,7 @@ void resourceBarrier(QcomMTLCommandBuffer *buffer,const id<MTLResource> resource
 - (void)setVertexBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index {
     MetalEncodingWork timing(_inlineEncodingTicks,_encodingBegin!=0);
     checkEncoder(_ended);
-    if (index>=GPU::Shader::MaxBindings || length>4096 || (length && !bytes)) {
+    if (index>=QGPU_METAL_BUFFER_BINDING_COUNT || length>4096 || (length && !bytes)) {
         [_buffer fail:failure(@"Invalid inline vertex data",MTLCommandBufferErrorInvalidResource)];return;
     }
     if (!length) { [self setVertexBuffer:nil offset:0 atIndex:index];return; }
@@ -6382,7 +6393,7 @@ void resourceBarrier(QcomMTLCommandBuffer *buffer,const id<MTLResource> resource
 }
 - (void)setFragmentBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index {
     checkEncoder(_ended);
-    if (index>=GPU::Shader::MaxBindings || (offset&3) ||
+    if (index>=QGPU_METAL_BUFFER_BINDING_COUNT || (offset&3) ||
         (buffer && (![buffer isKindOfClass:[QcomMTLBuffer class]] || buffer.device!=self.device || offset>buffer.length))) {
         [_buffer fail:failure(@"Invalid fragment buffer binding",MTLCommandBufferErrorInvalidResource)];return;
     }
@@ -6390,14 +6401,14 @@ void resourceBarrier(QcomMTLCommandBuffer *buffer,const id<MTLResource> resource
 }
 - (void)setFragmentBufferOffset:(NSUInteger)offset atIndex:(NSUInteger)index {
     checkEncoder(_ended);
-    if (index>=GPU::Shader::MaxBindings || !_fragmentBuffers[index].get()) {
+    if (index>=QGPU_METAL_BUFFER_BINDING_COUNT || !_fragmentBuffers[index].get()) {
         [_buffer fail:failure(@"Fragment buffer not bound")];return;
     }
     [self setFragmentBuffer:_fragmentBuffers[index].get() offset:offset atIndex:index];
 }
 - (void)setFragmentBuffers:(const id<MTLBuffer>[])buffers offsets:(const NSUInteger[])offsets withRange:(NSRange)range {
     checkEncoder(_ended);
-    if (!buffers || !offsets || !validRange(GPU::Shader::MaxBindings,range.location,range.length)) {
+    if (!buffers || !offsets || !validRange(QGPU_METAL_BUFFER_BINDING_COUNT,range.location,range.length)) {
         [_buffer fail:failure(@"Invalid fragment binding range")];return;
     }
     for (NSUInteger i=0;i<range.length;++i) [self setFragmentBuffer:buffers[i] offset:offsets[i] atIndex:range.location+i];
@@ -6405,7 +6416,7 @@ void resourceBarrier(QcomMTLCommandBuffer *buffer,const id<MTLResource> resource
 - (void)setFragmentBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index {
     MetalEncodingWork timing(_inlineEncodingTicks,_encodingBegin!=0);
     checkEncoder(_ended);
-    if (index>=GPU::Shader::MaxBindings || length>4096 || (length && !bytes)) {
+    if (index>=QGPU_METAL_BUFFER_BINDING_COUNT || length>4096 || (length && !bytes)) {
         [_buffer fail:failure(@"Invalid inline fragment data",MTLCommandBufferErrorInvalidResource)];return;
     }
     if (!length) { [self setFragmentBuffer:nil offset:0 atIndex:index];return; }
@@ -6610,13 +6621,14 @@ void resourceBarrier(QcomMTLCommandBuffer *buffer,const id<MTLResource> resource
     NSMutableArray *retained = [NSMutableArray arrayWithObject:_pipeline.get()];
     for(unsigned i=0;i<QGPU_COLOR_TARGET_COUNT;++i)if(_targets[i].get())[retained addObject:_targets[i].get()];if (_depth.get()) [retained addObject:_depth.get()];if (_stencil.get()) [retained addObject:_stencil.get()];
     if (indices) [retained addObject:indices];
-    for(unsigned i=0;i<GPU::Shader::MaxBindings;++i)if(!visibleTableMatches(_buffers[i].get(),_pipeline.get()->_vertex) || !visibleTableMatches(_fragmentBuffers[i].get(),_pipeline.get()->_fragment)) {
+    for(unsigned i=0;i<QGPU_METAL_BUFFER_BINDING_COUNT;++i)if(!visibleTableMatches(_buffers[i].get(),_pipeline.get()->_vertex) || !visibleTableMatches(_fragmentBuffers[i].get(),_pipeline.get()->_fragment)) {
         [_buffer fail:failure(@"Visible function table belongs to a different render pipeline")];return;
     }
     const auto *vertex = _pipeline.get()->_vertex->_program;uint32_t fetchBindings=0;
     if (!GPU::Shader::vertexLayout(*vertex,draw,fetchBindings)) { [_buffer fail:failure(@"Invalid vertex layout")];return; }
     for (NSUInteger i = 0; i < GPU::Shader::MaxBindings; ++i) if ((vertex->bufferMask|fetchBindings) & (1u<<i)) {
-        QcomMTLBuffer *buffer = _buffers[i].get(); NSUInteger offset = _offsets[i];
+        unsigned logical=GPU::Shader::bufferBinding(_pipeline.get()->_vertexBufferBindings,unsigned(i));
+        QcomMTLBuffer *buffer = _buffers[logical].get(); NSUInteger offset = _offsets[logical];
         uint64_t elements = (vertex->instanceMask&(1u<<i)) ? uint64_t(baseInstance)+instances : indexSize ? 0 : uint64_t(start)+count;
         uint64_t required=0;
         if (!buffer || !GPU::Shader::bindingBytes(*vertex,(unsigned)i,elements,uint64_t(baseInstance)+instances,required) || !validRange(buffer.length,offset,required)) {
@@ -6629,7 +6641,8 @@ void resourceBarrier(QcomMTLCommandBuffer *buffer,const id<MTLResource> resource
     }
     const auto *fragment=&GPU::Shader::rasterProgram(*_pipeline.get()->_fragment->_program,draw.rasterSamples);
     for (NSUInteger i=0;i<GPU::Shader::MaxBindings;++i) if (fragment->bufferMask&(1u<<i)) {
-        QcomMTLBuffer *buffer=_fragmentBuffers[i].get();NSUInteger offset=_fragmentOffsets[i];uint64_t required=0;
+        unsigned logical=GPU::Shader::bufferBinding(fragment->bufferBindings,unsigned(i));
+        QcomMTLBuffer *buffer=_fragmentBuffers[logical].get();NSUInteger offset=_fragmentOffsets[logical];uint64_t required=0;
         if (!buffer || !GPU::Shader::bindingBytes(*fragment,(unsigned)i,0,0,required) || !validRange(buffer.length,offset,required)) {
             [_buffer fail:failure(@"Draw exceeds a fragment buffer",MTLCommandBufferErrorInvalidResource)];return;
         }
