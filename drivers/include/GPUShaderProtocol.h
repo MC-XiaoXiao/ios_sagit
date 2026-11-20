@@ -51,6 +51,7 @@ inline uint32_t formatBlockColumns(uint32_t width,uint32_t format) {auto block=f
 inline uint32_t formatBlockRows(uint32_t height,uint32_t format) {auto block=formatBlockDimensions(format).height;return height/block+bool(height%block);}
 inline bool srgbFormat(uint32_t format) { return format==RGBA8SRGB || format==BGRA8SRGB || format==ASTC4x4SRGB || (format>=ASTC5x5 && format<=EACRGBA8SRGB && (format&1)); }
 inline bool bgraFormat(uint32_t format) { return format==BGRA8 || format==BGRA8SRGB; }
+inline bool bicubicFormat(uint32_t format) {return format==RGBA8 || format==BGRA8 || format==R8 || format==RG8 || format==A8;}
 inline uint32_t linearFormat(uint32_t format) { return format==RGBA8SRGB?RGBA8:format==BGRA8SRGB?BGRA8:format==ASTC4x4SRGB?ASTC4x4:format>=ASTC5x5 && format<=EACRGBA8SRGB?format&~1u:format; }
 struct Binding { uint32_t resource, offset, bytes, reserved; };
 constexpr uint32_t MaxMipLevels=15;
@@ -393,7 +394,7 @@ public:
         return result;
     }
 };
-template<class P> inline uint32_t graphicsReadMask(const P &p) {return p.sampleMask|p.fetchMask;}
+template<class P> inline uint32_t graphicsReadMask(const P &p) {return p.sampleMask|(p.fetchMask&QGPU_FETCH_TEXTURE_MASK);}
 template<class P> inline unsigned textureBinding(const P &p,unsigned physical) {
     return p.textureBindings?(p.textureBindings>>(physical*4))&15u:physical;
 }
@@ -558,7 +559,8 @@ template<class P> inline bool validInterface(const P &p) {
     } else if(p.imageblockMask || p.imageblockBindings || p.imageblockSampleBytes)return false;
     if(p.volumeMask>255 || (p.volumeMask&(~(p.imageMask|p.sampleMask|p.fetchMask|p.queryMask)|p.depthTextureMask|p.multisampleMask|((p.flags&QGPU_ARRAY_TEXTURE_MASK)>>QGPU_ARRAY_TEXTURE_SHIFT)|((p.flags&QGPU_CUBE_TEXTURE_MASK)>>QGPU_CUBE_TEXTURE_SHIFT))))return false;
     if(p.depthTextureMask>255 || (p.depthTextureMask&(~(p.imageMask|p.sampleMask|p.fetchMask|p.queryMask)|p.imageWriteMask|((p.flags&QGPU_CUBE_TEXTURE_MASK)>>QGPU_CUBE_TEXTURE_SHIFT))))return false;
-    uint32_t descriptors=p.sampleMask|(p.fetchMask<<QGPU_FETCH_TEXTURE_BASE);
+    const uint32_t fetched=p.fetchMask&QGPU_FETCH_TEXTURE_MASK,cubic=qgpu_bicubic_fetch_mask(p.fetchMask);
+    uint32_t descriptors=p.sampleMask|(fetched<<QGPU_FETCH_TEXTURE_BASE);
     if(p.framebufferMask>255 || (p.framebufferMask && (p.stage!=Fragment ||
         (p.sampleFlags&(QGPU_SAMPLE_EXECUTION|QGPU_SAMPLE_ID))!=(QGPU_SAMPLE_EXECUTION|QGPU_SAMPLE_ID))))return false;
     for(unsigned i=0;i<QGPU_COLOR_TARGET_COUNT;++i)if(p.framebufferMask&(1u<<i)) {
@@ -598,8 +600,11 @@ template<class P> inline bool validInterface(const P &p) {
             occupied|=1u<<slots[n];
         }
     }
-    if (p.sampleMask>255 || p.fetchMask>255 || p.queryMask>255 || (p.fetchMask&~p.queryMask) ||
-        (p.stage==Compute && (((p.fetchMask|p.queryMask)&~p.depthTextureMask) || (p.depthTextureMask&p.imageMask))) || p.samplerMask>255 || (p.explicitSamplerMask&~p.samplerMask) || (p.cubeSamplerMask&~p.samplerMask) ||
+    if (p.sampleMask>255 || (p.fetchMask&~QGPU_FETCH_MASK) || p.queryMask>255 || (fetched&~p.queryMask) ||
+        (cubic&(~fetched|p.multisampleMask|p.depthTextureMask|p.volumeMask|p.imageWriteMask|
+            ((p.flags&QGPU_CUBE_TEXTURE_MASK)>>QGPU_CUBE_TEXTURE_SHIFT))) ||
+        (p.stage==Compute && (((fetched|p.queryMask)&~(p.depthTextureMask|cubic)) || ((p.depthTextureMask|cubic)&p.imageMask))) ||
+        p.samplerMask>255 || (p.explicitSamplerMask&~p.samplerMask) || (p.cubeSamplerMask&~p.samplerMask) ||
         bool(((p.flags&QGPU_CUBE_TEXTURE_MASK)>>QGPU_CUBE_TEXTURE_SHIFT)&p.sampleMask)!=bool(p.cubeSamplerMask|p.constantCubeSamplerMask) || (p.sampleMask&p.imageWriteMask) ||
         bool(p.sampleMask)!=bool(p.samplerMask|p.constantSamplerMask) ||
         p.textureCount!=(descriptors?32u-__builtin_clz(descriptors):0u)) return false;
@@ -925,6 +930,7 @@ inline bool textureView(const Texture &source,uint32_t first,uint32_t count,uint
 }
 inline bool emptyTexture(const Texture &t) { return !t.resource && !t.offset && !t.width && !t.height && !t.pitch && !t.format && !t.mipLevels && !t.swizzle && !t.layers && !t.layerStride && !t.cube && !t.samples && !t.depth && !t.minSliceStride; }
 inline bool shaderTextureSize(const Program &p,unsigned slot,const Texture &t,uint64_t &bytes) {
+    if((qgpu_bicubic_fetch_mask(p.fetchMask)&(1u<<slot)) && !bicubicFormat(t.format))return false;
     // Integer storage is bit-exact SSBO access. It must never reach a float
     // image helper or the unimplemented integer hardware sampler path.
     if(bool(p.imageUintMask&(1u<<slot))!=unsignedIntegerFormat(t.format) ||
@@ -988,7 +994,7 @@ template<class P> inline uint32_t memoryConstantWords(const P &p) {
     return qgpu_uniform_memory_words(baseMemoryConstantWords(p),p.ubo.mask);
 }
 inline bool imageFootprint(const Dispatch &d,const Program &p,uint32_t (&constants)[QGPU_IMAGE_CONSTANT_WORDS]) {
-    if (p.stage!=Compute || p.imageMask>255 || p.sampleMask>255 || p.fetchMask>255 || p.queryMask>255 || p.samplerMask>255 ||
+    if (p.stage!=Compute || p.imageMask>255 || p.sampleMask>255 || (p.fetchMask&~QGPU_FETCH_MASK) || p.queryMask>255 || p.samplerMask>255 ||
         bool(p.sampleMask)!=bool(p.samplerMask|p.constantSamplerMask) || (p.sampleMask&p.imageWriteMask) ||
         ((p.imageReadMask|p.imageWriteMask|p.imageUintMask)&~p.imageMask) ||
         (p.imageUintMask&(p.sampleMask|p.multisampleMask|p.depthTextureMask))) return false;
@@ -1002,7 +1008,7 @@ inline bool imageFootprint(const Dispatch &d,const Program &p,uint32_t (&constan
             bool(t.cube)!=bool(p.flags&(1u<<(QGPU_CUBE_TEXTURE_SHIFT+i))) ||
             (!tileImageSlot(p,i) && bool(t.samples)!=bool(p.multisampleMask&(1u<<i)))) return false;
         if(p.queryMask&(1u<<i)) {
-            if(!(p.depthTextureMask&(1u<<i)) || (p.imageMask&(1u<<i)))return false;
+            if(!((p.depthTextureMask|qgpu_bicubic_fetch_mask(p.fetchMask))&(1u<<i)) || (p.imageMask&(1u<<i)))return false;
             constants[i*4]=t.width;constants[i*4+1]=t.height;constants[i*4+2]=t.layers?t.layers:1;
             constants[i*4+3]=t.format|((t.mipLevels?t.mipLevels:1)<<8)|(t.swizzle<<16)|((t.samples==4?2u:t.samples==2?1u:0u)<<28);
         }

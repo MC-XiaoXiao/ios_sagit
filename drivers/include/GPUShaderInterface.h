@@ -61,10 +61,21 @@ typedef struct QGPUConstantSampler {
 // aliases are 2D arrays of faces and never consume a public sampler slot.
 #define QGPU_FETCH_TEXTURE_BASE QGPU_STAGE_TEXTURE_COUNT
 #define QGPU_GRAPHICS_TEXTURE_COUNT (2u * QGPU_STAGE_TEXTURE_COUNT)
+// The low byte of fetchMask names descriptors. Its second byte names the
+// subset fetched by the AIR bicubic filter, which constrains bound formats.
+#define QGPU_FETCH_TEXTURE_MASK 255u
+#define QGPU_BICUBIC_FETCH_SHIFT 8u
+#define QGPU_FETCH_MASK (QGPU_FETCH_TEXTURE_MASK|(QGPU_FETCH_TEXTURE_MASK<<QGPU_BICUBIC_FETCH_SHIFT))
+#define QGPU_BICUBIC_FETCH_BASE 200u // NIR virtual 2D and 2D-array fetches
+static inline uint32_t qgpu_bicubic_fetch_mask(uint32_t fetched) {
+    return (fetched>>QGPU_BICUBIC_FETCH_SHIFT)&QGPU_FETCH_TEXTURE_MASK;
+}
 // A5xx has sixteen stage-local descriptors. Private framebuffer reads occupy
 // unused physical slots; both regular/MS instructions share the same view,
 // selected by the uniform native attachment sample count.
 static inline uint32_t qgpu_framebuffer_slot(uint32_t sampled,uint32_t fetched,uint32_t mask,uint32_t index) {
+    if(fetched&~QGPU_FETCH_MASK)return UINT32_MAX;
+    fetched&=QGPU_FETCH_TEXTURE_MASK;
     if((sampled|fetched|mask)>255 || index>=QGPU_COLOR_TARGET_COUNT || !(mask&(1u<<index)))return UINT32_MAX;
     uint32_t occupied=sampled|(fetched<<QGPU_FETCH_TEXTURE_BASE);
     for(uint32_t i=0;i<=index;++i)if(mask&(1u<<i)) {

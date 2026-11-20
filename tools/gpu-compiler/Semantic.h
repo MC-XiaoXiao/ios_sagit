@@ -153,10 +153,12 @@ inline double samplerHalf(unsigned bits) {
 // Apple AIR one-word and two-word constexpr encodings. The second word's
 // bias, comparison/reduction filters and unknown bits are rejected until the
 // native backend can reproduce them; they never become raw A5xx state.
-inline bool airConstantSampler(uint64_t word,uint64_t extra,QGPUConstantSampler &s) {
+inline bool airConstantSampler(uint64_t word,uint64_t extra,QGPUConstantSampler &s,bool *softwareBicubic=nullptr) {
     if((word&(7ull<<60)) || extra)return false;
     unsigned border=(word>>56)&3,compare=(word>>16)&15,mag=(word>>9)&3,min=(word>>11)&3,mip=(word>>13)&3;
-    if(border>2 || (compare!=0 && compare!=8) || mag>1 || min>1 || mip>2 || ((word>>58)&3))return false;
+    const bool bicubic=softwareBicubic && mag==2 && min==2 && !mip;
+    if(border>2 || (compare!=0 && compare!=8) || (!bicubic && (mag>1 || min>1)) || mip>2 || ((word>>58)&3))return false;
+    if(bicubic)min=mag=0; // The shader implements the filter. No hardware sampler is emitted.
     s={min|(mag<<1)|(mip<<2),0,0,0,unsigned((word>>20)&15)+1,border,unsigned(!(word&(1ull<<15)))};
     for(unsigned axis=0;axis<3;++axis) {
         unsigned mode=(word>>(axis*3))&7;
@@ -165,6 +167,8 @@ inline bool airConstantSampler(uint64_t word,uint64_t extra,QGPUConstantSampler 
         s.addressModes|=address<<(axis*3);
     }
     double low=samplerHalf((word>>24)&65535),high=samplerHalf((word>>40)&65535);
+    if(bicubic && (s.maxAnisotropy!=1 || low!=0))return false;
+    if(softwareBicubic)*softwareBicubic=bicubic;
     return low<=high && constantSamplerLOD(low,s.minLOD) && constantSamplerLOD(high,s.maxLOD) && Shader::validSampler(s);
 }
 inline unsigned internConstantSampler(std::vector<QGPUConstantSampler> &states,const QGPUConstantSampler &s) {

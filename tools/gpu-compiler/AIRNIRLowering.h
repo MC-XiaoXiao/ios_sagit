@@ -45,6 +45,7 @@ class Direct {
     std::map<LLVMValueRef, unsigned> rootIDs;
     std::map<LLVMValueRef, AIRTextureBinding> textures;
     std::map<LLVMValueRef, unsigned> samplers;
+    std::map<LLVMValueRef, QGPUConstantSampler> bicubicSamplers;
     std::map<unsigned,AIRTextureBinding> imageblocks;
     std::vector<QGPUConstantSampler> literals;
     std::vector<nir_variable *> outputs;
@@ -341,28 +342,36 @@ class Direct {
                 return values[v] = pointer;
             }
             uint64_t words[2] = {};
-            if (!initial || LLVMGetPointerAddressSpace(t) != 2)
+            if (!initial || !LLVMIsGlobalConstant(v) || LLVMGetPointerAddressSpace(t) != 2)
                 fail("NIR unsupported global");
-            if (integer(LLVMTypeOf(initial), 64))
+            if (integer(LLVMTypeOf(initial), 64) && LLVMIsAConstantInt(initial))
                 words[0] = number(initial);
             else if (LLVMGetTypeKind(LLVMTypeOf(initial)) == LLVMArrayTypeKind &&
-                     LLVMGetArrayLength(LLVMTypeOf(initial)) == 2) {
-                for (unsigned n = 0; n < 2; ++n)
-                    words[n] =
-                        number((LLVMIsAConstantDataArray(initial) ? LLVMGetElementAsConstant(initial, n)
-                                                                  : LLVMGetOperand(initial, n)));
+                     LLVMGetArrayLength(LLVMTypeOf(initial)) == 2 &&
+                     integer(LLVMGetElementType(LLVMTypeOf(initial)),64)) {
+                if(!LLVMIsAConstantAggregateZero(initial)) {
+                    for(unsigned n=0;n<2;++n) {
+                        auto word=LLVMIsAConstantDataArray(initial)?LLVMGetElementAsConstant(initial,n)
+                                                                   :LLVMGetOperand(initial,n);
+                        if(!word || !LLVMIsAConstantInt(word))fail("NIR invalid literal sampler word");
+                        words[n]=number(word);
+                    }
+                }
             } else
                 fail("NIR unsupported global initializer");
             QGPUConstantSampler sampler{};
-            if (!airConstantSampler(words[0], words[1], sampler))
+            bool bicubic=false;
+            if (!airConstantSampler(words[0], words[1], sampler, &bicubic))
                 fail("NIR unsupported literal sampler");
-            auto index = internConstantSampler(literals, sampler);
-            if (index == UINT32_MAX)
-                fail("NIR literal sampler limit");
+            if(bicubic)bicubicSamplers.emplace(v,sampler);
+            else {
+                auto index=internConstantSampler(literals,sampler);
+                if(index==UINT32_MAX)fail("NIR literal sampler limit");
+                samplers[v]=8+index;
+            }
             NV value;
             value.kind = NV::Sampler;
             value.root = v;
-            samplers[v] = 8 + index;
             return values[v] = value;
         }
         if (LLVMIsUndef(v) || LLVMIsPoison(v) || LLVMIsAConstantAggregateZero(v) ||
@@ -989,6 +998,7 @@ class Direct {
                          nir_umax(&b, nir_ushr(&b, nir_channels(&b, info, 3), lod), nir_imm_ivec2(&b, 1, 1)),
                          nir_imm_ivec2(&b, 0, 0));
     }
+#include "AIRBicubicNIR.h"
     nir_def *swizzleImage(nir_def *value, nir_def *encoding, bool integerValue) {
         auto swizzle = nir_iadd_imm(&b, encoding, -1);
         auto zero = integerValue ? u(0) : nir_imm_float(&b, 0),
@@ -1991,14 +2001,12 @@ void Direct::call(LLVMValueRef i) {
         bool gradient = tc.op == AIRTextureCall::Gradient, cube = binding.shape & 2;
         auto sampler = get(operand(1));
         auto coordType = LLVMTypeOf(operand(tc.coord));
-        if (binding.access != 4 || sampler.kind != NV::Sampler || !samplers.count(sampler.root) ||
+        const auto bicubic=bicubicSamplers.find(sampler.root);
+        if (binding.access != 4 || sampler.kind != NV::Sampler ||
+            (!samplers.count(sampler.root) && bicubic==bicubicSamplers.end()) ||
             lanes(coordType) != (cube || binding.shape==8 ? 3u : 2u) || LLVMGetTypeKind(scalar(coordType)) != LLVMFloatTypeKind ||
             LLVMGetTypeKind(LLVMTypeOf(operand(tc.minLod))) != LLVMFloatTypeKind || !zero(tc.minLod))
             fail("NIR sample operands");
-        unsigned slot = samplers.at(sampler.root);
-        const QGPUConstantSampler *literal = slot >= 8 ? &literals.at(slot - 8) : nullptr;
-        if (cube && literal && !literal->normalized)
-            fail("NIR cube sampler coordinates");
         bool level = false;
         nir_def *lod = nir_imm_float(&b, 0), *dx = nullptr, *dy = nullptr;
         if (gradient) {
@@ -2015,6 +2023,19 @@ void Direct::call(LLVMValueRef i) {
                 fail("NIR nonfragment implicit bias");
             lod = arg(i, tc.lod);
         }
+        if(bicubic!=bicubicSamplers.end()) {
+            if(binding.shape>1 || (reflection.depthTextureMask&(1u<<binding.slot)) || binding.unsignedInteger || offset ||
+               Shader::addressMode(bicubic->second,0)==Shader::MirrorRepeat ||
+               Shader::addressMode(bicubic->second,1)==Shader::MirrorRepeat)
+                fail("NIR unsupported bicubic texture shape, type, or offset");
+            result(sampleBicubic(binding,arg(i,tc.coord),
+                                 tc.layer==UINT32_MAX?nullptr:nir_u2u32(&b,arg(i,tc.layer)),
+                                 bicubic->second));
+            return;
+        }
+        unsigned slot=samplers.at(sampler.root);
+        const QGPUConstantSampler *literal=slot>=8?&literals.at(slot-8):nullptr;
+        if(cube && literal && !literal->normalized)fail("NIR cube sampler coordinates");
         if (literal) {
             reflection.constantSamplerMask |= 1u << (slot - 8);
             reflection.constantSamplers[slot - 8] = *literal;

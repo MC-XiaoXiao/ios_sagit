@@ -462,6 +462,19 @@ static bool qgpu_remap_samples(nir_shader *nir,QGPUProgramDescription *p) {
             nir_tex_instr *tex=nir_instr_as_tex(instr);
             if(nir_tex_instr_src_index(tex,nir_tex_src_texture_offset)>=0 || nir_tex_instr_src_index(tex,nir_tex_src_sampler_offset)>=0)return false;
             if(tex->op==nir_texop_txf || tex->op==nir_texop_txf_ms) {
+                if(tex->texture_index>=QGPU_BICUBIC_FETCH_BASE && tex->texture_index<QGPU_BICUBIC_FETCH_BASE+16) {
+                    const unsigned at=tex->texture_index-QGPU_BICUBIC_FETCH_BASE,image=at%8;
+                    if(tex->op!=nir_texop_txf || tex->sampler_dim!=GLSL_SAMPLER_DIM_2D ||
+                        tex->is_array!=(at>=8))return false;
+                    if(!pass) {
+                        if(at>=8)p->flags|=1u<<(QGPU_ARRAY_TEXTURE_SHIFT+image);
+                        p->fetchMask|=(1u<<image)|(1u<<(QGPU_BICUBIC_FETCH_SHIFT+image));
+                    } else {
+                        tex->texture_index=QGPU_FETCH_TEXTURE_BASE+image;tex->sampler_index=0;
+                        BITSET_SET(nir->info.textures_used,tex->texture_index);
+                    }
+                    continue;
+                }
                 if(nir->info.stage==MESA_SHADER_FRAGMENT && tex->texture_index>=176 && tex->texture_index<192) {
                     unsigned ms=(tex->texture_index-176)/8,slot=tex->texture_index%8;
                     if(tex->is_array || (ms?(tex->op!=nir_texop_txf_ms || tex->sampler_dim!=GLSL_SAMPLER_DIM_MS):
@@ -622,6 +635,16 @@ static bool qgpu_guard_memory_profile(nir_shader *nir,QGPUProgramDescription *de
                     nir_src_as_uint(deref->arr.index)>=QGPU_COLOR_TARGET_COUNT)return false;
                 unsigned slot=nir_src_as_uint(deref->arr.index);description->framebufferMask|=1u<<slot;b.cursor=nir_before_instr(instr);
                 nir_def *value=nir_load_const_ir3(&b,4,32,nir_imm_int(&b,QGPU_FRAMEBUFFER_CONSTANT_BASE+slot*4),.base=0);
+                nir_def_rewrite_uses(&in->def,value);nir_instr_remove(instr);continue;
+            }
+            if(!strcmp(var->name,"_qbicubic_info")) {
+                if(!description || in->def.bit_size!=32 || in->def.num_components!=4 ||
+                    deref->deref_type!=nir_deref_type_array || !nir_src_is_const(deref->arr.index) ||
+                    nir_src_as_uint(deref->arr.index)>=QGPU_STAGE_TEXTURE_COUNT)return false;
+                unsigned slot=nir_src_as_uint(deref->arr.index);
+                unsigned base=nir->info.stage==MESA_SHADER_COMPUTE?QGPU_IMAGE_CONSTANT_BASE:QGPU_GRAPHICS_TEXTURE_CONSTANT_BASE;
+                description->queryMask|=1u<<slot;b.cursor=nir_before_instr(instr);
+                nir_def *value=nir_load_const_ir3(&b,4,32,nir_imm_int(&b,base+slot*4),.base=0);
                 nir_def_rewrite_uses(&in->def,value);nir_instr_remove(instr);continue;
             }
             // Graphics queries load only native-owned metadata. They do not
