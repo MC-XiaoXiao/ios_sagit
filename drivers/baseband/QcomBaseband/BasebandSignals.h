@@ -13,9 +13,11 @@ public:
     }
     void invalidated() { fresh = true; running = false; }
     Result observe(const Observation &now) {
-        if (now.restart || !(now.state & Ready)) fresh = true;
+        if (now.restart) { fresh = true; running = false; }
+        if (!(now.state & Ready)) fresh = true;
         if (now.rising & Fatal) { running = false; return Result::IO; }
-        running = fresh && (now.state & Ready) && !(now.state & Fatal);
+        if (now.state & Fatal) running = false;
+        else if (fresh && (now.state & Ready)) running = true;
         return Result::OK;
     }
     bool ready() const { return running; }

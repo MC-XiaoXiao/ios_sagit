@@ -26,6 +26,8 @@ public:
                 IOInterruptEventSource::Action watchdog,
                 IOFilterInterruptEventSource::Filter watchdogFilter = nullptr);
     Result sample(uint64_t, SMP2P::Observation &, bool negotiate = true);
+    const char *sampleStage() const;
+    const char *glinkStage() const;
     Result stopRequest(uint64_t, bool);
     Result bindRings(uint64_t, GLINK::MemoryRing &, GLINK::MemoryRing &);
     bool notifyGLINK();

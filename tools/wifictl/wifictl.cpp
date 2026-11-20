@@ -66,13 +66,16 @@ bool diagnostics() {
         "WLANMapperStatus", "WLANMapperFailureStage", "WLANMapperFailureStatus",
         "WLANMapperFailureRegister", "WLANMapperFailureExpected", "WLANMapperFailureObserved"};
     const char *const baseband[] = {"BasebandState", "BasebandHardwareReady", "BasebandBootStep",
-        "BasebandBootResult", "BasebandRuntimeResult", "BasebandMissingRequirements",
+        "BasebandBootResult", "BasebandBootFailure", "BasebandBootCleanupResult",
+        "BasebandRuntimeResult", "BasebandRuntimeFailure", "BasebandMissingRequirements",
         "BasebandFailedClockOperation", "BasebandFailedClockID", "BasebandFailedClockStatus",
         "BasebandFailedAXIStep", "BasebandFailedAXIPort", "BasebandFailedAXIResult",
         "BasebandSignalStep", "BasebandFailedSMEMItem", "BasebandFailedSMEMStatus",
+        "BasebandReadyReason", "BasebandReadyElapsedMS", "BasebandSMP2PStage", "BasebandSMP2PResult",
+        "BasebandSMP2PState", "BasebandGLINKStage", "BasebandGLINKResult", "BasebandWatchdogSeen",
         "BasebandQ6Step", "BasebandQ6XOStatus", "BasebandPBLStatus", "BasebandMBAStatus",
         "BasebandNativeQuarantined", "BasebandResourcesQuarantined",
-        "BasebandPDMapperReady"};
+        "BasebandPDMapperReady", "BasebandWLANImageRequested"};
     const char *const interface[] = {"IOInterfaceName", "BSD Name", "IO80211InterfaceRole", "IOInterfaceFlags"};
     const bool haveWLAN = diagnostics("QcomWLAN", wlan);
     const bool haveBaseband = diagnostics("QcomBaseband", baseband);

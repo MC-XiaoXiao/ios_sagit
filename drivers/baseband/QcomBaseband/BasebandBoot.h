@@ -32,6 +32,7 @@ struct BootLayout {
 // assign() runs under the global SCM transaction lock and uses real VMID
 // transitions. stageMetadata/copy/zero/publish perform bounded writes/cache
 // maintenance. quiesceAndReset() drains all AXI ports and asserts MSS reset.
+// The Board observes the initial failure before any cleanup may overwrite it.
 // Resources and allocations must remain pinned after any ambiguous result.
 // This owner and the Board live on the heap and are called on one work loop.
 template<class Board, class RegisterBackend> class Boot {
@@ -75,8 +76,11 @@ template<class Board, class RegisterBackend> class Boot {
     }
     Result fault(Result reason) {
         phase = State::Faulted; last = reason;
+        board.recordBootFailure(reason);
         if (reason == Result::Quarantined) pinned = true;
-        return cleanup() == Result::OK ? reason : (last = Result::Quarantined);
+        const auto cleaned = cleanup();
+        board.recordBootCleanup(cleaned);
+        return cleaned == Result::OK ? reason : (last = Result::Quarantined);
     }
 public:
     Boot(Board &backend, RegisterBackend &registers) : board(backend), core(registers) {}

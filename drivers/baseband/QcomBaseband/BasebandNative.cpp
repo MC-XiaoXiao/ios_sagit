@@ -30,13 +30,16 @@ struct NativeController::Context {
     QRTR::PortAllocator ports;
     Admission<Context> admission{*this};
     SMP2P::ReadyGate ready;
+    enum Abort : uint32_t { WatchdogAbort = 1, SignalAbort = 2 };
     uint32_t abort = 0;
     bool signalsBound = false, deasserted = false, pinned = false, activationAttempted = false;
     bool rmtfsEnabled = true;
     bool linkStarted = false, stoppedByFault = false, gracefulStopping = false;
-    bool reportedLocator = false, reportedWLANImage = false;
+    bool reportedLocator = false, reportedWLANImage = false, reportedTransport = false;
     uint64_t lastSignalPoll = 0, linkDeadline = 0;
     uint32_t signalState = 0;
+    Result signalResult = Result::NotReady, transportResult = Result::NotReady;
+    const char *transportStage = "unbound";
     struct Registers {
         Context &c;
         RegisterIO raw;
@@ -51,7 +54,7 @@ struct NativeController::Context {
                 c.lastSignalPoll = raw.nowUS();
                 const auto r = c.sample();
                 if (r != Result::OK && r != Result::NotReady && r != Result::Busy) {
-                    __atomic_store_n(&c.abort, 1u, __ATOMIC_RELEASE); return false;
+                    __atomic_fetch_or(&c.abort, SignalAbort, __ATOMIC_RELEASE); return false;
                 }
             }
             return true;
@@ -197,12 +200,32 @@ struct NativeController::Context {
     }
     Result sample() {
         SMP2P::Observation observation;
-        const auto r = signals.sample(handoff.epoch, observation);
-        if (r == Result::NotReady) { ready.invalidated(); return r; }
-        if (r != Result::OK) return r;
-        signalState = observation.state;
-        if (deasserted && observation.restart && boot.state() == State::Running) return Result::Stale;
-        return ready.observe(observation);
+        signalResult = signals.sample(handoff.epoch, observation);
+        if (signalResult == Result::NotReady) ready.invalidated();
+        if (signalResult == Result::OK) {
+            signalState = observation.state;
+            signalResult = deasserted && observation.restart && boot.state() == State::Running ?
+                Result::Stale : ready.observe(observation);
+        }
+        return signalResult;
+    }
+    void reportPeer() {
+        constexpr uint32_t knownState = SMP2P::Ready | SMP2P::Fatal | SMP2P::Handover |
+            SMP2P::StopAck | SMP2P::ShutdownAck;
+        owner->setProperty("BasebandWatchdogSeen",bool(__atomic_load_n(&abort,__ATOMIC_ACQUIRE) & WatchdogAbort));
+        owner->setProperty("BasebandSMP2PStage",signals.sampleStage());
+        owner->setProperty("BasebandSMP2PResult",uint32_t(signalResult),32);
+        owner->setProperty("BasebandSMP2PState",signalState & knownState,32);
+        owner->setProperty("BasebandGLINKStage",transportStage);
+        owner->setProperty("BasebandGLINKResult",uint32_t(transportResult),32);
+    }
+    void recordBootFailure(Result r) {
+        owner->setProperty("BasebandBootFailure",uint32_t(r),32);
+        registers.report();
+        reportPeer();
+    }
+    void recordBootCleanup(Result r) {
+        owner->setProperty("BasebandBootCleanupResult",uint32_t(r),32);
     }
     Result admit(const BootLayout &layout) {
         owner->setProperty("BasebandBootStep","handoff-validation");
@@ -256,7 +279,7 @@ struct NativeController::Context {
         signalsBound = true; // Failed bind may already have published AP data.
         if (r == Result::OK) {
             SMP2P::Observation before;
-            const auto sampled = signals.sample(handoff.epoch, before, false);
+            const auto sampled = signalResult = signals.sample(handoff.epoch, before, false);
             if (sampled == Result::OK || sampled == Result::NotReady) ready.baseline(sampled == Result::OK, before);
             else r = sampled;
         }
@@ -290,18 +313,37 @@ struct NativeController::Context {
         if (epoch != handoff.epoch) return Result::Stale;
         owner->setProperty("BasebandBootStep","mss-wait-ready");
         const auto start = registers.raw.nowUS();
-        linkDeadline = start + timeout;
+        auto report = [&](const char *reason) {
+            owner->setProperty("BasebandReadyReason",reason);
+            owner->setProperty("BasebandReadyElapsedMS",(registers.raw.nowUS() - start) / 1000,32);
+            reportPeer();
+        };
+        auto finish = [&](Result r, const char *reason) { report(reason); return r; };
+        uint64_t nextReport = start;
         for (unsigned polls = 0; polls <= timeout / 1000; ++polls) {
-            if (__atomic_load_n(&abort, __ATOMIC_ACQUIRE)) return Result::IO;
+            const auto aborted = __atomic_load_n(&abort, __ATOMIC_ACQUIRE);
+            if (aborted) return finish(Result::IO,aborted & WatchdogAbort ? "watchdog" : "smp2p");
             const auto r = sample();
-            if (r != Result::OK && r != Result::NotReady && r != Result::Busy) return r;
-            const auto transport = pumpTransport(registers.raw.nowUS());
-            if (transport != Result::OK && transport != Result::NotReady && transport != Result::Busy) return transport;
-            if (r == Result::OK && ready.ready()) return Result::OK;
-            if (registers.raw.nowUS() - start >= timeout) break;
+            if (r != Result::OK && r != Result::NotReady && r != Result::Busy)
+                return finish(r,r == Result::IO && (signalState & SMP2P::Fatal) ? "fatal-smp2p" : "smp2p");
+            // READY is a boot event. GLINK and early TFTP can run while
+            // waiting, but do not qualify an already observed READY.
+            if (ready.ready()) {
+                if (__atomic_load_n(&abort,__ATOMIC_ACQUIRE) & WatchdogAbort)
+                    return finish(Result::IO,"watchdog");
+                return finish(Result::OK,"ready");
+            }
+            const auto transport = transportResult = pumpTransport(registers.raw.nowUS());
+            if (transport != Result::OK && transport != Result::NotReady && transport != Result::Busy) {
+                const bool watchdog = __atomic_load_n(&abort,__ATOMIC_ACQUIRE) & WatchdogAbort;
+                return finish(transport,watchdog ? "watchdog" : "transport");
+            }
+            const auto now = registers.raw.nowUS();
+            if (now >= nextReport) { report("awaiting"); nextReport = now + 250000; }
+            if (now - start >= timeout) break;
             IOSleep(1);
         }
-        return Result::Timeout;
+        return finish(Result::Timeout,"ready-timeout");
     }
     Result requestStop(uint64_t epoch, unsigned timeout) {
         if (epoch != handoff.epoch || !signalsBound) return Result::Stale;
@@ -362,17 +404,25 @@ struct NativeController::Context {
         return r == Result::Busy || r == Result::NotReady ? Result::OK : r;
     }
     Result pumpTransport(uint64_t now) {
+        auto admit = [&](Result r) {
+            return linkDeadline && now >= linkDeadline && (r == Result::Busy || r == Result::NotReady) ?
+                Result::Timeout : r;
+        };
         Result r;
         if (!link) {
             r = signals.bindRings(handoff.epoch, tx, rx);
-            if (r != Result::OK) return now >= linkDeadline ? Result::Timeout : r;
+            transportStage = signals.glinkStage();
+            if (r != Result::OK) return admit(r);
+            transportStage = "link-allocate";
             link = new Link(tx, rx); if (!link) return Result::NoMemory;
             r = link->addChannel(Sysmon::ChannelName); if (r != Result::OK) return r;
             r = link->addChannel(SSR::ChannelName); if (r != Result::OK) return r;
         }
         if (!linkStarted) {
+            transportStage = "link-start";
             r = link->start(handoff.epoch, 1, now, true);
-            if (r != Result::OK) return now >= linkDeadline ? Result::Timeout : r;
+            if (r != Result::OK) return admit(r);
+            transportStage = "router-start";
             router = new QRTR::Router<Link>(*link, &ports); if (!router) return Result::NoMemory;
             r = router->start(handoff.epoch, 1, now); if (r != Result::OK) return r;
             if (rmtfsEnabled) {
@@ -396,6 +446,7 @@ struct NativeController::Context {
         }
         for (unsigned batch = 0; batch < 4; ++batch) {
             if (__atomic_load_n(&abort, __ATOMIC_ACQUIRE)) return Result::IO;
+            transportStage = "glink-pump";
             r = link->pump(handoff.epoch, now);
             if (r != Result::OK && r != Result::Busy && r != Result::NotReady) return r;
             if (!gracefulStopping && link->channelClosed("IPCRTR")) return Result::Stale;
@@ -403,6 +454,7 @@ struct NativeController::Context {
             r = link->datagram(handoff.epoch, data, bytes);
             QRTR::Event event;
             if (r == Result::OK) {
+                transportStage = "qrtr-receive";
                 r = feedQRTR(data,bytes,now,event);
                 if (r == Result::OK) { sysmon->onEvent(handoff.epoch, event); onWLANEvent(event); }
                 if (event.client && (r == Result::Stale || r == Result::Timeout)) r = Result::NotReady;
@@ -412,6 +464,7 @@ struct NativeController::Context {
                 if (r != Result::OK && r != Result::Busy && r != Result::Unsupported && r != Result::NotReady) return r;
                 if (r != Result::Busy) { r = link->accept(handoff.epoch); if (r != Result::OK) return r; }
             } else if (r != Result::NotReady) return r;
+            transportStage = "qrtr-services";
             if ((batch & 1) && (r = progressLocator(now)) != Result::OK) return r;
             r = rmtfs ? QRTR::progressServices(*router, *rmtfs, *tftp, serviceCursor, handoff.epoch, now, event) :
                 QRTR::progressService(*router, *tftp, handoff.epoch, now, event);
@@ -428,6 +481,7 @@ struct NativeController::Context {
             reportedWLANImage = true;
             owner->setProperty("BasebandWLANImageRequested",true);
         }
+        transportStage = link->connected() ? "ipcrtr-ready" : "ipcrtr-pending";
         return Result::OK;
     }
     Result progress() {
@@ -435,7 +489,12 @@ struct NativeController::Context {
         const auto r = sample();
         if (r != Result::OK && r != Result::NotReady && r != Result::Busy) return r;
         if (!ready.ready()) return Result::Stale;
-        return pumpTransport(registers.raw.nowUS());
+        transportResult = pumpTransport(registers.raw.nowUS());
+        if (!reportedTransport && link && link->connected()) {
+            reportedTransport = true;
+            reportPeer();
+        }
+        return transportResult;
     }
 };
 NativeController::~NativeController() { close(); }
@@ -473,18 +532,23 @@ Result NativeController::bind(IOService *owner, IOWorkLoop *loop, const MemoryHa
 Result NativeController::start() {
     if (!context) return Result::NotReady;
     auto &c = *context;
+    c.owner->removeProperty("BasebandBootFailure");
+    c.owner->removeProperty("BasebandBootCleanupResult");
     const auto r = c.boot.start(c.handoff.epoch, c.mba, c.modem, c.handoff.layout);
     c.registers.report();
     if (r == Result::OK) c.linkDeadline = c.registers.raw.nowUS() + 5000000;
     if (r == Result::Quarantined) c.pin();
     return r;
 }
-void NativeController::watchdog() { if (context) __atomic_store_n(&context->abort, 1u, __ATOMIC_RELEASE); }
+void NativeController::watchdog() {
+    if (context) __atomic_fetch_or(&context->abort, Context::WatchdogAbort, __ATOMIC_RELEASE);
+}
 Result NativeController::poll() {
     if (!context || context->boot.state() != State::Running || context->stoppedByFault) return Result::NotReady;
     const auto r = context->progress();
     if (r == Result::OK || r == Result::Busy || r == Result::NotReady) return r;
     context->stoppedByFault = true; context->owner->setProperty("BasebandRuntimeFailure", uint32_t(r), 32);
+    context->reportPeer();
     const auto stopped = stop();
     return stopped == Result::OK ? r : Result::Quarantined;
 }

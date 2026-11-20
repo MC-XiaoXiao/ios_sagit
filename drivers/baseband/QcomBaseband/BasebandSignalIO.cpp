@@ -25,6 +25,7 @@ struct NativeSignals::Context {
     IOMemoryMap *mailbox = nullptr;
     IOInterruptEventSource *events[3]{};
     bool added[3]{}, opened = false, ringsBound = false, negotiated = false;
+    const char *sampleStage = "lookup", *glinkStage = "descriptors";
     uint32_t remoteFeatures = 0;
     uint64_t epoch;
     SMP2P::Monitor monitor;
@@ -144,30 +145,41 @@ Result NativeSignals::sample(uint64_t generation, SMP2P::Observation &observatio
     auto &c = *context;
     if (!negotiate) c.owner->setProperty("BasebandSignalStep","smp2p-baseline");
     if (!c.inbound.data) {
+        c.sampleStage = "lookup";
         const auto r = c.item(QcomSMEMProtocol::ModemToApps, 0, c.inbound);
         if (r != Result::OK) return r;
+        c.sampleStage = "item-length";
         if (c.inbound.bytes != 340 && c.inbound.bytes != 344) return Result::Invalid;
     }
     uint8_t image[SMP2P::Bytes]{};
     auto r = SMP2P::snapshot(c.inbound, image, sizeof(image));
+    c.sampleStage = r == Result::NotReady ? "waiting-version" : "snapshot";
     if (r == Result::NotReady && negotiate) { c.negotiated = false; c.remoteFeatures = 0; c.monitor.reset(); }
     if (r != Result::OK) return r;
+    c.sampleStage = "header";
     if (read32(image) != SMP2P::Magic || image[4] != 1 || read16(image + 8) != SMP2P::Modem ||
         read16(image + 10) != SMP2P::AP || read16(image + 12) != SMP2P::MaxEntries ||
         read16(image + 14) > SMP2P::MaxEntries) return Result::Invalid;
     const uint32_t features = read32(image + 4) >> 8;
-    if (!negotiate) return c.monitor.sample(image, sizeof(image), observation);
-    if (c.negotiated && features != c.remoteFeatures) return Result::Stale;
-    if (!c.negotiated) {
-        // Both peers must advertise SSR before the AP acknowledges restarts.
-        if (!c.outbound.store32(4, 1 | ((features & SMP2P::SSRFeature) << 8))) return Result::Quarantined;
-        c.outbound.release(); if (!c.outbound.notify()) return Result::Quarantined;
-        c.remoteFeatures = features; c.negotiated = true;
+    if (negotiate) {
+        c.sampleStage = "features";
+        if (c.negotiated && features != c.remoteFeatures) return Result::Stale;
+        if (!c.negotiated) {
+            // Both peers must advertise SSR before the AP acknowledges restarts.
+            if (!c.outbound.store32(4, 1 | ((features & SMP2P::SSRFeature) << 8))) return Result::Quarantined;
+            c.outbound.release(); if (!c.outbound.notify()) return Result::Quarantined;
+            c.remoteFeatures = features; c.negotiated = true;
+        }
     }
+    c.sampleStage = "peer-entry";
     r = c.monitor.sample(image, sizeof(image), observation);
-    if (r == Result::OK) r = SMP2P::acknowledge(c.outbound, observation.outboundFlags);
+    if (r != Result::OK) return r;
+    c.sampleStage = "state";
+    if (negotiate) r = SMP2P::acknowledge(c.outbound, observation.outboundFlags);
     return r;
 }
+const char *NativeSignals::sampleStage() const { return context ? context->sampleStage : "unbound"; }
+const char *NativeSignals::glinkStage() const { return context ? context->glinkStage : "unbound"; }
 Result NativeSignals::stopRequest(uint64_t generation, bool requested) {
     return !context || generation != context->epoch ? Result::Stale : SMP2P::stop(context->outbound, requested);
 }
@@ -175,11 +187,13 @@ Result NativeSignals::bindRings(uint64_t generation, GLINK::MemoryRing &transmit
     if (!context || generation != context->epoch) return Result::Stale;
     auto &c = *context;
     if (c.ringsBound) return Result::Busy;
+    c.glinkStage = "descriptors";
     uint32_t txTail = 0, rxHead = 0;
     if (!c.descriptor.read32(0, txTail) || !c.descriptor.read32(12, rxHead)) return Result::IO;
     c.descriptor.acquire();
     auto fresh = c.peer.observe(txTail, rxHead);
     if (fresh != Result::OK) return fresh;
+    c.glinkStage = "rx-fifo";
     const auto r = c.item(QcomSMEMProtocol::GLINKReceive, 0, c.rx); if (r != Result::OK) return r;
     if (c.rx.bytes != GLINK::ModemFIFOBytes) return Result::Invalid;
     const Context::Item *items[] = {&c.outbound, &c.inbound, &c.descriptor, &c.tx, &c.rx};
