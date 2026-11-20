@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include "WLANMapper.h"
-#include "../../bus/QcomSMMU/HardwareContext.h"
+#include "WLANMapperStreams.h"
 #include "../../bus/QcomSMMU/IOTableMemory.h"
 #include "../../bus/QcomSMMU/MappingEngine.h"
 #include "../../bus/QcomSMMU/PhysicalPages.h"
@@ -13,15 +13,13 @@ OSDefineMetaClassAndStructors(WLANMapper,IOMapper);
 
 namespace {
 using namespace QcomPower;
+using namespace WLAN::MapperStreams;
 constexpr uint64_t ANOC2Base = 0x016c0000, ANOC2Length = 0x40000;
 constexpr uint64_t IOVAStart = 0xa0000000, IOVAEnd = 0xb0000000;
 constexpr unsigned InputBits = 35, OutputBits = 36, RecordCount = 128;
-constexpr unsigned Stage1Banks = 10, StreamGroups = 14;
+constexpr unsigned Stage1Banks = 10;
 constexpr uint32_t BankBase = 0x20000, BankStride = 0x1000, GlobalBankBase = 0x1000;
 constexpr uint16_t StationStreams[] = {0x1900, 0x1901};
-constexpr uint32_t ValidStream = 1u << 31, FaultStream = 2u << 16;
-constexpr uint32_t StreamType = 3u << 16;
-constexpr uint32_t StreamRoute = StreamType | 0xff;
 constexpr uint32_t BankRegisters[] = {0x10, 0x30, 0x34, 0x38, 0x3c};
 
 WLAN::Result result(Status status) {
@@ -107,7 +105,14 @@ struct WLANMapper::State {
         __asm__ volatile("dmb oshld" ::: "memory");
         return value;
     }
-    void write(uint32_t offset,uint32_t value) { *reinterpret_cast<volatile uint32_t *>(registers + offset) = value; }
+    void writeProbe(uint32_t offset,uint32_t value) {
+        *reinterpret_cast<volatile uint32_t *>(registers + offset) = value;
+    }
+    void write(uint32_t offset,uint32_t value) {
+        // Only blockOwnedStreams may probe the HYP command encoding after
+        // verifying an unmatched stream. This also guards HardwareContext.
+        if (!isBypassWrite(offset,value)) writeProbe(offset,value);
+    }
     void write64(uint32_t offset,uint64_t value) { *reinterpret_cast<volatile uint64_t *>(registers + offset) = value; }
     void barrier() { __asm__ volatile("dsb osh" ::: "memory"); }
     void delay(unsigned us) { IODelay(us); }
@@ -146,13 +151,7 @@ struct WLANMapper::State {
             read(0x28) == 0x7111 ? OK : Failed;
     }
     Status isolated() {
-        if (accessible() != OK || !(control & (1u << 10))) return NotReady;
-        for (const auto &stream : streams) {
-            const auto smr = read(0x800 + 4 * stream.slot), route = read(0xc00 + 4 * stream.slot);
-            if (smr != 0 && smr != stream.id && smr != (ValidStream | stream.id)) return Denied;
-            if (route == UINT32_MAX || (route & StreamType) != FaultStream) return Busy;
-        }
-        return OK;
+        return accessible() == OK ? verifyIsolated(*this,streams,bank,control) : NotReady;
     }
     Status rootDetached() { return context.hasHardwareOwnership() ? context.rootDetached() : OK; }
     Status sync() { return context.hasHardwareOwnership() ? context.sync() : OK; }
@@ -165,9 +164,8 @@ struct WLANMapper::State {
             const auto smr = read(0x800 + 4 * slot), s2cr = read(0xc00 + 4 * slot);
             if (smr == UINT32_MAX || s2cr == UINT32_MAX) return Failed;
             if (smr & ValidStream) {
-                const uint32_t mask = (smr >> 16) & 0x7fff;
                 for (auto stream : StationStreams)
-                    if (!((smr ^ stream) & 0x1fff & ~mask)) return Denied;
+                    if (matchesSID(smr,stream)) return Denied;
                 if (!(s2cr & StreamType) && (s2cr & 0xff) < Stage1Banks) referenced[s2cr & 0xff] = true;
             } else if (!smr && s2cr == 0x200ff && slots < 2) {
                 streams[slots] = {uint16_t(slot),StationStreams[slots]};
@@ -215,7 +213,7 @@ struct WLANMapper::State {
         if (!mapping || !mapping->getVirtualAddress() || mapping->getLength() != ANOC2Length) return NotReady;
         registers = reinterpret_cast<volatile uint8_t *>(mapping->getVirtualAddress());
         control = read(0);
-        if (!(control & (1u << 10))) return Unsupported; // Unmatched stream transactions fault.
+        if (!(control & UnmatchedFault)) return Unsupported;
         auto status = select();
         if (status != OK) return status;
         status = context.configure(ANOC2Length,bank,asid,InputBits,OutputBits,streams,2,vmid);
@@ -241,24 +239,8 @@ struct WLANMapper::State {
         const auto status = accessible();
         if (status != OK) return noteFailure("access-check",status,0,control,read(0));
         for (unsigned i = 0; i < sizeof(streams) / sizeof(streams[0]); ++i) {
-            const auto &stream = streams[i];
-            const uint32_t offset = 0xc00 + 4 * stream.slot;
-            const uint32_t match = 0x800 + 4 * stream.slot;
-            const auto smr = read(match);
-            const auto route = read(offset);
-            if (smr != 0 && smr != stream.id && smr != (ValidStream | stream.id))
-                return noteFailure("block-stream-match",Denied,match,ValidStream | stream.id,smr);
-            if ((route & StreamType) == FaultStream) continue;
-            if ((route & StreamRoute) != bank)
-                return noteFailure("block-stream-owner",Denied,offset,bank,route);
-            // Restore this group's verified reset route, including the inactive
-            // context selector. A failed write never tries the BYPASS encoding.
-            const auto expected = (route & ~StreamRoute) | (priorS2CR[i] & StreamRoute);
-            write(offset,expected);
-            barrier();
-            const auto blocked = read(offset);
-            if ((blocked & StreamRoute) != (expected & StreamRoute))
-                return noteFailure("block-stream-fault",Failed,offset,expected,blocked);
+            const auto blocked = block(*this,streams[i],bank,control,priorS2CR[i]);
+            if (blocked != OK) return blocked;
         }
         return isolated();
     }
