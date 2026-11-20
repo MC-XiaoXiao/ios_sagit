@@ -7,7 +7,9 @@ namespace QMI {
 constexpr uint32_t Service = 0x45, Version = 1;
 constexpr uint16_t IndicationRegister = 0x20, FirmwareReady = 0x21, WLANMode = 0x22,
     WLANConfiguration = 0x23, Capabilities = 0x24, BoardDownload = 0x25,
-    MSAReadyIndication = 0x2b, MSAInfo = 0x2d, MSAReady = 0x2e, HostCapabilities = 0x34;
+    CalibrationReport = 0x26, MSAReadyIndication = 0x2b, MSAInfo = 0x2d, MSAReady = 0x2e,
+    HostCapabilities = 0x34;
+constexpr uint16_t ErrorNotSupported = 94;
 constexpr size_t HeaderBytes = 7, MaximumPayload = 8192;
 enum Type : uint8_t { Request = 0, Response = 2, Indication = 4 };
 struct Message { Type type; uint16_t transaction, id; const uint8_t *payload; size_t length; };

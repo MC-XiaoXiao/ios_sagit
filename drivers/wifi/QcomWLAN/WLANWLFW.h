@@ -70,12 +70,14 @@ private:
     uint8_t request[QMI::MaximumPayload]{};
     MSARegion regions[2]{}; unsigned regionCount = 0;
     bool permissions = false, registered = false, modeAttempted = false;
-    Result exchange(uint16_t id,TLVWriter &writer,QMI::Message &response) {
+    Result exchange(uint16_t id,TLVWriter &writer,QMI::Message &response,uint16_t acceptedError = 0) {
         if (!writer.valid()) return Result::Invalid;
         auto result = io.exchange(generation,id,request,writer.length(),response);
         if (result != Result::Success) return result;
         if (response.type != QMI::Response || response.id != id) return Result::Invalid;
-        uint16_t error = 0; return QMI::responseStatus(response,error);
+        uint16_t error = 0;
+        result = QMI::responseStatus(response,error);
+        return result == Result::Fault && acceptedError && error == acceptedError ? Result::Success : result;
     }
     Result fault(Result result) { phase = Phase::Fault; return result; }
     Result registrationStatus(const QMI::Message &message) {
@@ -156,9 +158,10 @@ public:
         registered = true;
         phase = Phase::Registered;
         TLVWriter host(request,sizeof(request));
+        // The ath10k 8-bit quirk only encodes daemon_support. Older WLFW
+        // versions can reject HOST_CAP entirely and still support MSA setup.
         host.scalar(0x10,0,config.hostCapability8Bit ? 1 : 4); // daemon_support
-        host.scalar(0x14,1,1); // board-data download supported
-        result = exchange(QMI::HostCapabilities,host,response);
+        result = exchange(QMI::HostCapabilities,host,response,QMI::ErrorNotSupported);
         if (result != Result::Success) return fault(result);
         TLVWriter msa(request,sizeof(request));
         msa.scalar(1,config.msaAddress,8); msa.scalar(2,config.msaBytes,4);
@@ -195,7 +198,7 @@ public:
         }
         TLVWriter calibration(request,sizeof(request));
         calibration.scalar(1,0,1); // zero-length calibration metadata array
-        result = exchange(0x26,calibration,response);
+        result = exchange(QMI::CalibrationReport,calibration,response);
         if (result != Result::Success) return fault(result);
         phase = Phase::BoardLoaded;
         result = io.waitIndication(generation,QMI::FirmwareReady);
@@ -224,7 +227,9 @@ public:
         uint16_t error = 0;
         if (result == Result::Success) result = response.type == QMI::Response && response.id == QMI::WLANConfiguration ? QMI::responseStatus(response,error) : Result::Invalid;
         if (result != Result::Success) return fault(result);
-        TLVWriter mode(request,sizeof(request)); mode.scalar(1,0,4); // mission mode
+        TLVWriter mode(request,sizeof(request));
+        mode.scalar(1,0,4); // mission mode
+        mode.scalar(0x10,0,1); // hw_debug disabled
         modeAttempted = true;
         result = exchange(QMI::WLANMode,mode,response);
         if (result != Result::Success) return fault(result);
@@ -232,7 +237,9 @@ public:
     }
     Result disable() {
         if (!modeAttempted) return Result::Success;
-        TLVWriter mode(request,sizeof(request)); mode.scalar(1,4,4); // OFF, explicit firmware ACK
+        TLVWriter mode(request,sizeof(request));
+        mode.scalar(1,4,4); // OFF, explicit firmware ACK
+        mode.scalar(0x10,0,1);
         QMI::Message response{}; auto result = exchange(QMI::WLANMode,mode,response);
         if (result != Result::Success) return fault(result);
         modeAttempted = false;
