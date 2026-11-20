@@ -19,6 +19,8 @@ public:
     Result probe();
     Result confirmHost(const Region &);
     Result assign(const Region &, Ownership from, Ownership to);
+    Result acquireRFSA(Region &);
+    Result retireRFSA(bool remoteStopped);
     bool close();
     bool quarantined() const;
 };

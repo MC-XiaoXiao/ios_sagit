@@ -98,7 +98,8 @@ bool diagnostics() {
         "BasebandQRTRFirst", "BasebandQRTRFirstHello", "BasebandQRTRRx0", "BasebandQRTRRx1",
         "BasebandQRTRRx2", "BasebandQRTRRx3", "BasebandQRTRLastServer",
         "BasebandPDMapperReady", "BasebandPDMapperReadRequests", "BasebandTFTPReady",
-        "BasebandTFTPRequests", "BasebandWLANImageRequested"};
+        "BasebandTFTPRequests", "BasebandWLANImageRequested", "BasebandRFSABufferResult",
+        "BasebandRFSAReady", "BasebandRFSAAnswered"};
     const char *const interface[] = {"IOInterfaceName", "BSD Name", "IO80211InterfaceRole", "IOInterfaceFlags"};
     const bool haveWLAN = diagnostics("QcomWLAN", wlan);
     const bool haveBaseband = diagnostics("QcomBaseband", baseband);

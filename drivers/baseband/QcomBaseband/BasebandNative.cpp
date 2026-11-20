@@ -12,6 +12,7 @@
 #include "BasebandTFTP.h"
 #include "BasebandTFTPIO.h"
 #include "BasebandPDMapper.h"
+#include "BasebandRFSA.h"
 #include <IOKit/IOLib.h>
 
 namespace Baseband {
@@ -27,6 +28,7 @@ struct NativeController::Context {
     NativeMemory memory;
     NativeSignals signals;
     NativeRMTFSStorage storage;
+    Region filesystemBuffer{};
     TFTP::Files files;
     QRTR::PortAllocator ports;
     QRTR::ControlPeer controlPeer;
@@ -116,6 +118,7 @@ struct NativeController::Context {
     SSR::Client<Link> *ssr = nullptr;
     TFTP::Server<Link> *tftp = nullptr;
     PDMapper::Server<Link> *locator = nullptr;
+    RFSA::Server<Link> *rfsa = nullptr;
     unsigned serviceCursor = 0;
     IOService *wlanOwner = nullptr;
     uint32_t wlanPort = 0;
@@ -129,7 +132,7 @@ struct NativeController::Context {
         owner->retain(); loop->retain(); mbaData->retain(); modemData->retain();
     }
     ~Context() {
-        resetWLAN(); delete locator; delete tftp; delete ssr; delete sysmon; delete rmtfs; delete router; delete link;
+        resetWLAN(); delete rfsa; delete locator; delete tftp; delete ssr; delete sysmon; delete rmtfs; delete router; delete link;
         modemData->release(); mbaData->release(); loop->release(); owner->release();
     }
     void resetWLAN() {
@@ -277,6 +280,10 @@ struct NativeController::Context {
         owner->setProperty("BasebandPDMapperReadRequests", qrtrTrace.pdReads, 64);
         owner->setProperty("BasebandTFTPRequests", qrtrTrace.tftpRequests, 64);
         owner->setProperty("BasebandTFTPReady", qrtrTrace.tftpReady);
+        if (rfsa) {
+            owner->setProperty("BasebandRFSAReady", rfsa->published());
+            owner->setProperty("BasebandRFSAAnswered", rfsa->answeredRequests(), 64);
+        }
         auto reportHeader = [&](const char *key, const QRTR::PacketHeader &header) {
             char detail[20]{};
             if (header.qmiID != UINT32_MAX) snprintf(detail, sizeof(detail), " qmi=0x%x", header.qmiID);
@@ -366,6 +373,8 @@ struct NativeController::Context {
     void closeSignals() { signals.close(); signalsBound = false; }
     bool closeMemory() {
         if (deasserted || (rmtfs && rmtfs->stopped() != Result::OK) || storage.retireShared(true) != Result::OK) return false;
+        if (!rmtfsEnabled && secure.retireRFSA(true) != Result::OK) return false;
+        filesystemBuffer = {};
         return memory.close();
     }
     Result releaseResources() { return resources.release(); }
@@ -375,6 +384,10 @@ struct NativeController::Context {
         if (sysmon) sysmon->stopped();
         if (ssr) ssr->stopped();
         if (tftp) tftp->stopped();
+        if (rfsa) {
+            rfsa->stop();
+            owner->setProperty("BasebandRFSAReady",false);
+        }
         if (locator) {
             locator->stop();
             owner->setProperty("BasebandPDMapperReady",false);
@@ -390,7 +403,17 @@ struct NativeController::Context {
             if (sampled == Result::OK || sampled == Result::NotReady) ready.baseline(sampled == Result::OK, before);
             else r = sampled;
         }
-        if (r == Result::OK && rmtfsEnabled) r = storage.acquireShared(secure);
+        if (r != Result::OK) return r;
+        if (rmtfsEnabled) {
+            r = storage.acquireShared(secure);
+            if (r == Result::OK) filesystemBuffer = {RMTFS::SharedBase, RMTFS::SharedBytes};
+        } else {
+            // Sagit requests a 2 MiB DMA allocation in sharedmem-uio. Its
+            // provider probes independently of PIL and serves only after sharing.
+            const auto shared = secure.acquireRFSA(filesystemBuffer);
+            owner->setProperty("BasebandRFSABufferResult", uint32_t(shared), 32);
+            if (shared == Result::Quarantined || secure.quarantined()) return Result::Quarantined;
+        }
         return r;
     }
     Result assign(const Region &region, Ownership from, Ownership to) {
@@ -490,7 +513,14 @@ struct NativeController::Context {
     Result dispatchQRTR(const QRTR::Packet &packet,const void *data,size_t bytes,uint64_t now,QRTR::Event &event) {
         const uint64_t epoch = handoff.epoch;
         if (QRTR::legacyResume(packet))
-            return QRTR::feedLegacyResume(*router,packet,epoch,data,bytes,now,event,locator,rmtfs,tftp);
+            return QRTR::feedLegacyResume(*router,packet,epoch,data,bytes,now,event,locator,rfsa,rmtfs,tftp);
+        if (rfsa) {
+            if (rfsa->owns(packet)) return rfsa->feed(epoch,data,bytes,now);
+            if (packet.type != QRTR::Data && packet.type != QRTR::ResumeTX) {
+                const auto r = rfsa->feed(epoch,data,bytes,now);
+                if (r != Result::OK && r != Result::NotReady && r != Result::Unsupported) return r;
+            }
+        }
         if (locator) {
             if (locator->owns(packet)) return locator->feed(epoch,data,bytes,now);
             if (packet.type != QRTR::Data && packet.type != QRTR::ResumeTX) {
@@ -509,7 +539,7 @@ struct NativeController::Context {
         bool pdRead = false, tftpRequest = false;
         if (!retainedQRTRPacket && packet.type == QRTR::Data) {
             const bool locatorPacket = locator && locator->owns(packet);
-            if (locatorPacket || (rmtfs && rmtfs->owns(packet))) {
+            if (locatorPacket || (rfsa && rfsa->owns(packet)) || (rmtfs && rmtfs->owns(packet))) {
                 QMI::Message message;
                 if (QMI::parse(packet.payload, packet.bytes, message, true) == Result::OK) {
                     qmiID = message.id;
@@ -527,7 +557,14 @@ struct NativeController::Context {
         retainedQRTRPacket = result == Result::Busy;
         return result;
     }
-    Result progressLocator(uint64_t now) {
+    Result progressLocalServices(uint64_t now) {
+        if (rfsa) {
+            const bool published = rfsa->published();
+            const auto answered = rfsa->answeredRequests();
+            const auto r = rfsa->progress(handoff.epoch,now);
+            if (r != Result::OK && r != Result::Busy && r != Result::NotReady) return r;
+            if (rfsa->published() != published || rfsa->answeredRequests() != answered) qrtrTrace.dirty = true;
+        }
         if (!locator) return Result::OK;
         const auto r = locator->progress(handoff.epoch,now);
         if (!reportedLocator && locator->published()) {
@@ -562,6 +599,12 @@ struct NativeController::Context {
                 rmtfs = new RMTFS::ServiceEndpoint<Link, NativeRMTFSStorage>(*link, storage, &controlPeer);
                 if (!rmtfs) return Result::NoMemory;
                 r = rmtfs->start(handoff.epoch, QRTRNode, 0x3001, now); if (r != Result::OK) return r;
+            }
+            if (filesystemBuffer.valid()) {
+                rfsa = new RFSA::Server<Link>(*link, &controlPeer);
+                if (!rfsa) return Result::NoMemory;
+                r = rfsa->start(handoff.epoch, QRTRNode, 0x3004, filesystemBuffer, now);
+                if (r != Result::OK) return r;
             }
             tftp = new TFTP::Server<Link>(*link, files, &ports, &controlPeer); if (!tftp) return Result::NoMemory;
             r = tftp->start(handoff.epoch, QRTRNode, TFTPPort, now); if (r != Result::OK) return r;
@@ -599,14 +642,14 @@ struct NativeController::Context {
                 if (r != Result::Busy) { r = link->accept(handoff.epoch); if (r != Result::OK) return r; }
             } else if (r != Result::NotReady) return r;
             transportStage = "qrtr-services";
-            if ((batch & 1) && (r = progressLocator(now)) != Result::OK) return r;
+            if ((batch & 1) && (r = progressLocalServices(now)) != Result::OK) return r;
             r = rmtfs ? QRTR::progressServices(*router, *rmtfs, *tftp, serviceCursor, handoff.epoch, now, event) :
                 QRTR::progressService(*router, *tftp, handoff.epoch, now, event);
             qrtrTrace.publishedTFTP(tftp->published());
             if (r != Result::OK && r != Result::Busy && r != Result::NotReady) return r;
             sysmon->onEvent(handoff.epoch, event);
             onWLANEvent(event);
-            if (!(batch & 1) && (r = progressLocator(now)) != Result::OK) return r;
+            if (!(batch & 1) && (r = progressLocalServices(now)) != Result::OK) return r;
             r = sysmon->progress(handoff.epoch, now);
             if (r != Result::OK && r != Result::Busy && r != Result::NotReady) return r;
             r = ssr->progress(handoff.epoch, now);
