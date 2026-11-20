@@ -127,8 +127,11 @@ template<class S> inline uint32_t samplerInfoFlags(const S &s) {return samplerMi
 template<class S> inline bool validSampler(const S &s) {
     if ((s.filters&~0x70fu) || ((s.filters>>2)&3)>=3 || s.minLOD>s.maxLOD || s.maxLOD>4095 ||
         (s.addressModes&~511u) || !s.maxAnisotropy || s.maxAnisotropy>16 || s.borderColor>2 || s.normalized>1) return false;
-    for(unsigned axis=0;axis<3;++axis)if(addressMode(s,axis)>ClampToBorderColor)return false;
-    if(!s.normalized && (s.addressModes || s.maxAnisotropy!=1 || (s.filters&12u) || (s.filters&1u)!=((s.filters>>1)&1u)))return false;
+    for(unsigned axis=0;axis<3;++axis) {
+        const auto mode=addressMode(s,axis);
+        if(mode>ClampToBorderColor || (!s.normalized && mode!=ClampToEdge && mode!=ClampToZero))return false;
+    }
+    if(!s.normalized && (s.maxAnisotropy!=1 || (s.filters&12u) || (s.filters&1u)!=((s.filters>>1)&1u)))return false;
     // A5xx has one border color per sampler. Two different axis colors need
     // a more general sampling lowering; do not silently select one of them.
     bool zero=addressMode(s,0)==ClampToZero || addressMode(s,1)==ClampToZero || addressMode(s,2)==ClampToZero;
