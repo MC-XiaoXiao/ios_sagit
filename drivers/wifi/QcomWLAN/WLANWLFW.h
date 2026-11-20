@@ -43,6 +43,10 @@ public:
     bool valid() const { return !failed; }
 };
 struct MSARegion { uint64_t address; uint32_t size; bool secure; };
+struct FactoryMACStatus {
+    bool attempted = false, addressPresent = false;
+    Result result = Result::NotReady;
+};
 struct FirmwareConfiguration {
     uint64_t msaAddress = 0; uint32_t msaBytes = 0;
     uint32_t chipID = 0, boardID = 0;
@@ -70,6 +74,7 @@ private:
     uint8_t request[QMI::MaximumPayload]{};
     MSARegion regions[2]{}; unsigned regionCount = 0;
     bool permissions = false, registered = false, modeAttempted = false;
+    FactoryMACStatus macStatus{};
     Result exchange(uint16_t id,TLVWriter &writer,QMI::Message &response,uint16_t acceptedError = 0) {
         if (!writer.valid()) return Result::Invalid;
         auto result = io.exchange(generation,id,request,writer.length(),response);
@@ -138,15 +143,25 @@ private:
         configuration.boardBytes = view.length;
         return true;
     }
+    void sendFactoryAddress() {
+        uint8_t address[6]{};
+        macStatus.attempted = true;
+        macStatus.addressPresent = io.copyFactoryAddress(address);
+        TLVWriter mac(request,sizeof(request));
+        if (macStatus.addressPresent) mac.append(0x10,address,sizeof(address));
+        QMI::Message response{};
+        macStatus.result = exchange(QMI::MACAddress,mac,response);
+    }
 public:
     explicit WLFW(Transport &transport) : io(transport) {}
     Phase currentPhase() const { return phase; }
     bool ownsPermissions() const { return permissions; }
     bool ownsSession() const { return registered; }
+    FactoryMACStatus factoryMACStatus() const { return macStatus; }
     Result bootstrap(const FirmwareConfiguration &config,uint64_t epoch) {
         if (phase != Phase::Empty || permissions) return Result::Busy;
         if (!config.valid() || !epoch) return Result::Invalid;
-        configuration = config; generation = epoch;
+        configuration = config; generation = epoch; macStatus = {};
         QMI::Message response{};
         TLVWriter registration(request,sizeof(request));
         registration.scalar(0x10,1,1); registration.scalar(0x13,1,1);
@@ -204,6 +219,10 @@ public:
         calibration.scalar(1,0,1); // zero-length calibration metadata array
         result = exchange(QMI::CalibrationReport,calibration,response);
         if (result != Result::Success) return fault(result);
+        // On sagit's WCN3990, cnss-daemon sends MAC_ADDR after CAL_REPORT,
+        // with an empty request when DMS has not supplied the factory MAC.
+        if (configuration.chipID == 0x30214 && configuration.noMSAReadyIndicator)
+            sendFactoryAddress();
         phase = Phase::BoardLoaded;
         result = io.waitIndication(generation,QMI::FirmwareReady);
         if (result != Result::Success) return fault(result);

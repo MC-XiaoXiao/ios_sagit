@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include "WLANFirmwareClient.h"
+#include "WLANRadioWire.h"
 #include "WLANTarget.h"
 #include "../../baseband/QcomBaseband/BasebandSecure.h"
 #include "../../security/QcomSCM/SMCCC.h"
@@ -13,6 +14,7 @@ namespace WLAN {
 namespace {
 constexpr uint64_t CommandBytes = 16384;
 constexpr uint64_t QMITimeout = 30000; // ICNSS/WCN3990 WLFW reply timeout
+constexpr uint64_t MACAddressTimeout = 3000; // cnss-daemon MAC_ADDR reply timeout
 constexpr uint64_t DiscoveryTimeout = 30000;
 using WLANModem::Operation;
 uint64_t nowMS() {
@@ -182,12 +184,24 @@ struct FirmwareClient::State {
             if (tag == 0x11 && bytes == 4) owner->setProperty("WLANBoardID",read32(data),32);
         }
     }
+    bool copyFactoryAddress(uint8_t (&address)[6]) const {
+        auto *property = modem->copyProperty("WLANFactoryMACAddress");
+        auto *data = OSDynamicCast(OSData,property);
+        const auto *bytes = data && data->getLength() == sizeof(address) ?
+            static_cast<const uint8_t *>(data->getBytesNoCopy()) : nullptr;
+        const bool present = bytes && RadioWire::unicast(bytes);
+        if (present) memcpy(address,bytes,sizeof(address));
+        else memset(address,0,sizeof(address));
+        OSSafeReleaseNULL(property);
+        return present;
+    }
     Result exchange(uint64_t generation,uint16_t id,const void *payload,size_t bytes,QMI::Message &out) {
         if (!port || generation != epoch || bytes > WLANModem::MaxPayload) return Result::NotReady;
         owner->setProperty("WLANLastQMIRequest",uint32_t(id),32);
         owner->removeProperty("WLANLastQMIError");
         if (id == QMI::BoardDownload) recordBoardRequest(payload,bytes);
-        const uint64_t end = nowMS() + QMITimeout;
+        const uint64_t timeout = id == QMI::MACAddress ? MACAddressTimeout : QMITimeout;
+        const uint64_t end = nowMS() + timeout;
         IOReturn r;
         do {
             WLANModem::Request request;
@@ -200,6 +214,8 @@ struct FirmwareClient::State {
             IOSleep(1);
         } while (nowMS() < end);
         if (r != kIOReturnSuccess) return Result::Timeout;
+        // The modem ends optional MAC_ADDR transactions after 3 s. Wait for
+        // its completion so the next request cannot inherit a pending reply.
         const uint64_t responseEnd = nowMS() + QMITimeout + 10;
         for (;;) {
             QMI::Message message{};
@@ -211,6 +227,7 @@ struct FirmwareClient::State {
                 const auto status = QMI::responseStatus(message,error);
                 if (status == Result::Success || status == Result::Fault) {
                     owner->setProperty("WLANLastQMIError",uint32_t(error),32);
+                    if (id == QMI::MACAddress) owner->setProperty("WLANFactoryMACQMIError",uint32_t(error),32);
                     if (id == QMI::BoardDownload) {
                         owner->setProperty("WLANBDFResponseError",uint32_t(error),32);
                         if (status == Result::Success)
@@ -309,18 +326,23 @@ FirmwareClient *FirmwareClient::create(IOService *owner,uint64_t address,uint32_
 Result FirmwareClient::bootstrap(const FirmwareConfiguration &configuration,uint64_t epoch) {
     if (!configuration.valid() || configuration.msaAddress != state->msaAddress ||
         configuration.msaBytes != state->msaBytes) return Result::Invalid;
+    state->owner->removeProperty("WLANFactoryMACQMIError");
+    state->owner->removeProperty("WLANFactoryMACRequestResult");
+    state->owner->removeProperty("WLANFactoryMACRequestHasAddress");
     state->owner->setProperty("WLANFirmwareStep","discover-service");
     const auto result = state->connect(epoch);
     if (result != Result::Success) return result;
     state->owner->setProperty("WLANFirmwareStep","wlfw-bootstrap");
-    return state->firmware.bootstrap(configuration,epoch);
+    const auto boot = state->firmware.bootstrap(configuration,epoch);
+    const auto mac = state->firmware.factoryMACStatus();
+    if (mac.attempted) {
+        state->owner->setProperty("WLANFactoryMACRequestResult",uint32_t(mac.result),32);
+        state->owner->setProperty("WLANFactoryMACRequestHasAddress",mac.addressPresent);
+    }
+    return boot;
 }
-void FirmwareClient::copyFactoryAddress(uint8_t (&address)[6]) const {
-    auto *property = state->modem->copyProperty("WLANFactoryMACAddress");
-    auto *data = OSDynamicCast(OSData,property);
-    if (data && data->getLength() == sizeof(address))
-        memcpy(address,data->getBytesNoCopy(),sizeof(address));
-    OSSafeReleaseNULL(property);
+bool FirmwareClient::copyFactoryAddress(uint8_t (&address)[6]) const {
+    return state->copyFactoryAddress(address);
 }
 Result FirmwareClient::enable() {
     uint8_t payload[1024]; size_t bytes = 0;

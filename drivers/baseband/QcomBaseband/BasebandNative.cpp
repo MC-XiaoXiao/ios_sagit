@@ -194,9 +194,12 @@ struct NativeController::Context {
         if (!router->clientReady(epoch, wlanPort)) return Result::Stale;
         switch (request.operation) {
         case Op::Check: return Result::OK;
-        case Op::Submit:
+        case Op::Submit: {
             if (wlanResponseID || wlanTimedOut) return Result::Busy;
-            return router->request(epoch, wlanPort, request.message, request.payload, request.size, now, 30000000);
+            // The optional MAC_ADDR request uses the stock daemon's 3 s timeout.
+            const uint64_t timeout = request.message == 0x33 ? 3000000 : 30000000;
+            return router->request(epoch, wlanPort, request.message, request.payload, request.size, now, timeout);
+        }
         case Op::Receive:
             if (wlanTimedOut) { wlanTimedOut = false; return Result::Timeout; }
             if (wlanResponseID) {
