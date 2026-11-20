@@ -5,6 +5,7 @@
 
 namespace Baseband { namespace QRTR {
 constexpr uint32_t Control = 0xfffffffe, LegacyControl = 0xffff, Broadcast = 0xffffffff;
+constexpr uint32_t AnyInstance = 0x1000000;
 constexpr size_t MaxPacket = 65536, MaxServers = 128, MaxClients = 32;
 enum Type : uint32_t { Data = 1, Hello, Bye, NewServer, DeleteServer, DeleteClient, ResumeTX,
                        Exit, Ping, NewLookup, DeleteLookup };
@@ -230,14 +231,17 @@ public:
         write32(payload + 8, (instance << 8) | version);
         return send({NewLookup, local, Control, Broadcast, Control, false, payload, sizeof(payload)}, now);
     }
-    Result open(uint64_t generation, uint32_t service, uint8_t version, uint32_t instance, uint32_t &client) {
+    Result open(uint64_t generation, uint32_t service, uint8_t version, uint32_t instance, uint32_t &client,
+                uint32_t peerNode = Broadcast) {
         client = 0;
         if (!active || generation != epoch) return Result::Stale;
-        if (!service || instance > 0xffffff) return Result::Invalid;
+        if (!service || instance > AnyInstance) return Result::Invalid;
         const Server *selected = nullptr;
         for (const auto &s : servers)
-            if (s.used && s.service == service && s.instance == ((instance << 8) | version)) {
-                if (selected) return Result::Busy; // Explicit selection required across duplicate nodes.
+            if (s.used && s.service == service && uint8_t(s.instance) == version &&
+                (instance == AnyInstance || (s.instance >> 8) == instance) &&
+                (peerNode == Broadcast || s.node == peerNode)) {
+                if (selected) return Result::Busy; // The caller must identify a unique peer.
                 selected = &s;
             }
         if (!selected) return Result::NotReady;

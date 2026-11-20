@@ -14,6 +14,7 @@
 #include "BasebandTFTPIO.h"
 #include "BasebandPDMapper.h"
 #include "BasebandRFSA.h"
+#include "BasebandFactoryWLANMAC.h"
 #include <IOKit/IOLib.h>
 
 namespace Baseband {
@@ -36,6 +37,7 @@ struct NativeController::Context {
     QRTR::PortAllocator ports;
     QRTR::ControlPeer controlPeer;
     QRTR::ReceiveTrace qrtrTrace;
+    FactoryWLANMAC factoryWLANMAC;
     uint64_t nextQRTRReport = 0;
     bool retainedQRTRPacket = false;
     Admission<Context> admission{*this};
@@ -145,6 +147,11 @@ struct NativeController::Context {
         wlanResponseID = 0;
         wlanResponseBytes = 0;
         wlanFWReady = wlanMSAReady = wlanTimedOut = false;
+    }
+    void onFactoryWLANMAC(const QRTR::Event &event) {
+        uint8_t address[6];
+        if (factoryWLANMAC.onEvent(handoff.epoch, event, address))
+            owner->setProperty(FactoryWLANMAC::Property, address, sizeof(address));
     }
     void onWLANEvent(const QRTR::Event &event) {
         if (!wlanPort || event.client != wlanPort) return;
@@ -439,6 +446,7 @@ struct NativeController::Context {
     Result releaseResources() { return resources.release(); }
     void disconnectRoutes() {
         if (router) router->disconnect();
+        factoryWLANMAC.start(0);
         resetWLAN();
         if (sysmon) sysmon->stopped();
         if (ssr) ssr->stopped();
@@ -573,6 +581,7 @@ struct NativeController::Context {
     }
     Result dispatchQRTR(const QRTR::Packet &packet,const void *data,size_t bytes,uint64_t now,QRTR::Event &event) {
         const uint64_t epoch = handoff.epoch;
+        if (factoryWLANMAC.owns(packet, QRTRNode)) return factoryWLANMAC.feed(*router, epoch, data, bytes, now, event);
         if (QRTR::legacyResume(packet))
             return QRTR::feedLegacyResume(*router,packet,epoch,data,bytes,now,event,locator,rfsa,rmtfs,tftp);
         if (rfsa) {
@@ -697,7 +706,11 @@ struct NativeController::Context {
             if (r == Result::OK) {
                 transportStage = "qrtr-receive";
                 r = feedQRTR(data,bytes,now,event);
-                if (r == Result::OK) { sysmon->onEvent(handoff.epoch, event); onWLANEvent(event); }
+                if (r == Result::OK) {
+                    sysmon->onEvent(handoff.epoch, event);
+                    onWLANEvent(event);
+                    onFactoryWLANMAC(event);
+                }
                 if (event.client && (r == Result::Stale || r == Result::Timeout)) r = Result::NotReady;
                 // Unknown/stale QRTR destinations are not transmit
                 // backpressure. Consume them so one unbound port cannot
@@ -717,12 +730,15 @@ struct NativeController::Context {
             if (r != Result::OK && r != Result::Busy && r != Result::NotReady) return r;
             sysmon->onEvent(handoff.epoch, event);
             onWLANEvent(event);
+            onFactoryWLANMAC(event);
             if (!(batch & 1) && (r = progressLocalServices(now)) != Result::OK) return r;
             r = sysmon->progress(handoff.epoch, now);
             if (r != Result::OK && r != Result::Busy && r != Result::NotReady) return r;
             r = ssr->progress(handoff.epoch, now);
             if (r != Result::OK && r != Result::Busy && r != Result::NotReady) return r;
         }
+        if (wlanOnly && boot.state() == State::Running && !gracefulStopping && link->connected())
+            factoryWLANMAC.progress(*router, handoff.epoch, now, link->transmitIdle());
         if (!reportedWLANImage && files.wlanImageRequested()) {
             reportedWLANImage = true;
             owner->setProperty("BasebandWLANImageRequested",true);
@@ -797,6 +813,8 @@ Result NativeController::start() {
     c.owner->removeProperty("BasebandSupplementalCrashResult");
     c.owner->removeProperty("BasebandSupplementalCrashItem");
     c.owner->removeProperty("BasebandSupplementalCrashText");
+    c.owner->removeProperty(FactoryWLANMAC::Property);
+    c.factoryWLANMAC.start(c.wlanOnly ? c.handoff.epoch : 0);
     const auto r = c.boot.start(c.handoff.epoch, c.mba, c.modem, c.handoff.layout);
     c.registers.report();
     if (r == Result::OK) c.linkDeadline = c.registers.raw.nowUS() + 5000000;
