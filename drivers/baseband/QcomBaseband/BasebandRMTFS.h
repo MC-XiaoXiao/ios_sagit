@@ -6,6 +6,7 @@
 namespace Baseband { namespace RMTFS {
 constexpr uint32_t Service = 14;
 constexpr uint64_t SharedBase = 0x88f00000, SharedBytes = 0x200000;
+constexpr Region DefaultShared{SharedBase, SharedBytes};
 constexpr size_t SectorBytes = 512, MaxHandles = 10, TransferBytes = 16384;
 enum Command : uint16_t { Open = 1, Close, ReadWrite, Allocate, DeviceError, ForceSync };
 constexpr uint16_t Internal = 1, Malformed = 2;
@@ -49,18 +50,25 @@ struct Handle {
     bool used = false;
     uint8_t error = 0;
 };
+struct ResponseStats {
+    uint64_t count = 0;
+    uint16_t command = 0, error = 0;
+};
 
 // Backend methods are real storage/shared-memory operations. The engine never
 // invents an empty NV image, ACKs discarded writes, or treats a short I/O as a
 // full transfer. Objects live on the heap and are serialized by their owner.
 template<class IO> class Engine {
     IO &io;
+    Region shared{};
     uint64_t epoch = 0;
     uint32_t nextID = 0, node = 0, port = 0;
     bool active = false, pending = false, pinned = false;
     Handle handles[MaxHandles]{};
     uint8_t requestBytes[QRTR::ServiceRequestBytes]{}, responseBytes[64]{}, scratch[TransferBytes]{};
     size_t requestSize = 0, responseSize = 0;
+    uint16_t responseError = 0;
+    ResponseStats responses{};
     Handle *find(uint32_t peer, uint32_t id) {
         for (auto &h : handles) if (h.used && h.node == peer && h.id == id) return &h;
         return nullptr;
@@ -103,8 +111,8 @@ template<class IO> class Engine {
         }
         if (m.id == Allocate) {
             if (f.bytes[2] != 4 || !read32(f.value[2])) return Malformed;
-            if (read32(f.value[2]) > SharedBytes) return Internal;
-            extraTag = 0x10; extra = SharedBase; extraBytes = 8; return 0;
+            if (read32(f.value[2]) > shared.bytes) return Internal;
+            extraTag = 0x10; extra = shared.address; extraBytes = 8; return 0;
         }
         if (f.bytes[2] != 1 || f.bytes[4] != 1 ||
             !f.bytes[3] || f.bytes[3] != 1 + uint32_t(f.value[3][0]) * 12) return Malformed;
@@ -119,8 +127,8 @@ template<class IO> class Engine {
             const auto *entry = f.value[3] + 1 + 12 * i;
             const uint64_t sector = uint64_t(read32(entry)) * SectorBytes;
             const uint64_t physical = read32(entry + 4), bytes = uint64_t(read32(entry + 8)) * SectorBytes;
-            if (!bytes || physical < SharedBase || !range(physical - SharedBase, bytes, SharedBytes) ||
-                !range(sector, bytes, capacity) || bytes > SharedBytes - total) return Malformed;
+            if (!bytes || physical < shared.address || !range(physical - shared.address, bytes, shared.bytes) ||
+                !range(sector, bytes, capacity) || bytes > shared.bytes - total) return Malformed;
             total += bytes;
         }
         bool failed = false;
@@ -142,10 +150,9 @@ template<class IO> class Engine {
                 sector += n; physical += n; bytes -= n;
             }
         }
-        // NV write success means persistence. Also flush completed prefixes
-        // after a later known I/O failure, unless completion is uncertain.
-        // An empty write is also a flush request. A previous known sync
-        // failure may have left dirty data even without new vectors here.
+        // Flush the selected backing store before acknowledging a write.
+        // Also flush completed prefixes after a later known I/O failure.
+        // An empty write can retry a prior failed flush.
         if (write && !pinned)
             if (!storageResult(io.sync(h->part), h)) failed = true;
         return failed || pinned ? Internal : 0;
@@ -153,14 +160,19 @@ template<class IO> class Engine {
 public:
     explicit Engine(IO &backend) : io(backend) {}
     Result start(uint64_t generation) {
-        if (active || pinned || !generation || generation <= epoch) return Result::Invalid;
+        return start(generation, DefaultShared);
+    }
+    Result start(uint64_t generation, const Region &region) {
+        if (active || pinned || !generation || generation <= epoch ||
+            !region.valid() || region.bytes != SharedBytes) return Result::Invalid;
         if (!io.ready()) return Result::NotReady;
-        epoch = generation; active = true; pending = false;
+        shared = region; responses = {}; epoch = generation; active = true; pending = false;
         for (auto &h : handles) h = {};
         return Result::OK;
     }
     bool quarantined() const { return pinned; }
     bool hasReply() const { return pending; }
+    const ResponseStats &responseStats() const { return responses; }
     Result prepare(uint64_t generation, uint32_t peer, uint32_t endpoint, const QMI::Message &m) {
         if (pinned) return Result::Quarantined;
         if (!active || generation != epoch) return Result::Stale;
@@ -191,7 +203,7 @@ public:
             payloadBytes += 3 + valueBytes;
         }
         auto r = QMI::reply(responseBytes, sizeof(responseBytes), m.transaction, m.id, tlvs, payloadBytes, responseSize);
-        if (r == Result::OK) { node = peer; port = endpoint; pending = true; }
+        if (r == Result::OK) { node = peer; port = endpoint; responseError = error; pending = true; }
         return r;
     }
     Result reply(const uint8_t *&data, size_t &bytes) const {
@@ -205,6 +217,9 @@ public:
         if (!pending) return Result::NotReady;
         // A later completed transaction may legitimately reuse an ID, even
         // with identical IOVECs and newly written MSS buffer contents.
+        ++responses.count;
+        responses.command = read16(requestBytes + 3);
+        responses.error = responseError;
         pending = false; return Result::OK;
     }
     Result removed(uint64_t generation, const QRTR::PeerRemoved &peer) {
@@ -227,7 +242,7 @@ public:
             if (!storageResult(io.close(h.part), &h)) return Result::IO;
             h.used = false;
         }
-        pending = active = false; return Result::OK;
+        shared = {}; pending = active = false; return Result::OK;
     }
 };
 
@@ -242,9 +257,13 @@ public:
     ServiceEndpoint(Endpoint &link, IO &backend, const QRTR::ControlPeer *peer = nullptr)
         : host(link,peer), engine(backend) {}
     Result start(uint64_t generation, uint32_t node, uint32_t port, uint64_t now) {
+        return start(generation, node, port, DefaultShared, now);
+    }
+    // The backend must already own and map this same shared region.
+    Result start(uint64_t generation, uint32_t node, uint32_t port, const Region &region, uint64_t now) {
         if (active) return Result::Busy;
         if (!generation || node == QRTR::Broadcast || !port || port >= QRTR::Control) return Result::Invalid;
-        auto r = engine.start(generation);
+        auto r = engine.start(generation, region);
         if (r == Result::OK) r = host.start(generation, node, port, Service, 1, 0, now);
         if (r == Result::OK) { epoch = generation; active = true; }
         else if (!engine.quarantined()) engine.resetAfterRemoteStopped(); // No request was admitted.
@@ -254,6 +273,7 @@ public:
     bool awaitsLegacyResume(const QRTR::Packet &packet) const { return host.awaitsLegacyResume(packet); }
     bool published() const { return host.published(); }
     bool quarantined() const { return engine.quarantined(); }
+    const ResponseStats &responseStats() const { return engine.responseStats(); }
     Result feed(uint64_t generation, const void *data, size_t bytes, uint64_t now) {
         QRTR::PeerRemoved removed;
         auto r = host.feed(generation, data, bytes, now, &removed);
