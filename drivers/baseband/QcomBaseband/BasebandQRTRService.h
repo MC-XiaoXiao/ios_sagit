@@ -13,6 +13,7 @@ struct ServiceRequest {
 struct PeerRemoved { uint32_t node = 0, port = 0; bool valid = false, wholeNode = false; };
 template<class Endpoint> class ServiceHost {
     Endpoint &link;
+    const ControlPeer *controlPeer;
     uint64_t epoch = 0, lastTime = 0, deadline = 0;
     uint32_t local = 1, port = 0, service = 0, instance = 0;
     bool active = false, announce = false, announced = false, pending = false, resume = false;
@@ -42,7 +43,8 @@ template<class Endpoint> class ServiceHost {
         return r;
     }
 public:
-    explicit ServiceHost(Endpoint &endpoint) : link(endpoint) {}
+    explicit ServiceHost(Endpoint &endpoint, const ControlPeer *peer = nullptr)
+        : link(endpoint), controlPeer(peer) {}
     Result start(uint64_t generation, uint32_t node, uint32_t endpoint, uint32_t identity,
                  uint8_t version, uint32_t inst, uint64_t now) {
         if (active || !generation || generation <= epoch || node == Broadcast || !endpoint || endpoint >= Control ||
@@ -146,9 +148,11 @@ public:
             r = send({ResumeTX, local, port, resumeNode, resumePort, false, payload, sizeof(payload)}, now);
             if (r == Result::OK) resume = false;
         } else {
+            if (controlPeer && controlPeer->replyPending()) return Result::Busy;
+            const auto target = controlPeer ? controlPeer->address() : ControlAddress{};
             write32(payload, NewServer); write32(payload + 4, service); write32(payload + 8, instance);
             write32(payload + 12, local); write32(payload + 16, port);
-            r = send({NewServer, local, Control, Broadcast, Control, false, payload, sizeof(payload)}, now);
+            r = send({NewServer, local, target.port, target.node, target.port, false, payload, sizeof(payload)}, now);
             if (r == Result::OK) { announce = false; announced = true; }
         }
         return r;

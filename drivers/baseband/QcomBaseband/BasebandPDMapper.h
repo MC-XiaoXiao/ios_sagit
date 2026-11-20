@@ -77,7 +77,7 @@ template<class Endpoint> class Server {
     QRTR::ServiceHost<Endpoint> host;
     uint8_t packet[QMI::HeaderBytes + 128]{};
 public:
-    explicit Server(Endpoint &endpoint) : host(endpoint) {}
+    explicit Server(Endpoint &endpoint, const QRTR::ControlPeer *peer = nullptr) : host(endpoint,peer) {}
     Result start(uint64_t epoch,uint32_t node,uint64_t now) {
         return host.start(epoch,node,0x3002,Service,1,1,now);
     }

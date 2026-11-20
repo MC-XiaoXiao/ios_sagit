@@ -239,7 +239,8 @@ template<class Endpoint, class IO> class ServiceEndpoint {
     uint64_t epoch = 0;
     bool active = false;
 public:
-    ServiceEndpoint(Endpoint &link, IO &backend) : host(link), engine(backend) {}
+    ServiceEndpoint(Endpoint &link, IO &backend, const QRTR::ControlPeer *peer = nullptr)
+        : host(link,peer), engine(backend) {}
     Result start(uint64_t generation, uint32_t node, uint32_t port, uint64_t now) {
         if (active) return Result::Busy;
         if (!generation || node == QRTR::Broadcast || !port || port >= QRTR::Control) return Result::Invalid;

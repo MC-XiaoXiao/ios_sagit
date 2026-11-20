@@ -128,6 +128,7 @@ template<class Endpoint> class Server {
     Files &files;
     QRTR::PortAllocator ownedPorts;
     QRTR::PortAllocator &ports;
+    const QRTR::ControlPeer *controlPeer;
     uint64_t epoch = 0, lastTime = 0;
     uint32_t local = 1, listener = 0;
     bool active = false, announce = false, announced = false;
@@ -383,8 +384,9 @@ template<class Endpoint> class Server {
         return r;
     }
 public:
-    Server(Endpoint &endpoint, Files &backing, QRTR::PortAllocator *sharedPorts = nullptr)
-        : link(endpoint), files(backing), ports(sharedPorts ? *sharedPorts : ownedPorts) {}
+    Server(Endpoint &endpoint, Files &backing, QRTR::PortAllocator *sharedPorts = nullptr,
+           const QRTR::ControlPeer *peer = nullptr)
+        : link(endpoint), files(backing), ports(sharedPorts ? *sharedPorts : ownedPorts), controlPeer(peer) {}
     ~Server() { for (auto *s : sessions) { if (s) closeFile(*s); delete s; } }
     Result start(uint64_t generation, uint32_t node, uint32_t port, uint64_t now) {
         if (active || !generation || generation <= epoch || node == QRTR::Broadcast || !port || port >= 0x4000 ||
@@ -480,9 +482,11 @@ public:
             return r;
         }
         if (announce) {
+            if (controlPeer && controlPeer->replyPending()) return Result::Busy;
+            const auto target = controlPeer ? controlPeer->address() : QRTR::ControlAddress{};
             uint8_t data[20]{}; write32(data, QRTR::NewServer); write32(data + 4, Service); write32(data + 8, 1);
             write32(data + 12, local); write32(data + 16, listener);
-            r = send(QRTR::NewServer, QRTR::Control, QRTR::Broadcast, QRTR::Control, data, sizeof(data), now);
+            r = send(QRTR::NewServer, target.port, target.node, target.port, data, sizeof(data), now);
             if (r == Result::OK) { announce = false; announced = true; }
             return r;
         }

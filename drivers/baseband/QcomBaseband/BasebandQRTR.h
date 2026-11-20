@@ -13,6 +13,7 @@ struct Packet {
     bool confirm = false;
     const uint8_t *payload = nullptr;
     uint32_t bytes = 0;
+    uint32_t wireControlPort = Control;
 };
 inline Result parse(const void *buffer, size_t bytes, Packet &out) {
     out = {};
@@ -35,7 +36,10 @@ inline Result parse(const void *buffer, size_t bytes, Packet &out) {
     // MiCode sagit IPC Router uses 0xffff at both ends of a control message.
     // Keep those addresses on RESUME_TX so dispatch can distinguish its wire form.
     if (out.type != Data && out.type != ResumeTX && out.destinationPort == LegacyControl) {
-        if (out.sourcePort == LegacyControl) out.sourcePort = Control;
+        if (out.sourcePort == LegacyControl) {
+            out.wireControlPort = LegacyControl;
+            out.sourcePort = Control;
+        }
         out.destinationPort = Control;
     }
     if (header > bytes || !out.bytes || ((uint64_t(out.bytes) + 3) & ~3ULL) != bytes - header ||
@@ -57,6 +61,27 @@ inline Result encode(void *buffer, size_t capacity, const Packet &packet, size_t
     for (size_t i = 0; i < aligned; ++i) p[32 + i] = i < packet.bytes ? packet.payload[i] : 0;
     written = 32 + aligned; return Result::OK;
 }
+struct ControlAddress {
+    uint32_t node = Broadcast, port = Control;
+};
+
+// A point-to-point transport shares its learned nameserver address between
+// the router and the locally registered services.
+class ControlPeer {
+    ControlAddress remote;
+    bool needsReply = false;
+public:
+    void reset() { remote = {}; needsReply = false; }
+    void observeHello(const Packet &packet) {
+        if (remote.node != Broadcast) return;
+        remote = {packet.sourceNode, packet.wireControlPort};
+        needsReply = true;
+    }
+    void forget(uint32_t node) { if (remote.node == node) reset(); }
+    ControlAddress address() const { return remote; }
+    bool replyPending() const { return needsReply; }
+    void sentReply() { needsReply = false; }
+};
 struct Server { uint32_t service = 0, instance = 0, node = 0, port = 0; bool used = false; };
 enum class EventType : uint32_t { None, ServerAdded, ServerRemoved, Response, Indication, Timeout, Restart };
 struct Event {
@@ -121,6 +146,7 @@ template<class Endpoint> class Router {
     uint32_t local = 1, resumeNode = 0, resumePort = 0, resumePeerPort = 0;
     PortAllocator ownedPorts;
     PortAllocator &ports;
+    ControlPeer *controlPeer;
     uint64_t epoch = 0, lastTime = 0;
     bool helloPending = false, resumePending = false, active = false;
     uint8_t wire[MaxPacket]{}, message[MaxPacket - 32]{};
@@ -145,6 +171,7 @@ template<class Endpoint> class Router {
         size_t bytes = 0; const auto r = encode(wire, sizeof(wire), packet, bytes);
         return r == Result::OK ? link.send(epoch, wire, bytes, now) : r;
     }
+    bool waitingHello() const { return helloPending || (controlPeer && controlPeer->replyPending()); }
     void detach(uint32_t node, uint32_t port, bool wholeNode) {
         for (auto &s : servers) if (s.used && s.node == node && (wholeNode || s.port == port)) s.used = false;
         for (auto &c : clients) if (c.used && c.server.node == node && (wholeNode || c.server.port == port)) {
@@ -153,8 +180,8 @@ template<class Endpoint> class Router {
         for (auto &f : flows) if (f.used && f.node == node && (wholeNode || f.port == port)) f = {};
     }
 public:
-    explicit Router(Endpoint &endpoint, PortAllocator *sharedPorts = nullptr)
-        : link(endpoint), ports(sharedPorts ? *sharedPorts : ownedPorts) {}
+    explicit Router(Endpoint &endpoint, PortAllocator *sharedPorts = nullptr, ControlPeer *peer = nullptr)
+        : link(endpoint), ports(sharedPorts ? *sharedPorts : ownedPorts), controlPeer(peer) {}
     Result start(uint64_t generation, uint32_t node, uint64_t now) {
         if (!generation || generation <= epoch || node == Broadcast) return Result::Invalid;
         if (active) return Result::Busy;
@@ -163,6 +190,7 @@ public:
         for (auto &f : flows) f = {};
         epoch = generation; local = node; lastTime = now;
         resumePending = false; helloPending = active = true;
+        if (controlPeer) controlPeer->reset();
         return Result::OK;
     }
     void disconnect() { active = false; for (auto &c : clients) { c.connected = false; c.pending = 0; } }
@@ -184,7 +212,7 @@ public:
         if (!active || generation != epoch) return Result::Stale;
         if (!service || instance > 0xffffff) return Result::Invalid;
         auto r = clock(now); if (r != Result::OK) return r;
-        if (resumePending || helloPending) return Result::Busy;
+        if (resumePending || waitingHello()) return Result::Busy;
         uint8_t payload[20]{}; write32(payload, NewLookup); write32(payload + 4, service);
         write32(payload + 8, (instance << 8) | version);
         return send({NewLookup, local, Control, Broadcast, Control, false, payload, sizeof(payload)}, now);
@@ -217,7 +245,7 @@ public:
         if (!c || !c->connected) return Result::NotReady;
         if (!timeout || timeout > UINT64_MAX - now) return Result::Invalid;
         auto r = clock(now); if (r != Result::OK) return r;
-        if (c->pending || resumePending || helloPending) return Result::Busy;
+        if (c->pending || resumePending || waitingHello()) return Result::Busy;
         auto *f = flow(c->server.node, c->server.port, true);
         if (!f) return Result::NoMemory;
         if (f->pending >= 10) return Result::Busy;
@@ -252,15 +280,27 @@ public:
             c.pending = 0; event.type = EventType::Timeout; event.client = c.port;
             event.service = c.server.service; event.result = Result::Timeout; return Result::OK;
         }
-        if (!helloPending && !resumePending) return Result::NotReady;
+        const bool hello = waitingHello();
+        if (!hello && !resumePending) return Result::NotReady;
         uint8_t payload[20]{};
-        const uint32_t type = helloPending ? Hello : ResumeTX;
+        const uint32_t type = hello ? Hello : ResumeTX;
         write32(payload, type);
-        if (!helloPending) { write32(payload + 4, local); write32(payload + 8, resumePort); }
-        r = send({type, local, helloPending ? Control : resumePort,
-                  helloPending ? Broadcast : resumeNode, helloPending ? Control : resumePeerPort,
+        const bool reply = controlPeer && controlPeer->replyPending();
+        const auto target = hello ? (reply ? controlPeer->address() : ControlAddress{}) :
+            ControlAddress{resumeNode, resumePeerPort};
+        if (!hello) {
+            write32(payload + 4, local); write32(payload + 8, resumePort);
+        } else if (target.port == LegacyControl) {
+            // MiCode IPC Router HELLO checksum for the v1-only version mask.
+            write32(payload + 4, 0x1eeb); write32(payload + 8, 1u << 1);
+        }
+        r = send({type, local, hello ? target.port : resumePort, target.node, target.port,
                   false, payload, sizeof(payload)}, now);
-        if (r == Result::OK) { if (helloPending) helloPending = false; else resumePending = false; }
+        if (r == Result::OK) {
+            if (reply) controlPeer->sentReply();
+            if (hello) helloPending = false;
+            else resumePending = false;
+        }
         else if (r == Result::Quarantined) disconnect();
         return r;
     }
@@ -284,8 +324,13 @@ public:
                 f->resume(); return Result::OK;
             }
             if (p.sourcePort != Control || p.destinationPort != Control) return Result::Invalid;
-            if (p.type == Hello || p.type == Ping) return Result::OK;
+            if (p.type == Hello) {
+                if (controlPeer && p.sourceNode != local) controlPeer->observeHello(p);
+                return Result::OK;
+            }
+            if (p.type == Ping) return Result::OK;
             if (p.type == Bye || p.type == Exit) {
+                if (controlPeer) controlPeer->forget(p.sourceNode);
                 detach(p.sourceNode, 0, true); event.type = EventType::Restart; return Result::OK;
             }
             if (p.type != NewServer && p.type != DeleteServer) return Result::Unsupported;

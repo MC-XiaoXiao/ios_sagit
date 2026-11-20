@@ -29,6 +29,7 @@ struct NativeController::Context {
     NativeRMTFSStorage storage;
     TFTP::Files files;
     QRTR::PortAllocator ports;
+    QRTR::ControlPeer controlPeer;
     QRTR::ReceiveTrace qrtrTrace;
     uint64_t nextQRTRReport = 0;
     bool retainedQRTRPacket = false;
@@ -555,17 +556,17 @@ struct NativeController::Context {
             r = link->start(handoff.epoch, 1, now, true);
             if (r != Result::OK) return admit(r);
             transportStage = "router-start";
-            router = new QRTR::Router<Link>(*link, &ports); if (!router) return Result::NoMemory;
+            router = new QRTR::Router<Link>(*link, &ports, &controlPeer); if (!router) return Result::NoMemory;
             r = router->start(handoff.epoch, QRTRNode, now); if (r != Result::OK) return r;
             if (rmtfsEnabled) {
-                rmtfs = new RMTFS::ServiceEndpoint<Link, NativeRMTFSStorage>(*link, storage);
+                rmtfs = new RMTFS::ServiceEndpoint<Link, NativeRMTFSStorage>(*link, storage, &controlPeer);
                 if (!rmtfs) return Result::NoMemory;
                 r = rmtfs->start(handoff.epoch, QRTRNode, 0x3001, now); if (r != Result::OK) return r;
             }
-            tftp = new TFTP::Server<Link>(*link, files, &ports); if (!tftp) return Result::NoMemory;
+            tftp = new TFTP::Server<Link>(*link, files, &ports, &controlPeer); if (!tftp) return Result::NoMemory;
             r = tftp->start(handoff.epoch, QRTRNode, TFTPPort, now); if (r != Result::OK) return r;
             if (owner->getProvider()->getProperty("qcom,wlan-only")) {
-                locator = new PDMapper::Server<Link>(*link);
+                locator = new PDMapper::Server<Link>(*link, &controlPeer);
                 if (!locator) return Result::NoMemory;
                 r = locator->start(handoff.epoch,QRTRNode,now);
                 if (r != Result::OK) return r;
