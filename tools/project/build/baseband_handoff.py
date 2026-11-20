@@ -159,7 +159,7 @@ def configure_baseband_handoff(tree, directory, output, root, wlan=None):
             'device_authentication_verified': False, 'hardware_tested': False}
 
 
-def configure_rmtfs_storage_policy(tree, path):
+def configure_rmtfs_storage_policy(tree, path, *, wlan_only=False):
     """Encode explicit partition identities; never read or invent NV contents."""
     raw = Path(path).read_bytes()
     document = json.loads(raw)
@@ -190,6 +190,8 @@ def configure_rmtfs_storage_policy(tree, path):
         except (ValueError, TypeError, AttributeError) as error:
             raise ValueError('RMTFS requires a canonical nonzero UUID: ' + label) from error
         lun, start, size = entry['lun'], entry['start'], entry['bytes']
+        if wlan_only and entry['access'] != 'read-only':
+            raise ValueError('WLAN RMTFS sources must be read-only: ' + label)
         if (any(type(v) is not int for v in (lun, start, size)) or not 0 <= lun < 8 or
                 not 0 < start < 2**64 or not 0 < size < 2**64 or start + size > 2**64 - 1 or
                 start % 512 or size % 512 or entry['access'] not in ('read-only', 'read-write')):
@@ -203,4 +205,5 @@ def configure_rmtfs_storage_policy(tree, path):
     chosen['props']['qcom,rmtfs-storage-policy'] = bytes(record)
     return {'schema': 1, 'source': str(Path(path).resolve()), 'source_sha256': hashlib.sha256(raw).hexdigest(),
             'partitions': partitions, 'native_media_match_required': True, 'nv_contents_embedded': False,
+            'backend': 'ram-snapshot' if wlan_only else 'native-media',
             'hardware_tested': False}

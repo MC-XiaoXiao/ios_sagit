@@ -1338,7 +1338,7 @@ def main():
     parser.add_argument('--baseband-firmware', type=Path,
                         help='stage the pinned MBA and modem with verified EFI memory reservations; --wlan-firmware also starts the WLAN protection domain')
     parser.add_argument('--baseband-nv-policy', type=Path,
-                        help='explicit original NV partition UUID/LUN/range/access policy for RMTFS; requires --baseband-firmware, embeds no NV contents')
+                        help='RMTFS source UUID/LUN/range/access policy. WLAN mode requires read-only sources and serves RAM copies')
     parser.add_argument('--kernel', type=Path, default=ROOT/'build/output/mach.development.sdm835')
     parser.add_argument('--apfs-report', type=Path, help='apfs-image report; select its System volume as root')
     parser.add_argument('--firmware-report', type=Path, help='prepared-firmware report; pass its original StaticTrustCache')
@@ -1415,8 +1415,8 @@ def main():
     if args.baseband_nv_policy and not args.baseband_firmware:
         parser.error('--baseband-nv-policy requires --baseband-firmware')
     if args.baseband_firmware: args.smem_handoff = True
-    if args.wlan_firmware and (not args.baseband_firmware or args.baseband_nv_policy):
-        parser.error('--wlan-firmware requires --baseband-firmware and WLAN-only modem service')
+    if args.wlan_firmware and not args.baseband_firmware:
+        parser.error('--wlan-firmware requires --baseband-firmware')
     usb_profile=load_usb_resource_profile(args.usb_resource_profile) if args.usb_resource_profile else None
     if usb_profile:
         if args.usb_topology_component and args.usb_topology_component!=usb_profile['component']:
@@ -1694,7 +1694,7 @@ def main():
         configure_sagit_wlan(tree, wlan[0])
         smem_handoff['modem_enabled'] = True
     baseband_handoff = configure_baseband_handoff(tree, args.baseband_firmware, out, ROOT, wlan) if args.baseband_firmware else None
-    rmtfs_storage = configure_rmtfs_storage_policy(tree, args.baseband_nv_policy) if args.baseband_nv_policy else None
+    rmtfs_storage = configure_rmtfs_storage_policy(tree, args.baseband_nv_policy, wlan_only=bool(wlan)) if args.baseband_nv_policy else None
     if baseband_handoff: baseband_handoff['rmtfs_storage_policy_provided'] = bool(rmtfs_storage)
     apple_blob = apple_dt(tree, secrets.token_bytes(64))
     if len(apple_blob)>0x400000:
