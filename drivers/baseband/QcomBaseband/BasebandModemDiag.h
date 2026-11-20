@@ -18,22 +18,31 @@ struct Stats {
 };
 
 template<class Endpoint> class Sink {
-    static constexpr uint32_t Features = 8, RealtimeMode = 3, BufferMode = 17;
+    static constexpr uint32_t Register = 1, Features = 8, RealtimeMode = 3, BufferMode = 17;
     static constexpr uint32_t ReceiveFeatures = (1u << 0) | (1u << 13);
     static constexpr uint32_t PeerBuffering = 1u << 10;
-    enum class Handshake { Waiting, Feature, Realtime, Streaming, Complete };
+    struct Handshake {
+        uint32_t offeredFeatures = 0;
+        bool featureSent = false, negotiated = false, realtimeSent = false, streamingSent = false;
+        bool needsStreaming() const { return (offeredFeatures & PeerBuffering) && !streamingSent; }
+        bool complete() const { return negotiated && realtimeSent && !needsStreaming(); }
+    };
     struct Channel {
-        uint32_t instance = 0, localPort = 0, peerPort = 0;
-        bool announce = true, resume = false;
+        uint32_t instance = 0, localPort = 0, peerPort = 0, resumePort = 0;
+        bool announce = true;
+    };
+    struct ControlRecords {
+        uint32_t firstCommand = 0, features = 0;
+        bool featureSeen = false, hasBody = false;
     };
 
     Endpoint &link;
     const QRTR::ControlPeer *controlPeer;
     Channel control{}, data{};
-    Handshake handshake = Handshake::Waiting;
+    Handshake handshake{};
     Stats counters{};
     uint64_t epoch = 0, lastTime = 0;
-    uint32_t local = 0, offeredFeatures = 0;
+    uint32_t local = 0, retiredControlPort = 0;
     bool active = false;
 
     static bool validPort(uint32_t port) {
@@ -51,20 +60,29 @@ template<class Endpoint> class Sink {
         const auto r = QRTR::encode(wire, sizeof(wire), packet, bytes);
         return r == Result::OK ? link.send(epoch, wire, bytes, now) : r;
     }
-    static bool parseControl(const QRTR::Packet &packet, bool &featureSeen, uint32_t &mask) {
+    static bool parseControl(const QRTR::Packet &packet, ControlRecords &out) {
         for (size_t offset = 0; offset < packet.bytes;) {
             if (packet.bytes - offset < 8) return false;
             const auto *record = packet.payload + offset;
-            const uint32_t length = read32(record + 4);
-            if (length > packet.bytes - offset - 8) return false;
-            if (read32(record) == Features) {
-                if (length < 5 || featureSeen) return false;
+            const uint32_t command = read32(record), length = read32(record + 4);
+            if (!command || length > packet.bytes - offset - 8) return false;
+            if (!offset) out.firstCommand = command;
+            if (command == Features) {
+                if (length < 5 || out.featureSeen) return false;
                 const uint32_t maskBytes = read32(record + 8);
                 if (!maskBytes || maskBytes > length - 4) return false;
-                for (unsigned i = 0; i < maskBytes && i < sizeof(mask); ++i)
-                    mask |= uint32_t(record[12 + i]) << (8 * i);
-                featureSeen = true;
+                const uint32_t padding = length - 4 - maskBytes;
+                if (padding && padding != 2) return false;
+                for (unsigned i = 0; i < maskBytes && i < sizeof(out.features); ++i)
+                    out.features |= uint32_t(record[12 + i]) << (8 * i);
+                out.featureSeen = true;
+            } else if (command == Register) {
+                // The 12-byte registration body is followed by 8 bytes per range.
+                if (length < 12) return false;
+                const uint32_t entries = read16(record + 16);
+                if (!entries || length != 12 + 8 * entries) return false;
             }
+            out.hasBody |= length != 0;
             offset += 8 + length;
         }
         return true;
@@ -88,51 +106,56 @@ template<class Endpoint> class Sink {
         if (controlPeer && controlPeer->address().node == ModemNode)
             flow.resumeControlPort = controlPeer->address().port;
         const auto r = send(QRTR::resumePacket(payload, local, channel.localPort,
-                                              ModemNode, channel.peerPort, &flow), now);
-        if (r == Result::OK) { channel.resume = false; ++counters.resumeReplies; }
+                                              ModemNode, channel.resumePort, &flow), now);
+        if (r == Result::OK) { channel.resumePort = 0; ++counters.resumeReplies; }
         return r;
     }
     Result sendControl(uint64_t now) {
-        // Only fixed host control records are issued after FEATURE negotiation.
-        // These use the stock four-byte feature mask and v1 mode records.
+        if (!control.peerPort) return Result::NotReady;
+        // Stock opens the control channel on the first record. A peer offer
+        // arriving before transmission replaces the initial AP capability mask.
         uint8_t payload[44]{};
-        uint32_t length = 0;
-        Handshake next = Handshake::Complete;
-        switch (handshake) {
-            case Handshake::Feature:
-                write32(payload, Features); write32(payload + 8, 4);
-                write32(payload + 12, offeredFeatures & ReceiveFeatures);
-                length = 8; next = Handshake::Realtime;
-                break;
-            case Handshake::Realtime:
-                write32(payload, RealtimeMode); write32(payload + 8, 1);
-                write32(payload + 12, 1); write32(payload + 16, 1);
-                length = 36;
-                if (offeredFeatures & PeerBuffering) next = Handshake::Streaming;
-                break;
-            case Handshake::Streaming:
-                write32(payload, BufferMode); write32(payload + 8, 1);
-                length = 6; // Stream 0 in streaming mode.
-                break;
-            default: return Result::NotReady;
+        uint32_t command, length;
+        if (!handshake.featureSent || (counters.peerFeatureValid && !handshake.negotiated)) {
+            command = Features; length = 8;
+            const uint32_t mask = counters.peerFeatureValid ? handshake.offeredFeatures : ReceiveFeatures;
+            write32(payload + 8, 4); write32(payload + 12, mask & ReceiveFeatures);
+        } else if (!handshake.realtimeSent) {
+            command = RealtimeMode; length = 36;
+            write32(payload + 8, 1); write32(payload + 12, 1); write32(payload + 16, 1);
+        } else if (handshake.needsStreaming()) {
+            command = BufferMode; length = 6;
+            write32(payload + 8, 1); // Stream 0 in streaming mode.
+        } else {
+            return Result::NotReady;
         }
+        write32(payload, command);
         write32(payload + 4, length);
         const auto r = send({QRTR::Data, local, control.localPort, ModemNode, control.peerPort,
                              false, payload, 8 + length}, now);
-        if (r == Result::OK) {
-            if (handshake == Handshake::Feature) {
-                ++counters.featureReplies;
-                counters.sentFeatureMask = read32(payload + 12);
-            }
-            if (next == Handshake::Complete) ++counters.completedHandshakes;
-            handshake = next;
+        if (r != Result::OK) return r;
+        const bool wasComplete = handshake.complete();
+        if (command == Features) {
+            handshake.featureSent = true;
+            handshake.negotiated = counters.peerFeatureValid;
+            ++counters.featureReplies;
+            counters.sentFeatureMask = read32(payload + 12);
+        } else if (command == RealtimeMode) {
+            handshake.realtimeSent = true;
+        } else {
+            handshake.streamingSent = true;
         }
-        return r;
+        if (!wasComplete && handshake.complete()) ++counters.completedHandshakes;
+        return Result::OK;
     }
     void detach(Channel &channel) {
-        channel.peerPort = 0;
-        channel.resume = false;
-        if (&channel == &control) handshake = Handshake::Waiting;
+        if (&channel == &control) {
+            retiredControlPort = channel.peerPort;
+            handshake = {};
+            counters.peerFeatureValid = false;
+            counters.peerFeatureMask = 0;
+        }
+        channel.peerPort = channel.resumePort = 0;
     }
 public:
     explicit Sink(Endpoint &endpoint, const QRTR::ControlPeer *peer = nullptr)
@@ -143,13 +166,13 @@ public:
             !validPort(controlPort) || !validPort(dataPort) || controlPort == dataPort) return Result::Invalid;
         epoch = generation; local = node; lastTime = now; active = true;
         control = {ControlInstance, controlPort}; data = {DataInstance, dataPort};
-        counters = {}; handshake = Handshake::Waiting; offeredFeatures = 0;
+        counters = {}; handshake = {}; retiredControlPort = 0;
         return Result::OK;
     }
     void disconnect() { active = false; }
     const Stats &stats() const { return counters; }
     bool published() const { return active && counters.controlPublished && counters.dataPublished; }
-    // The bounded handshake sends at most three records. It does not request
+    // The bounded handshake sends at most four records. It does not request
     // a confirmation from the modem and cannot own a shared legacy RESUME.
     bool awaitsLegacyResume(const QRTR::Packet &) const { return false; }
     bool owns(const QRTR::Packet &packet) const {
@@ -167,30 +190,32 @@ public:
             const bool isControl = packet.destinationPort == control.localPort;
             auto &channel = isControl ? control : data;
             if (!(isControl ? counters.controlPublished : counters.dataPublished) ||
-                !validPort(packet.sourcePort) || (channel.peerPort && channel.peerPort != packet.sourcePort))
+                !validPort(packet.sourcePort) || (channel.peerPort && channel.peerPort != packet.sourcePort) ||
+                (isControl && packet.sourcePort == retiredControlPort))
                 return Result::NotReady;
-            if (packet.confirm && channel.resume) return Result::Busy;
-            channel.peerPort = packet.sourcePort;
-            if (packet.confirm) channel.resume = true;
+            if (packet.confirm && channel.resumePort) return Result::Busy;
+            if (packet.confirm) channel.resumePort = packet.sourcePort;
             if (isControl) {
                 ++counters.controlPackets;
-                if (!counters.firstControlCommandValid && packet.bytes >= 8 &&
-                    read32(packet.payload + 4) <= packet.bytes - 8) {
-                    counters.firstControlCommand = read32(packet.payload);
-                    counters.firstControlCommandValid = true;
+                ControlRecords parsed;
+                if (!parseControl(packet, parsed)) {
+                    ++counters.malformedControlPackets;
+                    return Result::OK;
                 }
-                bool featureSeen = false;
-                uint32_t mask = 0;
-                if (!parseControl(packet, featureSeen, mask)) ++counters.malformedControlPackets;
-                else if (featureSeen) {
-                    counters.peerFeatureMask = mask;
-                    counters.peerFeatureValid = true;
-                    if (handshake == Handshake::Waiting) {
-                        offeredFeatures = mask;
-                        handshake = Handshake::Feature;
+                if (parsed.hasBody) {
+                    channel.peerPort = packet.sourcePort;
+                    if (!counters.firstControlCommandValid) {
+                        counters.firstControlCommand = parsed.firstCommand;
+                        counters.firstControlCommandValid = true;
                     }
                 }
+                if (parsed.featureSeen) {
+                    if (!counters.peerFeatureValid) handshake.offeredFeatures = parsed.features;
+                    counters.peerFeatureMask = parsed.features;
+                    counters.peerFeatureValid = true;
+                }
             } else {
+                channel.peerPort = packet.sourcePort;
                 ++counters.dataPackets;
                 counters.discardedBytes += packet.bytes;
             }
@@ -208,11 +233,14 @@ public:
             if (!instance || instance == DataInstance) data.announce = true;
         } else if (packet.type == QRTR::Bye || packet.type == QRTR::Exit) {
             detach(control); detach(data);
+            retiredControlPort = 0;
             control.announce = data.announce = true;
             counters.controlPublished = counters.dataPublished = false;
         } else if (packet.type == QRTR::DeleteClient && read32(packet.payload + 4) == ModemNode) {
             const uint32_t port = read32(packet.payload + 8);
+            if (!validPort(port)) return Result::NotReady;
             if (control.peerPort == port) detach(control);
+            else if (control.resumePort == port) control.resumePort = 0;
             if (data.peerPort == port) detach(data);
         } else return Result::NotReady;
         return Result::OK;
@@ -220,8 +248,8 @@ public:
     Result progress(uint64_t generation, uint64_t now) {
         const auto r = check(generation, now);
         if (r != Result::OK) return r;
-        if (control.resume) return resume(control, now);
-        if (data.resume) return resume(data, now);
+        if (control.resumePort) return resume(control, now);
+        if (data.resumePort) return resume(data, now);
         if (control.announce) return announce(control, counters.controlPublished, now);
         if (data.announce) return announce(data, counters.dataPublished, now);
         return sendControl(now);
