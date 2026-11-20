@@ -49,6 +49,17 @@ def wait_bridge(client: Fastboot, serial: str, timeout: float) -> None:
     raise TimeoutError('bridge USB service was not verified; kernel upload and console commands were not sent')
 
 
+def verify_boot_arg_command(token: str) -> str:
+    # Each assignment only contributes its output when the reader succeeds.
+    return ('if boot_args=$(/usr/sbin/sysctl -n kern.bootargs 2>/dev/null) || '
+            'boot_args=$(command sysctl -n kern.bootargs 2>/dev/null) || '
+            'boot_args=$(/usr/bin/wifictl boot-args 2>/dev/null) || '
+            'boot_args=$(/System/Library/Extensions/wifictl boot-args 2>/dev/null); then '
+            f'case " $boot_args " in *[[:space:]]"{token}"[[:space:]]*) true ;; '
+            '*) printf "%s\\n" "Expected kernel boot argument is absent"; false ;; esac; '
+            'else printf "%s\\n" "Could not read kern.bootargs"; false; fi')
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--efi', type=Path, required=True)
@@ -282,11 +293,8 @@ def main(argv=None) -> int:
             save()
             commands = args.command
             if args.require_boot_arg:
-                verify = ('boot_args=$(/usr/sbin/sysctl -n kern.bootargs) && '
-                          f'case " $boot_args " in *" {args.require_boot_arg} "*) true ;; '
-                          '*) printf "%s\\n" "Expected kernel boot argument is absent"; false ;; esac')
                 # Keep the check and the caller's commands on one CDC connection.
-                commands = [verify, *commands]
+                commands = [verify_boot_arg_command(args.require_boot_arg), *commands]
             if commands:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:

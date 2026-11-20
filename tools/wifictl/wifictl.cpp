@@ -4,6 +4,7 @@
 #include <WLANProtocol.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/sysctl.h>
 #include <unistd.h>
 
 namespace {
@@ -247,7 +248,21 @@ int main(int argc, char **argv) {
         puts("protocol=1; info: version,CE-count,DMA-bits,MMIO-base,MMIO-size,missing-mask; status: state,resources,generation,last-result,missing-mask,native-interface; power <0|1>: privileged transport request");
         puts("scan [SSID], join SSID [BSSID] (open networks), link, leave");
         puts("diagnostics: read Wi-Fi and modem bring-up properties from IORegistry");
+        puts("boot-args: read the running kernel's boot arguments");
         return 0;
+    }
+    if (argc == 2 && !strcmp(argv[1], "boot-args")) {
+        char arguments[1024];
+        size_t bytes = sizeof(arguments);
+        if (sysctlbyname("kern.bootargs", arguments, &bytes, nullptr, 0) < 0) {
+            perror("kern.bootargs");
+            return 1;
+        }
+        if (!bytes || bytes > sizeof(arguments) || arguments[bytes - 1] != '\0') {
+            fputs("invalid kern.bootargs string\n", stderr);
+            return 1;
+        }
+        return puts(arguments) < 0 ? 1 : 0;
     }
     if (argc == 2 && !strcmp(argv[1], "diagnostics")) return diagnostics() ? 0 : 1;
     const bool info = argc == 2 && !strcmp(argv[1],"info");
@@ -258,7 +273,7 @@ int main(int argc, char **argv) {
     const bool link = argc == 2 && !strcmp(argv[1], "link");
     const bool leave = argc == 2 && !strcmp(argv[1], "leave");
     if (!info && !status && !power && !scan && !join && !link && !leave) {
-        fputs("usage: wifictl info | status | diagnostics | power <0|1> | scan [SSID] | join SSID [BSSID] | link | leave | --schema\n", stderr);
+        fputs("usage: wifictl info | status | diagnostics | boot-args | power <0|1> | scan [SSID] | join SSID [BSSID] | link | leave | --schema\n", stderr);
         return 2;
     }
     WLAN::ScanRequest filter{};
