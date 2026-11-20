@@ -504,9 +504,13 @@ qcom_gpu_compiler = shared_library('QcomGPUCompiler', ['QcomBackend.c', 'QcomAIR
     # target and SDK; build generators still use the native C/C++ compilers.
     c = [_component_native.compiler(), '--target=arm64-apple-ios18.6', '-isysroot', str(sdk), *_component_native.compiler_resource()]
     cpp = [*c, '--driver-mode=g++', '-stdlib=libc++']
+    # Flex may request strict POSIX headers before including Mesa. Keep the
+    # Darwin declarations (Dl_info and dladdr) used by its detected features.
+    profile = ['-mcpu=generic', '-march=armv8-a+crc+crypto', '-D_DARWIN_C_SOURCE']
     content = "[binaries]\nc = " + repr(c) + "\ncpp = " + repr(cpp) + "\nobjc = " + repr(c) + "\nar = '" + _component_native.host('llvm-ar') + "'\nstrip = '" + _component_native.host('llvm-strip') + "'\n"
     content += "c_ld = '" + _component_native.host('ld64.lld') + "'\ncpp_ld = '" + _component_native.host('ld64.lld') + "'\npkg-config = 'false'\n[host_machine]\nsystem = 'darwin'\ncpu_family = 'aarch64'\ncpu = 'arm64'\nendian = 'little'\n[properties]\nneeds_exe_wrapper = true\n"
-    content += "[built-in options]\nc_args = ['-mcpu=generic', '-march=armv8-a+crc+crypto']\ncpp_args = ['-mcpu=generic', '-march=armv8-a+crc+crypto']\nobjc_link_args = ['-fuse-ld="+_component_native.host('ld64.lld')+"', '-Wl,-platform_version,ios,18.6,18.6']\nc_link_args = ['-fuse-ld="+_component_native.host('ld64.lld')+"', '-Wl,-platform_version,ios,18.6,18.6']\ncpp_link_args = ['-fuse-ld="+_component_native.host('ld64.lld')+"', '-Wl,-platform_version,ios,18.6,18.6']\n"
+    content += f"[built-in options]\nc_args = {profile!r}\ncpp_args = {profile!r}\n"
+    content += "objc_link_args = ['-fuse-ld="+_component_native.host('ld64.lld')+"', '-Wl,-platform_version,ios,18.6,18.6']\nc_link_args = ['-fuse-ld="+_component_native.host('ld64.lld')+"', '-Wl,-platform_version,ios,18.6,18.6']\ncpp_link_args = ['-fuse-ld="+_component_native.host('ld64.lld')+"', '-Wl,-platform_version,ios,18.6,18.6']\n"
     if not cross.exists() or cross.read_text()!=content: cross.write_text(content)
     obj = root / 'ios'; environment = dict(os.environ)
     environment['PATH'] = str(venv / 'bin') + os.pathsep + environment.get('PATH','')
@@ -522,7 +526,6 @@ qcom_gpu_compiler = shared_library('QcomGPUCompiler', ['QcomBackend.c', 'QcomAIR
              env=environment, log=log)
     # Meson caches machine-file built-in options at setup. Apply this profile
     # explicitly when upgrading an existing compiler build directory too.
-    profile = ['-mcpu=generic','-march=armv8-a+crc+crypto']
     build_options = json.loads(subprocess.check_output([venv/'bin/meson','introspect','--buildoptions',obj],text=True))
     current = {item['name']:item['value'] for item in build_options}
     if current.get('c_args') != profile or current.get('cpp_args') != profile:
