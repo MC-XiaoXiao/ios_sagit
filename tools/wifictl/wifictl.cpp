@@ -120,7 +120,11 @@ bool diagnostics() {
         "BasebandWLANImageFullReads", "BasebandRFSABufferResult",
         "BasebandRFSAReady", "BasebandRFSAAnswered", "BasebandRMTFSSnapshotResult",
         "BasebandRMTFSReady", "BasebandRMTFSAnswers", "BasebandRMTFSReadWrites", "BasebandRMTFSRelative",
-        "BasebandRMTFSCommand", "BasebandRMTFSError"};
+        "BasebandRMTFSCommand", "BasebandRMTFSError",
+        "BasebandDiagControlPublished", "BasebandDiagDataPublished", "BasebandDiagControlPackets",
+        "BasebandDiagDataPackets", "BasebandDiagMalformedControl", "BasebandDiagFeatureReplies",
+        "BasebandDiagHandshakes", "BasebandDiagResumes", "BasebandDiagDataBytes",
+        "BasebandDiagFirstControl", "BasebandDiagPeerFeatures", "BasebandDiagHostFeatures"};
     const char *const interface[] = {"IOInterfaceName", "BSD Name", "IO80211InterfaceRole", "IOInterfaceFlags"};
     const bool haveWLAN = diagnostics("QcomWLAN", wlan);
     const bool haveBaseband = diagnostics("QcomBaseband", baseband);

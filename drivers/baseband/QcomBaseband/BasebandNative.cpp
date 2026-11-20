@@ -15,6 +15,7 @@
 #include "BasebandPDMapper.h"
 #include "BasebandRFSA.h"
 #include "BasebandFactoryWLANMAC.h"
+#include "BasebandModemDiag.h"
 #include <IOKit/IOLib.h>
 
 namespace Baseband {
@@ -127,6 +128,7 @@ struct NativeController::Context {
     Sysmon::Client<Link> *sysmon = nullptr;
     SSR::Client<Link> *ssr = nullptr;
     TFTP::Server<Link> *tftp = nullptr;
+    ModemDiag::Sink<Link> *modemDiag = nullptr;
     PDMapper::Server<Link> *locator = nullptr;
     RFSA::Server<Link> *rfsa = nullptr;
     unsigned serviceCursor = 0;
@@ -142,6 +144,7 @@ struct NativeController::Context {
         owner->retain(); loop->retain(); mbaData->retain(); modemData->retain();
     }
     ~Context() {
+        delete modemDiag;
         resetWLAN(); delete rfsa; delete locator; delete tftp; delete ssr; delete sysmon; delete rmtfs; delete router; delete link;
         modemData->release(); mbaData->release(); loop->release(); owner->release();
     }
@@ -328,6 +331,24 @@ struct NativeController::Context {
         owner->setProperty("BasebandQRTRRxData", qrtrTrace.data, 64);
         owner->setProperty("BasebandQRTRRxHello", qrtrTrace.hello, 64);
         owner->setProperty("BasebandQRTRRxNewServer", qrtrTrace.newServer, 64);
+        if (modemDiag) {
+            const auto &s = modemDiag->stats();
+            owner->setProperty("BasebandDiagControlPublished",s.controlPublished);
+            owner->setProperty("BasebandDiagDataPublished",s.dataPublished);
+            owner->setProperty("BasebandDiagControlPackets",s.controlPackets,32);
+            owner->setProperty("BasebandDiagDataPackets",s.dataPackets,32);
+            owner->setProperty("BasebandDiagMalformedControl",s.malformedControlPackets,32);
+            owner->setProperty("BasebandDiagFeatureReplies",s.featureReplies,32);
+            owner->setProperty("BasebandDiagHandshakes",s.completedHandshakes,32);
+            owner->setProperty("BasebandDiagResumes",s.resumeReplies,32);
+            owner->setProperty("BasebandDiagDataBytes",s.discardedBytes,64);
+            if (s.firstControlCommandValid) owner->setProperty("BasebandDiagFirstControl",s.firstControlCommand,32);
+            else owner->removeProperty("BasebandDiagFirstControl");
+            if (s.peerFeatureValid) owner->setProperty("BasebandDiagPeerFeatures",s.peerFeatureMask,32);
+            else owner->removeProperty("BasebandDiagPeerFeatures");
+            if (s.featureReplies) owner->setProperty("BasebandDiagHostFeatures",s.sentFeatureMask,32);
+            else owner->removeProperty("BasebandDiagHostFeatures");
+        }
         if (qrtrTrace.resumes) {
             char line[96];
             snprintf(line, sizeof(line), "peer=%u:0x%x accepted=%llu received=%llu", qrtrTrace.resumeNode,
@@ -485,6 +506,7 @@ struct NativeController::Context {
     }
     Result releaseResources() { return resources.release(); }
     void disconnectRoutes() {
+        if (modemDiag) modemDiag->disconnect();
         if (router) router->disconnect();
         factoryWLANMAC.start(0);
         resetWLAN();
@@ -626,6 +648,13 @@ struct NativeController::Context {
         if (factoryWLANMAC.owns(packet, QRTRNode)) return factoryWLANMAC.feed(*router, epoch, data, bytes, now, event);
         if (QRTR::legacyResume(packet))
             return QRTR::feedLegacyResume(*router,packet,epoch,data,bytes,now,event,locator,rfsa,rmtfs,tftp);
+        if (modemDiag) {
+            if (modemDiag->owns(packet)) return modemDiag->feed(epoch,data,bytes,now);
+            if (packet.type != QRTR::Data && packet.type != QRTR::ResumeTX) {
+                const auto r = modemDiag->feed(epoch,data,bytes,now);
+                if (r != Result::OK && r != Result::NotReady && r != Result::Unsupported) return r;
+            }
+        }
         if (rfsa) {
             if (rfsa->owns(packet)) return rfsa->feed(epoch,data,bytes,now);
             if (packet.type != QRTR::Data && packet.type != QRTR::ResumeTX) {
@@ -670,6 +699,15 @@ struct NativeController::Context {
         return result;
     }
     Result progressLocalServices(uint64_t now) {
+        if (modemDiag) {
+            const auto &stats = modemDiag->stats();
+            const bool published = modemDiag->published();
+            const auto handshakes = stats.completedHandshakes;
+            const auto r = modemDiag->progress(handoff.epoch,now);
+            if (r != Result::OK && r != Result::Busy && r != Result::NotReady) return r;
+            if (published != modemDiag->published() || handshakes != stats.completedHandshakes)
+                qrtrTrace.dirty = true;
+        }
         if (rfsa) {
             const bool published = rfsa->published();
             const auto answered = rfsa->answeredRequests();
@@ -709,6 +747,12 @@ struct NativeController::Context {
             transportStage = "router-start";
             router = new QRTR::Router<Link>(*link, &ports, &controlPeer); if (!router) return Result::NoMemory;
             r = router->start(handoff.epoch, QRTRNode, now); if (r != Result::OK) return r;
+            if (wlanOnly) {
+                modemDiag = new ModemDiag::Sink<Link>(*link,&controlPeer);
+                if (!modemDiag) return Result::NoMemory;
+                r = modemDiag->start(handoff.epoch,QRTRNode,0x3005,0x3006,now);
+                if (r != Result::OK) return r;
+            }
             if (filesystem) {
                 rmtfs = new FilesystemService(*link, *filesystem, &controlPeer);
                 if (!rmtfs) return Result::NoMemory;
