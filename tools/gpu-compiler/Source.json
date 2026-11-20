@@ -545,7 +545,7 @@
     "views": "Nested nonempty mip and slice ranges; 2D<->2DArray views, one slice for 2D; direct parent and backing retained.",
     "cpu_blit": "Per-slice CPU reads/writes and buffer/texture copies; all source/destination intervals checked before range copies. Per-slice mip generation uses the existing hardware sampler/guarded store and native completion fences.",
     "render": "One selected color slice/mip per attachment, same existing sysmem render backend; no vertex-selected layered rendering.",
-    "compiler": "MSL and observed float32 AIR read/write/query/sample/gradient signatures share native typed2DArray resources, guarded image SSBOs and hardware sample/fetch descriptors. AIR nonzero offsets/min-LOD and wider texel types remain rejected; target execution is unverified.",
+    "compiler": "MSL and observed float32 AIR read/write/query/sample/gradient signatures share native typed2DArray resources, guarded image SSBOs and hardware sample/fetch descriptors. Dynamic 2D-array sample offsets, nonzero read-planar offsets, nonzero per-call min-LOD and wider texel types remain rejected; target execution is unverified.",
     "native": "Per-binding array type in flags bits8..15; shader/resource dimensionality must match. Compute word80..95 stores eight layer-count/byte-stride pairs before driver/immediates. FS uses native DEPTH and ARRAY_PITCH with its existing 16-word sampler prefix.",
     "image_bounds": "Array slice and coordinate/mip bounds checked before address multiplication. Invalid bounded reads return zero and writes are suppressed. Swizzle and sRGB preserve existing semantics.",
     "iosurface": "Creation/import stays single 2D layer; compatible 2DArray-one-layer views may share the existing authorized backing; multi-layer imported descriptors are rejected.",
@@ -793,7 +793,7 @@
     "native_runtime_verified": false,
     "full_metal_family_supported": false
   },
-  "scope": "Partial native IOGPU/Metal A540 driver with bounded MSL/AIR JIT,2D/2DArray/Cube/CubeArray color resources, native render/compute, graphics direct fetch/queries and observed float32 AIR texture read/write/query/sample/gradient signatures. Argument buffers, wider formats/language/types, nonzero AIR offsets/min-LOD, persistent task VA, generic queues/events, CAMetalLayer/display and full power/fault/runtime behavior remain incomplete. No target execution; complete families remain disabled.",
+  "scope": "Partial native IOGPU/Metal A540 driver with bounded MSL/AIR JIT,2D/2DArray/Cube/CubeArray color resources, native render/compute, graphics direct fetch/queries and observed float32 AIR texture read/write/query/sample/gradient signatures. Argument buffers, wider formats/language/types, dynamic offsets outside the base-level 2D fragment profile, nonzero per-call min-LOD, persistent task VA, generic queues/events, CAMetalLayer/display and full power/fault/runtime behavior remain incomplete. No target execution; complete families remain disabled.",
   "shader_code_fetch": {
     "max_code_bytes": 16384,
     "max_instruction_units": 128,
@@ -904,14 +904,14 @@
     "runtime_32bit_conversions": "Typed air.convert between float32 and signed/unsigned int32 scalars or vectors1..4, validated name/type agreement; no guessed rounding/saturation modifiers.",
     "unsupported": [
       "argument-buffer handles",
-      "dynamic sample offsets or nonzero read-planar offsets",
+      "dynamic sample offsets outside the base-level 2D fragment profile, and nonzero read-planar offsets",
       "dynamic/nonzero per-call min-LOD",
       "16-bit integer texel results",
       "sparse residency results",
       "graphics image writes"
     ],
     "wire": "Shader31/JIT28; description2384/image20936, Texture48/Sampler28/Dispatch824/Draw2704",
-    "nonzero_offset_scope": "constant -8..7 sample/gradient texel offsets for 2D and 2DArray; dynamic sample and nonzero read-planar offsets remain unsupported"
+    "nonzero_offset_scope": "Constant -8..7 sample/gradient offsets for 2D and 2DArray; signed register offsets for 2D fragment sampling with an immutable normalized, linear, clamp-to-edge mip-zero sampler."
   },
   "constant_samplers": {
     "source": [
@@ -929,9 +929,10 @@
     "program_description_bytes": 2424,
     "program_image_bytes": 41832,
     "state": "Semantic filters, fixed 8.8 LOD clamps, address modes, anisotropy, border color and coordinates in the immutable program prefix; native A5xx state emitted per dispatch/draw. Public Sampler remains 28 bytes.",
+    "air_bicubic": "Direct NIR implements mip-zero 2D/2D-array constexpr bicubic sampling for RGBA8, BGRA8, R8, RG8 and A8 UNORM. The native texture binding validates the format before dispatch or draw.",
     "unsupported": [
       "reduction filters",
-      "bicubic filters",
+      "bicubic sampling on sRGB, floating-point and other non-profile formats",
       "nonzero AIR sampler bias",
       "fractional LOD clamps not representable in 8.8",
       "pixel-coordinate modes outside the current native profile"
@@ -1243,13 +1244,18 @@
       "atan2",
       "powr",
       "fmin3",
-      "fmax3"
+      "fmax3",
+      "round",
+      "rint",
+      "tanh",
+      "fast_pow (float32)"
     ],
     "precision": "AIR float16/float32 scalar/vector1..4; transcendental half inputs use native f32 lowering and narrow once at the result",
     "boolean_reductions": "runtime air.any/air.all for bool vectors2..4, independent of function constants",
     "extrema": "Metal x op (y op z) ordering; numeric operand wins over a single NaN; AIR fast names or no-nans-fp-math=true omit NaN selection",
     "sampling_offsets": "constant int2 -8..7 for 2D/2DArray, implicit/explicit/gradient sampling through native texture offset instructions; zero offsets retain previous lowering",
-    "dynamic_sampling_offsets": false,
+    "dynamic_sampling_offsets": true,
+    "dynamic_offset_scope": "Direct NIR only: normalized 2D fragment sampling with zero bias, no mip filtering, identical linear min/mag filters and clamp-to-edge. A540 SAML.O takes signed xy from registers.",
     "read_planar_offsets": "zero only; distinct from sample texel offsets",
     "primary_reference": "https://developer.apple.com/metal/Metal-Shading-Language-Specification.pdf",
     "native_reference": "iOS18.7/22H374 QuartzCore default.metallib SHA256 8ca2bef447981ae26acbe3c5023043ad9dcc312e893f44781d7373b1e27adfa7",
@@ -1286,7 +1292,9 @@
     "program_description_bytes": 2484,
     "program_image_bytes": 83784,
     "texture_3d": "AIR direct NIR sampling/read/write/queries; uncompressed color, mip chains, depth-plane attachments, CPU and buffer/texture volume transfers. No compressed 3D storage or 3D mip generation.",
-    "tile": "Implicit half4/float4 imageblocks via bounded attachment SSBO access, dynamic sample indices and 1/2/4 samples. Explicit imageblocks remain unsupported.",
+    "tile": "Implicit half4/float4 imageblocks via bounded attachment SSBO access, dynamic sample indices and 1/2/4 samples. Converged entry-block quad_shuffle_xor.v4f16 uses 2x2 neighbors across hardware waves. Explicit imageblocks remain unsupported.",
+    "buffer_indices": "Shader/JIT ABI 49 maps logical Metal indices 0..30 to eight physical buffer slots per stage. A zero map retains identity.",
+    "fragment_front_facing": "AIR bool front_facing maps to the IR3 half-register system value. A5xx raster state programs FACEREGID and the face-generation bits for the selected shader variant.",
     "simd": "Compute reductions/scans, broadcasts/shuffles, election/votes/ballot and barriers; cooperative 8x8 float/half/bfloat matrices use 64 lanes, transposed device/shared loads/stores and FP32 multiply accumulation. Full subgroups required.",
     "indirect_calls": "Finite local pointers and dynamic Metal visible function tables. Visible AIR functions link into a stage, GPU tables store bounded uint function IDs; up to 64 linked targets and 256 slots per table. Host function addresses are not executed.",
     "cfg_limits": {
