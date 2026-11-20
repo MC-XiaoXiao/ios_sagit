@@ -56,6 +56,7 @@ struct FirmwareClient::State {
     const uint32_t msaBytes;
     uint64_t epoch = 0;
     uint32_t port = 0;
+    uint32_t boardSegmentsAccepted = 0;
     bool firmwareReady = false, msaReady = false;
     bool regionShared[2]{};
     bool scmQuarantined = false;
@@ -137,8 +138,14 @@ struct FirmwareClient::State {
                 if (request.size > sizeof(reply)) return Result::Invalid;
                 if (request.type == QMI::Indication) {
                     if (request.size) return Result::Invalid;
-                    if (request.message == QMI::FirmwareReady) firmwareReady = true;
-                    if (request.message == QMI::MSAReadyIndication) msaReady = true;
+                    if (request.message == QMI::FirmwareReady) {
+                        firmwareReady = true;
+                        owner->setProperty("WLANFirmwareReadyIndication",true);
+                    }
+                    if (request.message == QMI::MSAReadyIndication) {
+                        msaReady = true;
+                        owner->setProperty("WLANMSAReadyIndication",true);
+                    }
                 } else if (request.type == QMI::Response) {
                     message = {QMI::Response,0,request.message,reply,request.size};
                 } else return Result::Invalid;
@@ -149,9 +156,37 @@ struct FirmwareClient::State {
         }
         return Result::Timeout;
     }
+    void recordBoardRequest(const void *payload,size_t size) {
+        QMI::Message message{QMI::Request,0,QMI::BoardDownload,static_cast<const uint8_t *>(payload),size};
+        QMI::TLVs tlvs(message);
+        uint8_t tag; const uint8_t *data; uint16_t bytes;
+        while (tlvs.next(tag,data,bytes)) {
+            if (tag == 0x11 && bytes == 4) owner->setProperty("WLANBDFTotalBytes",read32(data),32);
+            if (tag == 0x12 && bytes == 4) {
+                const uint32_t segment = read32(data);
+                owner->setProperty("WLANBDFSegment",segment,32);
+                if (!segment) {
+                    owner->setProperty("WLANMSAReadyBeforeBDF",msaReady);
+                    owner->setProperty("WLANBDFAcceptedSegments",boardSegmentsAccepted,32);
+                }
+            }
+            if (tag == 0x13 && bytes >= 2) owner->setProperty("WLANBDFSegmentBytes",uint32_t(read16(data)),32);
+            if (tag == 0x14 && bytes == 1) owner->setProperty("WLANBDFFinalSegment",data[0] != 0);
+        }
+    }
+    void recordCapabilities(const QMI::Message &message) {
+        QMI::TLVs tlvs(message);
+        uint8_t tag; const uint8_t *data; uint16_t bytes;
+        while (tlvs.next(tag,data,bytes)) {
+            if (tag == 0x10 && bytes == 8) owner->setProperty("WLANChipID",read32(data),32);
+            if (tag == 0x11 && bytes == 4) owner->setProperty("WLANBoardID",read32(data),32);
+        }
+    }
     Result exchange(uint64_t generation,uint16_t id,const void *payload,size_t bytes,QMI::Message &out) {
         if (!port || generation != epoch || bytes > WLANModem::MaxPayload) return Result::NotReady;
         owner->setProperty("WLANLastQMIRequest",uint32_t(id),32);
+        owner->removeProperty("WLANLastQMIError");
+        if (id == QMI::BoardDownload) recordBoardRequest(payload,bytes);
         const uint64_t end = nowMS() + QMITimeout;
         IOReturn r;
         do {
@@ -173,8 +208,16 @@ struct FirmwareClient::State {
             if (message.type == QMI::Response) {
                 if (message.id != id) return Result::Invalid;
                 uint16_t error = 0;
-                QMI::responseStatus(message,error);
-                owner->setProperty("WLANLastQMIError",uint32_t(error),32);
+                const auto status = QMI::responseStatus(message,error);
+                if (status == Result::Success || status == Result::Fault) {
+                    owner->setProperty("WLANLastQMIError",uint32_t(error),32);
+                    if (id == QMI::BoardDownload) {
+                        owner->setProperty("WLANBDFResponseError",uint32_t(error),32);
+                        if (status == Result::Success)
+                            owner->setProperty("WLANBDFAcceptedSegments",++boardSegmentsAccepted,32);
+                    }
+                }
+                if (status == Result::Success && id == QMI::Capabilities) recordCapabilities(message);
                 out = message; return Result::Success;
             }
         }

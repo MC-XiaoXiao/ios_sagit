@@ -225,9 +225,15 @@ Result WLANPlatformBackend::acquireResource(WLAN::Resource resource,uint64_t epo
     }
     case Firmware: {
         publishRadioDiagnostics(nullptr);
-        owner->removeProperty("WLANLastQMIRequest");
-        owner->removeProperty("WLANLastQMIError");
-        owner->removeProperty("WLANModemOpenStatus");
+        const char *const diagnostics[] = {
+            "WLANLastQMIRequest", "WLANLastQMIError", "WLANModemOpenStatus",
+            "WLANChipID", "WLANBoardID", "WLANBDFTotalBytes", "WLANBDFSegment",
+            "WLANBDFSegmentBytes", "WLANBDFFinalSegment", "WLANBDFResponseError",
+            "WLANBDFAcceptedSegments", "WLANMSAReadyBeforeBDF",
+        };
+        for (const char *property : diagnostics) owner->removeProperty(property);
+        owner->setProperty("WLANMSAReadyIndication",false);
+        owner->setProperty("WLANFirmwareReadyIndication",false);
         owner->setProperty("WLANFirmwareStep","create-client");
         firmware = FirmwareClient::create(owner,configuration.msaAddress,configuration.msaBytes);
         if (!firmware) return Result::NotReady;
