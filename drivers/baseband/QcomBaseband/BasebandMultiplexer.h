@@ -110,6 +110,10 @@ public:
         return Result::OK;
     }
     bool quarantined() const { return failed; }
+    uint32_t negotiationState() const {
+        return uint32_t(versionSent) | (uint32_t(negotiated) << 1) | (uint32_t(locked) << 2);
+    }
+    uint32_t negotiatedFeatures() const { return features; }
     bool connected(const char *name = "IPCRTR") const {
         const auto i = find(name); const auto *c = i < 0 ? nullptr : current(unsigned(i));
         return !failed && c && c->state() == ChannelState::Ready;
@@ -162,9 +166,11 @@ public:
         if (frame.command == ReadNotify) return Result::OK;
         if (frame.command == Open) {
             const auto index = find(frame); if (index < 0) return Result::Unsupported;
-            if (remoteReserved(frame.channel)) return fail(Result::Invalid);
             auto &r = registrations[index]; auto *c = current(unsigned(index));
-            if (r.pendingRemote) return fail(Result::Invalid);
+            if (!frame.channel) return fail(Result::Invalid);
+            if (r.pendingRemote == frame.channel ||
+                (c && c->peerReserved() && c->remoteChannel() == frame.channel)) return Result::OK;
+            if (r.pendingRemote || remoteReserved(frame.channel)) return fail(Result::Invalid);
             if (c && c->state() != ChannelState::Closed) {
                 if (c->remoteChannel()) return fail(Result::Invalid);
                 result = c->feed(epoch, frame, now);

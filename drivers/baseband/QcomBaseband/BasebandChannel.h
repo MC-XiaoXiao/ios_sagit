@@ -155,7 +155,10 @@ public:
         if (frame.command == ReadNotify) return Result::OK; // Owner kicks RX after consume.
         if (frame.command == Open) {
             if (!matchesOpen(frame)) return Result::Unsupported;
-            if (peer || !frame.channel) return fail(Result::Invalid);
+            if (!frame.channel || (peer && peer != frame.channel)) return fail(Result::Invalid);
+            // A duplicate OPEN for the same channel must leave live intents and
+            // the pending acknowledgement intact.
+            if (peer == frame.channel) return Result::OK;
             peer = frame.channel;
             result = remote.reset(epoch, peer);
             if (result == Result::OK) result = receive.bind(incoming, sizeof(incoming), 1, peer, epoch);
@@ -164,7 +167,7 @@ public:
         }
         if (frame.command == OpenAck) {
             if (frame.channel != local) return Result::Unsupported;
-            if (!openSent || openAckReceived || frame.argument) return fail(Result::Invalid);
+            if (!openSent || frame.argument) return fail(Result::Invalid);
             openAckReceived = true; return Result::OK;
         }
         if (!peer || frame.channel != peer) return Result::Unsupported;
@@ -177,7 +180,10 @@ public:
             break;
         case RXDone: case RXDoneReuse:
             if (outgoingBytes && frame.argument == sendingID) return fail(Result::Invalid);
-            result = remote.complete(epoch, frame, features & IntentReuse);
+            // The downstream MSM8998 SMEM transport can return reusable
+            // intents regardless of VERSION features. The native mux uses
+            // that transport, while standalone peers negotiate reuse.
+            result = remote.complete(epoch, frame, delegated || (features & IntentReuse));
             break;
         case TXData: case TXDataContinue:
             result = receive.receive(epoch, frame);
