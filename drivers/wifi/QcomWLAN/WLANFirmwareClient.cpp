@@ -315,6 +315,13 @@ Result FirmwareClient::bootstrap(const FirmwareConfiguration &configuration,uint
     state->owner->setProperty("WLANFirmwareStep","wlfw-bootstrap");
     return state->firmware.bootstrap(configuration,epoch);
 }
+void FirmwareClient::copyFactoryAddress(uint8_t (&address)[6]) const {
+    auto *property = state->modem->copyProperty("WLANFactoryMACAddress");
+    auto *data = OSDynamicCast(OSData,property);
+    if (data && data->getLength() == sizeof(address))
+        memcpy(address,data->getBytesNoCopy(),sizeof(address));
+    OSSafeReleaseNULL(property);
+}
 Result FirmwareClient::enable() {
     uint8_t payload[1024]; size_t bytes = 0;
     const auto result = targetConfiguration(payload,sizeof(payload),bytes);

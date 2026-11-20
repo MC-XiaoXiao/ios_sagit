@@ -21,6 +21,7 @@ class WLANPlatformBackend {
     WLAN::Radio *radio = nullptr;
     WLAN::RegisterIO *registers = nullptr;
     WLAN::FirmwareConfiguration configuration{};
+    WLAN::RadioWire::StationAddresses stationAddresses{};
     uint32_t rails = 0, clockSets = 0;
     uint64_t isolatedEpoch = 0, scanGeneration = 0, nextFirmwareCheck = 0;
     bool access = false, radioStarted = false, firmwareEnableAttempted = false;

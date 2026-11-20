@@ -14,6 +14,7 @@ public:
     FirmwareClient(const FirmwareClient &) = delete;
     FirmwareClient &operator=(const FirmwareClient &) = delete;
     Result bootstrap(const FirmwareConfiguration &,uint64_t);
+    void copyFactoryAddress(uint8_t (&address)[6]) const;
     Result enable();
     Result disable();
     Result check();

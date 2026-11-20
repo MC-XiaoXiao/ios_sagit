@@ -12,6 +12,8 @@ public:
     struct WMIDiagnostics {
         uint32_t revision = 0;
         bool serviceReadyReceived = false, readyReceived = false, readyStatusValid = false;
+        bool readyAddressValid = false;
+        RadioWire::AddressSource stationAddressSource = RadioWire::AddressSource::None;
         uint32_t readyStatus = 0;
         uint32_t scanID = 0, scanEvents = 0, scanReason = 0;
         uint32_t beaconCount = 0, probeResponseCount = 0;
@@ -33,6 +35,7 @@ private:
     struct Endpoint { uint16_t maximum = 0; uint8_t sequence = 0, id = 0; };
     RegisterIO &registers;
     DeviceDMA &dma;
+    const RadioWire::StationAddresses &stationAddresses;
     Pipe pipes[CopyEngineCount]{};
     Endpoint control{256}, htt{}, wmi{};
     uint64_t generation = 0, bootDeadline = 0, scanDeadline = 0;
@@ -90,7 +93,7 @@ private:
     unsigned bssCount = 0;
     uint8_t command[2048 - RadioWire::HTCHeader - RadioWire::WMIHeader]{};
 
-    Radio(RegisterIO &, DeviceDMA &);
+    Radio(RegisterIO &,DeviceDMA &,const RadioWire::StationAddresses &);
     ~Radio() = default;
     Result configurePipe(unsigned);
     Result refill(unsigned,unsigned);
@@ -118,7 +121,7 @@ private:
     bool hasChannel(uint16_t) const;
     Result release(Buffer *&);
 public:
-    static Radio *create(RegisterIO &,DeviceDMA &);
+    static Radio *create(RegisterIO &,DeviceDMA &,const RadioWire::StationAddresses &);
     Result start(uint64_t epoch);
     Result poll(uint64_t epoch,uint64_t nowMS);
     Result stop(uint64_t epoch);

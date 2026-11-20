@@ -86,6 +86,16 @@ inline bool unicast(const uint8_t *address) {
     if (address[0] & 1) return false;
     return address[0] || address[1] || address[2] || address[3] || address[4] || address[5];
 }
+enum class AddressSource { None, Factory, Firmware, Local };
+struct StationAddresses {
+    uint8_t factory[6]{}, local[6]{};
+    const uint8_t *select(const uint8_t *firmware,AddressSource &source) const {
+        if (unicast(factory)) { source = AddressSource::Factory; return factory; }
+        if (unicast(firmware)) { source = AddressSource::Firmware; return firmware; }
+        if ((local[0] & 3) == 2) { source = AddressSource::Local; return local; }
+        source = AddressSource::None; return nullptr;
+    }
+};
 struct Span { const uint8_t *data = nullptr; size_t size = 0; };
 struct HTCFrame { Span payload, trailer; uint8_t endpoint = 0; };
 inline bool frame(const uint8_t *bytes,size_t count,HTCFrame &out) {

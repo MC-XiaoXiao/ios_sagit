@@ -8,6 +8,7 @@
 #include "WLANRegisterIO.h"
 #include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOLib.h>
+#include <sys/random.h>
 
 namespace {
 using WLAN::Result;
@@ -57,7 +58,11 @@ bool WLANPlatformBackend::bind(IOService *client,IOService *device,const WLAN::F
     }
     OSSafeReleaseNULL(memory);
     chosen->release();
-    return configuration.valid();
+    if (!configuration.valid()) return false;
+    // Keep the private address for this controller across Wi-Fi power cycles.
+    read_random(stationAddresses.local,sizeof(stationAddresses.local));
+    stationAddresses.local[0] = (stationAddresses.local[0] & 0xfc) | 0x02;
+    return true;
 }
 
 void WLANPlatformBackend::unbind() {
@@ -174,6 +179,10 @@ void WLANPlatformBackend::publishRadioDiagnostics(const WLAN::Radio *observed) {
     owner->setProperty("WLANWMIServiceReady",wmi.serviceReadyReceived);
     owner->setProperty("WLANWMIReady",wmi.readyReceived);
     publishNumber("WLANWMIReadyStatus",wmi.readyStatusValid,wmi.readyStatus);
+    if (wmi.readyStatusValid) owner->setProperty("WLANWMIReadyAddressValid",wmi.readyAddressValid);
+    else owner->removeProperty("WLANWMIReadyAddressValid");
+    static constexpr const char *sources[] = {"none","factory","firmware","locally-administered"};
+    owner->setProperty("WLANStationAddressSource",sources[unsigned(wmi.stationAddressSource)]);
     publishNumber("WLANWMIRegDomain",caps != nullptr,caps ? caps->eepromDomain : 0);
     publishNumber("WLANWMIRegDomainExt",caps != nullptr,caps ? caps->eepromDomainExt : 0);
     // OSNumber preserves the signed firmware words as 32-bit values.
@@ -245,7 +254,8 @@ Result WLANPlatformBackend::acquireResource(WLAN::Resource resource,uint64_t epo
         registers = new RegisterIO(map,this,accessible,isolate);
         map->release();
         if (!registers || !registers->valid()) return Result::NotReady;
-        radio = Radio::create(*registers,*dma);
+        firmware->copyFactoryAddress(stationAddresses.factory);
+        radio = Radio::create(*registers,*dma,stationAddresses);
         if (!radio) return Result::NotReady;
         firmwareEnableAttempted = true;
         const auto result = firmware->enable();

@@ -26,9 +26,10 @@ bool validBand(uint16_t frequency,uint32_t low,uint32_t high) {
 }
 }
 
-Radio::Radio(RegisterIO &io,DeviceDMA &deviceDMA) : registers(io),dma(deviceDMA) {}
-Radio *Radio::create(RegisterIO &io,DeviceDMA &deviceDMA) {
-    return io.valid() ? new Radio(io,deviceDMA) : nullptr;
+Radio::Radio(RegisterIO &io,DeviceDMA &deviceDMA,const StationAddresses &addresses)
+    : registers(io),dma(deviceDMA),stationAddresses(addresses) {}
+Radio *Radio::create(RegisterIO &io,DeviceDMA &deviceDMA,const StationAddresses &addresses) {
+    return io.valid() ? new Radio(io,deviceDMA,addresses) : nullptr;
 }
 Result Radio::configurePipe(unsigned index) {
     auto &pipe = pipes[index];
@@ -837,6 +838,7 @@ Result Radio::receiveWMI(uint32_t id,Span packet) {
     if (!tlvs.good()) return Result::Success;
     if (id == WMIReady && fixed.size >= 36 && (receivingReady || !diagnostics.readyStatusValid)) {
         diagnostics.readyStatus = read32(fixed.data + 32);
+        diagnostics.readyAddressValid = unicast(fixed.data + 24);
         diagnostics.readyStatusValid = true;
         ++diagnostics.revision;
     }
@@ -845,8 +847,10 @@ Result Radio::receiveWMI(uint32_t id,Span packet) {
     } else if (id == WMIServiceAvailable && fixed.size >= 12 && read32(fixed.data) == 128) {
         service.wideAddress = (read32(fixed.data + 8) & (1u << 19)) != 0;
     } else if (receivingReady) {
-        if (fixed.size < 36 || diagnostics.readyStatus || !unicast(fixed.data + 24)) return Result::Fault;
-        copy(mac,fixed.data + 24,sizeof(mac));
+        if (fixed.size < 36 || diagnostics.readyStatus) return Result::Fault;
+        const auto *address = stationAddresses.select(fixed.data + 24,diagnostics.stationAddressSource);
+        if (!address) return Result::Fault;
+        copy(mac,address,sizeof(mac));
         loadChannelFrequencies();
         if (!channelCount) return Result::Unsupported;
         boot = Boot::QueryHTT;

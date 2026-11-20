@@ -73,7 +73,8 @@ bool diagnostics() {
         "WLANMapperStatus", "WLANMapperFailureStage", "WLANMapperFailureStatus",
         "WLANMapperFailureRegister", "WLANMapperFailureExpected", "WLANMapperFailureObserved",
         "WLANRadioBootStage", "WLANRadioFailureStage", "WLANRadioError", "WLANWMIServiceReady",
-        "WLANWMIReady", "WLANWMIReadyStatus", "WLANWMIRegDomain", "WLANWMIRegDomainExt",
+        "WLANWMIReady", "WLANWMIReadyStatus", "WLANWMIReadyAddressValid", "WLANStationAddressSource",
+        "WLANWMIRegDomain", "WLANWMIRegDomainExt",
         "WLANWMIHwMinTxPower", "WLANWMIHwMaxTxPower", "WLANWMIScanState", "WLANWMIScanID",
         "WLANWMIScanEvents", "WLANWMIScanReason", "WLANWMIScanBeaconCount",
         "WLANWMIScanProbeResponseCount", "WLANWMIScanBSSCount"};
