@@ -74,6 +74,8 @@ bool diagnostics() {
         "WLANMapperFailureRegister", "WLANMapperFailureExpected", "WLANMapperFailureObserved",
         "WLANRadioBootStage", "WLANRadioFailureStage", "WLANRadioError", "WLANWMIServiceReady",
         "WLANWMIReady", "WLANWMIReadyStatus", "WLANWMIReadyAddressValid", "WLANStationAddressSource",
+        "WLANHTCCreditLimit", "WLANHTCCreditSize", "WLANHTCControlCreditsReturned", "WLANRadioFailureTimeMS",
+        "WLANWMITxCommand", "WLANWMITxBytes", "WLANWMITxCreditsNeeded", "WLANWMITxCreditsAvailable", "WLANWMITxInFlight",
         "WLANWMIRegDomain", "WLANWMIRegDomainExt",
         "WLANWMIHwMinTxPower", "WLANWMIHwMaxTxPower", "WLANWMIScanState", "WLANWMIScanID",
         "WLANWMIScanEvents", "WLANWMIScanReason", "WLANWMIScanBeaconCount",

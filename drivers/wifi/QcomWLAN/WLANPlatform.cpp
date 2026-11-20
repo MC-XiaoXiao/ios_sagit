@@ -183,6 +183,16 @@ void WLANPlatformBackend::publishRadioDiagnostics(const WLAN::Radio *observed) {
     else owner->removeProperty("WLANWMIReadyAddressValid");
     static constexpr const char *sources[] = {"none","factory","firmware","locally-administered"};
     owner->setProperty("WLANStationAddressSource",sources[unsigned(wmi.stationAddressSource)]);
+    publishNumber("WLANHTCCreditLimit",wmi.creditLimit != 0,wmi.creditLimit);
+    publishNumber("WLANHTCCreditSize",wmi.creditSize != 0,wmi.creditSize);
+    publishNumber("WLANHTCControlCreditsReturned",wmi.creditLimit != 0,wmi.controlCreditsReturned);
+    publishNumber("WLANWMITxCommand",wmi.txCommand != 0,wmi.txCommand);
+    publishNumber("WLANWMITxBytes",wmi.txCommand != 0,wmi.txBytes);
+    publishNumber("WLANWMITxCreditsNeeded",wmi.txCommand != 0,wmi.txCreditsNeeded);
+    publishNumber("WLANWMITxCreditsAvailable",wmi.txCommand != 0,wmi.txCreditsAvailable);
+    publishNumber("WLANWMITxInFlight",wmi.txCommand != 0,wmi.txInFlight);
+    if (wmi.failureTimeMS) owner->setProperty("WLANRadioFailureTimeMS",wmi.failureTimeMS,64);
+    else owner->removeProperty("WLANRadioFailureTimeMS");
     publishNumber("WLANWMIRegDomain",caps != nullptr,caps ? caps->eepromDomain : 0);
     publishNumber("WLANWMIRegDomainExt",caps != nullptr,caps ? caps->eepromDomainExt : 0);
     // OSNumber preserves the signed firmware words as 32-bit values.

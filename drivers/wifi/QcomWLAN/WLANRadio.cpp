@@ -92,6 +92,7 @@ Result Radio::fail(Result result) {
     failureStage = boot;
     boot = Boot::Fault;
     failure = result;
+    diagnostics.failureTimeMS = lastPoll;
     supplicant.reset();
     if (scanning == RadioScanState::Starting || scanning == RadioScanState::Running)
         scanning = RadioScanState::Failed;
@@ -117,6 +118,13 @@ Result Radio::send(unsigned index,Endpoint &ep,uint32_t id,Span payload) {
         return Result::Unsupported;
     const auto length = unsigned(payload.size) + header;
     const unsigned needed = useCredits ? (length + creditSize - 1) / creditSize : 0;
+    if (useCredits) {
+        diagnostics.txCommand = id;
+        diagnostics.txBytes = length;
+        diagnostics.txCreditsNeeded = needed;
+        diagnostics.txCreditsAvailable = credits;
+        diagnostics.txInFlight = pipe.inFlight;
+    }
     if (pipe.inFlight >= count - 1u || needed > credits) return Result::Busy;
     const auto slot = pipe.next;
     auto *bytes = static_cast<uint8_t *>(pipe.packets->bytes()) + size_t(slot) * maximum;
@@ -173,14 +181,16 @@ Result Radio::servicePipe(unsigned index) {
 Result Radio::receive(unsigned index,Span data) {
     HTCFrame packet;
     if (!frame(data.data,data.size,packet)) return Result::Success;
-    if (!packet.endpoint && index == WMIRX)
-        return packet.payload.size ? receiveControl(packet.payload) : Result::Success;
     if (wmi.id) {
         unsigned returned = 0;
         if (!RadioWire::credits(packet.trailer,wmi.id,returned) || returned > creditLimit - credits)
             return Result::Fault;
         credits += returned;
+        if (!packet.endpoint) diagnostics.controlCreditsReturned += returned;
     }
+    // A trailer-only frame on endpoint zero can replenish the WMI endpoint.
+    if (!packet.endpoint && index == WMIRX)
+        return packet.payload.size ? receiveControl(packet.payload) : Result::Success;
     if (packet.endpoint == htt.id && htt.id && (index == ControlRX || index == 9 || index == 10))
         return receiveHTT(packet.payload);
     if (packet.endpoint != wmi.id || !wmi.id || index != WMIRX || !packet.payload.size) return Result::Success;
@@ -194,6 +204,8 @@ Result Radio::receiveControl(Span payload) {
     if (id == HTCTargetReady && boot == Boot::TargetReady) {
         if (payload.size < 8) return Result::Fault;
         creditLimit = read16(payload.data + 2); creditSize = read16(payload.data + 4);
+        diagnostics.creditLimit = creditLimit;
+        diagnostics.creditSize = creditSize;
         if (!creditLimit || creditLimit > 255 || !creditSize) return Result::Unsupported;
         boot = Boot::ConnectHTT;
     } else if (id == HTCConnected && (boot == Boot::WaitHTT || boot == Boot::WaitWMI)) {
@@ -1025,6 +1037,7 @@ Result Radio::poll(uint64_t epoch,uint64_t nowMS) {
     if (!generation || epoch != generation) return Result::NotReady;
     if (boot == Boot::Fault) return failure;
     lastPoll = nowMS;
+    const auto previous = boot;
     if (!bootDeadline) bootDeadline = nowMS + BootTimeoutMS;
     for (auto index : RadioPipes) {
         const auto result = servicePipe(index);
@@ -1032,7 +1045,8 @@ Result Radio::poll(uint64_t epoch,uint64_t nowMS) {
     }
     auto result = advanceBoot();
     if (result != Result::Success) return fail(result);
-    if (!ready() && nowMS >= bootDeadline) return fail(Result::Timeout);
+    if (boot != previous) bootDeadline = nowMS + BootTimeoutMS;
+    else if (!ready() && nowMS >= bootDeadline) return fail(Result::Timeout);
     if (ready()) {
         if (linkState() == RadioLinkState::Associated || linkState() == RadioLinkState::Authorized) {
             result = supplicant.advance(*this);
