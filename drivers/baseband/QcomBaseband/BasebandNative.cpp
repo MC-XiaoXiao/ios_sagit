@@ -293,6 +293,11 @@ struct NativeController::Context {
         }
         owner->setProperty("BasebandTFTPRequests", qrtrTrace.tftpRequests, 64);
         owner->setProperty("BasebandTFTPReady", qrtrTrace.tftpReady);
+        if (tftp) {
+            owner->setProperty("BasebandTFTPCompleted", tftp->completed(), 32);
+            owner->setProperty("BasebandTFTPRejected", tftp->rejected(), 32);
+            owner->setProperty("BasebandTFTPTimeouts", tftp->timedOut(), 32);
+        }
         if (rfsa) {
             owner->setProperty("BasebandRFSAReady", rfsa->published());
             owner->setProperty("BasebandRFSAAnswered", rfsa->answeredRequests(), 64);
@@ -301,7 +306,9 @@ struct NativeController::Context {
             const auto &response = rmtfs->responseStats();
             owner->setProperty("BasebandRMTFSReady", rmtfs->published());
             owner->setProperty("BasebandRMTFSAnswers", response.count, 64);
+            owner->setProperty("BasebandRMTFSReadWrites", response.readWrites, 64);
             if (response.count) {
+                owner->setProperty("BasebandRMTFSRelative", response.relative);
                 owner->setProperty("BasebandRMTFSCommand", uint32_t(response.command), 32);
                 owner->setProperty("BasebandRMTFSError", uint32_t(response.error), 32);
             }
