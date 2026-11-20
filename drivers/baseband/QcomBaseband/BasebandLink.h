@@ -5,6 +5,33 @@
 
 namespace Baseband { namespace GLINK {
 constexpr uint32_t ModemFIFOBytes = 16384;
+constexpr unsigned RXHistoryCount = 6;
+enum class PumpStep : uint8_t {
+    Idle, RXAvailable, RXPeek, RXParse, RXDispatch, RXConsume, RXNotify, TXProgress, TXNotify
+};
+inline const char *pumpStepName(PumpStep step) {
+    switch (step) {
+    case PumpStep::Idle: return "idle";
+    case PumpStep::RXAvailable: return "rx-cursors";
+    case PumpStep::RXPeek: return "rx-peek";
+    case PumpStep::RXParse: return "rx-parse";
+    case PumpStep::RXDispatch: return "rx-dispatch";
+    case PumpStep::RXConsume: return "rx-consume";
+    case PumpStep::RXNotify: return "rx-notify";
+    case PumpStep::TXProgress: return "tx-progress";
+    case PumpStep::TXNotify: return "tx-notify";
+    }
+    return "unknown";
+}
+struct RXHeader {
+    uint16_t command = 0, channel = 0;
+    uint32_t argument = 0, tail = 0, available = 0, wireBytes = 0;
+    uint32_t chunk = 0, remaining = 0;
+    bool consumed = false;
+    PumpStep step = PumpStep::Idle;
+    Result result = Result::NotReady;
+    char openName[32]{};
+};
 // AP reset/resource admission retires the old producer, but cannot reset its
 // cursors. Require an observed empty peer descriptor before accepting queued
 // traffic from this boot. Once observed, a newly queued VERSION may precede
@@ -91,7 +118,50 @@ template<class Ring> class Link {
     uint8_t frameBuffer[ModemFIFOBytes]{};
     uint64_t epoch = 0;
     bool notificationSent = false, pinned = false;
+    PumpStep pumpStep = PumpStep::Idle;
+    uint32_t rxAvailable = 0;
+    uint64_t consumedFrames = 0, consumedBytes = 0;
+    RXHeader headers[RXHistoryCount]{};
+    unsigned nextHeader = 0, headerCount = 0;
     Result fail(Result r) { pinned = true; return r; }
+    RXHeader *observeHeader(size_t available) {
+        if (available < 8) return nullptr;
+        const auto command = read16(frameBuffer), channel = read16(frameBuffer + 2);
+        const auto argument = read32(frameBuffer + 4);
+        const auto tail = receive.lastCursors().tail;
+        unsigned index = (nextHeader + RXHistoryCount - 1) % RXHistoryCount;
+        const auto &previous = headers[index];
+        if (!headerCount || previous.consumed || previous.tail != tail || previous.command != command ||
+            previous.channel != channel || previous.argument != argument) {
+            index = nextHeader;
+            nextHeader = (nextHeader + 1) % RXHistoryCount;
+            if (headerCount < RXHistoryCount) ++headerCount;
+        }
+        auto &entry = headers[index];
+        entry = {};
+        entry.command = command; entry.channel = channel; entry.argument = argument;
+        entry.tail = tail; entry.available = uint32_t(available);
+        if ((command == TXData || command == TXDataContinue) && available >= 16) {
+            entry.chunk = read32(frameBuffer + 8);
+            entry.remaining = read32(frameBuffer + 12);
+        }
+        // Never retain other frame payloads or unbounded peer strings.
+        const unsigned length = argument;
+        if (command == Open && length > 1 && length <= sizeof(entry.openName) &&
+            range(8, length, available) && !frameBuffer[8 + length - 1]) {
+            for (unsigned i = 0; i + 1 < length && frameBuffer[8 + i]; ++i) {
+                const auto ch = frameBuffer[8 + i];
+                const bool plain = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+                    (ch >= '0' && ch <= '9') || ch == '_' || ch == '-' || ch == '.' || ch == ':';
+                entry.openName[i] = plain ? char(ch) : '?';
+            }
+        }
+        return &entry;
+    }
+    void note(PumpStep step, RXHeader *entry, Result r) {
+        pumpStep = step;
+        if (entry) { entry->step = step; entry->result = r; }
+    }
 public:
     Link(Ring &tx, Ring &rx) : txMemory(tx), rxMemory(rx), transmit(tx, ModemFIFOBytes),
         receive(rx, ModemFIFOBytes), sender{transmit}, channels(sender) {}
@@ -101,6 +171,17 @@ public:
     Result addChannel(const char *name, bool proactive = false) { return channels.add(name, proactive); }
     uint16_t channelIdentity(const char *name = "IPCRTR") const { return channels.identity(name); }
     bool channelClosed(const char *name) const { return channels.closed(name); }
+    PumpStep lastPumpStep() const { return pumpStep; }
+    const FIFOCursors &lastRXCursors() const { return receive.lastCursors(); }
+    const FIFOCursors &lastTXCursors() const { return transmit.lastCursors(); }
+    uint32_t lastRXAvailable() const { return rxAvailable; }
+    uint64_t rxFrames() const { return consumedFrames; }
+    uint64_t rxBytes() const { return consumedBytes; }
+    uint32_t negotiationState() const { return channels.negotiationState(); }
+    uint32_t negotiatedFeatures() const { return channels.negotiatedFeatures(); }
+    const RXHeader *recentRX(unsigned age) const {
+        return age < headerCount ? &headers[(nextHeader + RXHistoryCount - 1 - age) % RXHistoryCount] : nullptr;
+    }
     Result start(uint64_t generation, uint16_t localChannel, uint64_t now, bool freshRemote = false) {
         if (pinned || epoch) return Result::Busy; // A retired link gets a fresh object/mapping.
         if (!generation) return Result::Invalid;
@@ -122,12 +203,18 @@ public:
         if (!epoch || generation != epoch) return Result::Stale;
         if (quarantined()) return Result::Quarantined;
         size_t available = 0;
+        pumpStep = PumpStep::RXAvailable;
         auto r = receive.available(available);
+        rxAvailable = uint32_t(available);
         if (r != Result::OK) return fail(r);
         if (available) {
+            pumpStep = PumpStep::RXPeek;
             r = receive.peek(0, frameBuffer, available);
             if (r != Result::OK) return fail(r);
+            auto *const entry = observeHeader(available);
             Frame frame{}; r = parse(frameBuffer, available, frame);
+            note(PumpStep::RXParse,entry,r);
+            if (entry) entry->wireBytes = uint32_t(frame.wireBytes);
             // The wire header reveals its bounded total length. A producer
             // may publish a prefix; it cannot ever fit a frame >= FIFO size.
             if (r == Result::NotReady && available >= 8) {
@@ -137,21 +224,34 @@ public:
                     if (available >= 16) expected = 16 + read32(frameBuffer + 8);
                 } else if (cmd == Open) expected += read32(frameBuffer + 4);
                 else if (cmd == Intent) expected += uint64_t(read32(frameBuffer + 4)) * 8;
-                if (expected > ModemFIFOBytes - 16) return fail(Result::Invalid);
+                if (expected > ModemFIFOBytes - 16) {
+                    note(PumpStep::RXParse,entry,Result::Invalid);
+                    return fail(Result::Invalid);
+                }
             } else if (r != Result::OK) return fail(r);
             if (r == Result::OK) {
                 r = channels.feed(epoch, frame, now);
+                note(PumpStep::RXDispatch,entry,r);
                 if (r != Result::OK && r != Result::Unsupported && r != Result::Busy && r != Result::NotReady)
                     return fail(r);
                 if (r != Result::Busy && r != Result::NotReady) {
                     r = receive.consume(frame.wireBytes);
-                    if (r != Result::OK) return fail(r);
-                    if (frame.command == ReadNotify && !rxMemory.kick()) return fail(Result::Quarantined);
+                    if (r != Result::OK) {
+                        note(PumpStep::RXConsume,entry,r); return fail(r);
+                    }
+                    ++consumedFrames; consumedBytes += frame.wireBytes;
+                    if (entry) entry->consumed = true;
+                    if (frame.command == ReadNotify && !rxMemory.kick()) {
+                        note(PumpStep::RXNotify,entry,Result::Quarantined);
+                        return fail(Result::Quarantined);
+                    }
                 }
             }
         }
+        pumpStep = PumpStep::TXProgress;
         r = channels.progress(now);
         if (r == Result::Busy && !notificationSent) {
+            pumpStep = PumpStep::TXNotify;
             uint8_t notify[8]{}; header(notify, ReadNotify, 0, 0);
             const auto sent = transmit.push(notify, sizeof(notify), true);
             if (sent == Result::OK) notificationSent = true;

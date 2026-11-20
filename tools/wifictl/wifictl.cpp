@@ -73,6 +73,12 @@ bool diagnostics() {
         "BasebandSignalStep", "BasebandFailedSMEMItem", "BasebandFailedSMEMStatus",
         "BasebandReadyReason", "BasebandReadyElapsedMS", "BasebandSMP2PStage", "BasebandSMP2PResult",
         "BasebandSMP2PState", "BasebandGLINKStage", "BasebandGLINKResult", "BasebandWatchdogSeen",
+        "BasebandGLINKPumpStep", "BasebandGLINKRxHead", "BasebandGLINKRxTail", "BasebandGLINKRxAvailable",
+        "BasebandGLINKRxFrames", "BasebandGLINKRxBytes", "BasebandGLINKNegotiation", "BasebandGLINKFeatures",
+        "BasebandGLINKRxCommand", "BasebandGLINKRxChannel", "BasebandGLINKRxArgument",
+        "BasebandGLINKRxWireBytes", "BasebandGLINKTxHead", "BasebandGLINKTxTail",
+        "BasebandGLINKRx0", "BasebandGLINKRx1", "BasebandGLINKRx2", "BasebandGLINKRx3",
+        "BasebandGLINKRx4", "BasebandGLINKRx5",
         "BasebandQ6Step", "BasebandQ6XOStatus", "BasebandPBLStatus", "BasebandMBAStatus",
         "BasebandNativeQuarantined", "BasebandResourcesQuarantined",
         "BasebandPDMapperReady", "BasebandWLANImageRequested"};

@@ -209,6 +209,45 @@ struct NativeController::Context {
         }
         return signalResult;
     }
+    void reportGLINK() {
+        if (!link) return;
+        owner->setProperty("BasebandGLINKPumpStep",GLINK::pumpStepName(link->lastPumpStep()));
+        const auto &rxCursors = link->lastRXCursors();
+        if (rxCursors.observed) {
+            owner->setProperty("BasebandGLINKRxHead",rxCursors.head,32);
+            owner->setProperty("BasebandGLINKRxTail",rxCursors.tail,32);
+        }
+        const auto &txCursors = link->lastTXCursors();
+        if (txCursors.observed) {
+            owner->setProperty("BasebandGLINKTxHead",txCursors.head,32);
+            owner->setProperty("BasebandGLINKTxTail",txCursors.tail,32);
+        }
+        owner->setProperty("BasebandGLINKRxAvailable",link->lastRXAvailable(),32);
+        owner->setProperty("BasebandGLINKRxFrames",link->rxFrames(),64);
+        owner->setProperty("BasebandGLINKRxBytes",link->rxBytes(),64);
+        owner->setProperty("BasebandGLINKNegotiation",link->negotiationState(),32);
+        owner->setProperty("BasebandGLINKFeatures",link->negotiatedFeatures(),32);
+        if (const auto *last = link->recentRX(0)) {
+            owner->setProperty("BasebandGLINKRxCommand",uint32_t(last->command),32);
+            owner->setProperty("BasebandGLINKRxChannel",uint32_t(last->channel),32);
+            owner->setProperty("BasebandGLINKRxArgument",last->argument,32);
+            owner->setProperty("BasebandGLINKRxWireBytes",last->wireBytes,32);
+        }
+        for (unsigned i = 0; i < GLINK::RXHistoryCount; ++i) {
+            const auto *entry = link->recentRX(i);
+            if (!entry) break;
+            char key[32], line[128], extra[40]{};
+            snprintf(key,sizeof(key),"BasebandGLINKRx%u",i);
+            if (entry->openName[0]) snprintf(extra,sizeof(extra)," name=%s",entry->openName);
+            else if (entry->command == GLINK::TXData || entry->command == GLINK::TXDataContinue)
+                snprintf(extra,sizeof(extra)," chunk=%u/%u",entry->chunk,entry->remaining);
+            snprintf(line,sizeof(line),"cmd=%u ch=%u arg=0x%x t=%u q=%u n=%u s=%s r=%u c=%u%s",
+                unsigned(entry->command),unsigned(entry->channel),entry->argument,entry->tail,entry->available,
+                entry->wireBytes,GLINK::pumpStepName(entry->step),unsigned(entry->result),
+                unsigned(entry->consumed),extra);
+            owner->setProperty(key,line);
+        }
+    }
     void reportPeer() {
         constexpr uint32_t knownState = SMP2P::Ready | SMP2P::Fatal | SMP2P::Handover |
             SMP2P::StopAck | SMP2P::ShutdownAck;
@@ -218,6 +257,7 @@ struct NativeController::Context {
         owner->setProperty("BasebandSMP2PState",signalState & knownState,32);
         owner->setProperty("BasebandGLINKStage",transportStage);
         owner->setProperty("BasebandGLINKResult",uint32_t(transportResult),32);
+        reportGLINK();
     }
     void recordBootFailure(Result r) {
         owner->setProperty("BasebandBootFailure",uint32_t(r),32);

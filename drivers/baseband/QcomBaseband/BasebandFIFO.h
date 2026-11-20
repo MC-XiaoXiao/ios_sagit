@@ -4,6 +4,10 @@
 #include <BasebandProtocol.h>
 
 namespace Baseband {
+struct FIFOCursors {
+    uint32_t head = 0, tail = 0;
+    bool observed = false;
+};
 // Backend provides atomic 32-bit cursor reads/writes, byte copies, acquire /
 // release barriers and a mailbox kick. The retained SMEM mapping is uncached;
 // substituting ordinary cached RAM without cache maintenance is unsupported.
@@ -12,11 +16,13 @@ template<class IO> class FIFO {
     IO &io;
     uint32_t length;
     bool failed = false;
+    FIFOCursors last;
     Result cursors(uint32_t &head, uint32_t &tail) {
         if (failed) return Result::Quarantined;
         if (length < 32 || (length & 7) || length > 1024 * 1024 ||
             !io.head(head) || !io.tail(tail)) return Result::Invalid;
         io.acquire();
+        last = {head, tail, true};
         if (head >= length || tail >= length || (head & 7) || (tail & 7)) {
             failed = true; return Result::Invalid;
         }
@@ -35,6 +41,7 @@ template<class IO> class FIFO {
 public:
     FIFO(IO &backend, uint32_t capacity) : io(backend), length(capacity) {}
     bool quarantined() const { return failed; }
+    const FIFOCursors &lastCursors() const { return last; }
     Result available(size_t &bytes) {
         bytes = 0; uint32_t h, t; const auto r = cursors(h, t);
         if (r != Result::OK) return r;
