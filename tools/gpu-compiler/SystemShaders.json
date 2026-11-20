@@ -24520,6 +24520,33 @@
       "sha256": "fc9c3c8feef9ac5a9d52369b19be00656b0bd19ccc9acba951c779206cb5e780",
       "source_image": "build/apfs/firmware/094-32804-038.dmg",
       "source_path": "/System/Library/PrivateFrameworks/MentalHealthUI.framework/default.metallib",
+      "profiles": {
+        "compute_final_composite": [
+          [[0, 29, "01000000"]],
+          [[0, 29, "00000000"]]
+        ],
+        "quad_vertex": [
+          [[0, 29, "01000000"], [1, 29, "01000000"]],
+          [[0, 29, "01000000"], [1, 29, "00000000"]],
+          [[0, 29, "00000000"], [1, 29, "01000000"]],
+          [[0, 29, "00000000"], [1, 29, "00000000"]]
+        ]
+      },
+      "profile_provenance": {
+        "source_path": "/System/Library/PrivateFrameworks/MentalHealthUI.framework/archive.metallib",
+        "sha256": "dcc284c65856f2a0f67c8798e00d137d29e0c894c184d22f8b65d0fb3e305ad3",
+        "encoding": "AIRC SBUF int payloads with the alias supplied by ALIS and the base AIR hash verified by SPCI",
+        "entries": {
+          "compute_final_composite": {
+            "air_sha256": "f70da9f5d9ea724e1a9aadd8e21f8f8bf7f44ef17abce56de9b64804403d13e4",
+            "members": [1, 4]
+          },
+          "quad_vertex": {
+            "air_sha256": "053ef8fbc656e47176f11931b9496470639f3f968c9cafa253256c95e69f2f23",
+            "members": [5, 6, 7, 8]
+          }
+        }
+      },
       "required_entries": [
         "D2F10H",
         "D2F10V",

@@ -14,6 +14,9 @@ import subprocess
 from pathlib import Path
 
 MAX_BYTES = 64 * 1024 * 1024
+# Fixed payloads observed in the stock MentalHealthUI, ImageIO and RenderBox
+# archives. The union pointer refers to these bytes directly.
+AIRC_CONSTANT_BYTES = {29: 4, 36: 16, 42: 4, 53: 1}  # int, uint4, ushort2, bool
 
 class FormatError(ValueError):
     pass
@@ -96,7 +99,7 @@ def tags(r: Reader, at: int, end: int) -> dict[str, bytes]:
     raise FormatError('Missing metadata terminator')
 
 
-def specialization(r: Reader, start: int, size: int) -> tuple[str, str, list[list]]:
+def specialization(r: Reader, start: int, size: int) -> tuple[str, str | None, list[list]]:
     # SBUF's FlatBuffer starts at an absolute 16-byte boundary. Padding and the
     # AIRC identifier are checked; no magic scanning in executable sections.
     base = (start + 15) & ~15
@@ -116,17 +119,19 @@ def specialization(r: Reader, start: int, size: int) -> tuple[str, str, list[lis
         if offset and (offset < 4 or offset + width > object_size):
             raise FormatError('Invalid AIRC field offset')
         return table + offset if offset else None
-    def pointer(at: int | None) -> int:
+    def pointer(at: int | None, width: int = 4) -> int:
         if at is None:
             raise FormatError('Missing AIRC pointer')
         target = at + f.uint(at)
-        f.span(target, 4)
+        f.span(target, width)
         return target
     def string(at: int | None) -> str:
         target = pointer(at)
         return f.string(target + 4, f.uint(target) + 1)
     table = pointer(field(f.uint(0), 2))
-    name, alias = string(field(table, 0)), string(field(table, 1))
+    name = string(field(table, 0))
+    alias_field = field(table, 1)
+    alias = string(alias_field) if alias_field is not None else None
     vector = pointer(field(table, 2))
     count = f.uint(vector)
     if count > 256:
@@ -134,16 +139,14 @@ def specialization(r: Reader, start: int, size: int) -> tuple[str, str, list[lis
     values, seen = [], set()
     for i in range(count):
         value = pointer(vector + 4 + i * 4)
-        index_field, type_field, data_field = field(value, 0), field(value, 1, 1), field(value, 2)
-        index = f.uint(index_field) if index_field is not None else 0
+        index_field, type_field, data_field = field(value, 0, 2), field(value, 1, 1), field(value, 2)
+        index = f.uint(index_field, 2) if index_field is not None else 0
         kind = f.uint(type_field, 1) if type_field is not None else 0
-        # Verified RenderBox AIRC ABI: uint4 union payload, a relative pointer
-        # to a fixed 16-byte struct (no vector length prefix).
-        # Other wire types need their own evidence; do not infer byte packing.
-        if kind != 36 or data_field is None or index > 65535 or index in seen:
+        width = AIRC_CONSTANT_BYTES.get(kind)
+        if width is None or data_field is None or index in seen:
             raise FormatError('Unsupported or duplicate AIRC constant layout')
         seen.add(index)
-        values.append([index, kind, f.span(pointer(data_field), 16).hex()])
+        values.append([index, kind, f.span(pointer(data_field, width), width).hex()])
     return name, alias, sorted(values)
 
 
@@ -159,17 +162,19 @@ def references(data: bytes) -> list[dict]:
                 raise FormatError('MTLB section overlaps header')
             r.span(at, size)
         start, size = sections[0]
-        count, at, end = r.uint(start), start + 4, start + size + 4
-        if not 1 <= count <= 8192 or end > sections[1][0]:
+        function_count, at, end = r.uint(start), start + 4, start + size + 4
+        if not 1 <= function_count <= 8192 or end > sections[1][0]:
             raise FormatError('Invalid MTLB function list')
-        functions = {}
-        for _ in range(count):
+        functions, aliases = {}, []
+        for _ in range(function_count):
             length = r.uint(at)
             if length < 8 or length > end - at:
                 raise FormatError('Invalid function group')
             record = tags(r, at + 4, at + length)
             at += length
             if 'NAME' not in record:
+                if 'ALIS' in record:
+                    aliases.append(record)
                 continue
             name = Reader(record['NAME']).string(0, len(record['NAME']))
             if name in functions or len(record.get('HASH', b'')) != 32:
@@ -195,14 +200,31 @@ def references(data: bytes) -> list[dict]:
             if payload_size != length - 16 or r.span(at + length - 4, 4) != b'ENDT':
                 raise FormatError('Invalid SBUF extent')
             name, alias, values = specialization(r, at + 12, payload_size)
-            if name not in functions or alias not in functions:
+            if name not in functions or (alias is not None and alias not in functions):
                 raise FormatError('SBUF name is absent from function list')
             base_hash = functions[name]['HASH']
-            link = functions[alias].get('SPCI', b'')
+            if alias is None:
+                # MentalHealthUI and ImageIO omit the AIRC alias string. The
+                # second MTLB record names both functions in its ALIS tag.
+                base = functions[name]
+                if (function_count != 2 or len(functions) != 1 or len(aliases) != 1 or count != 1 or
+                        'ALIS' in base or 'SPCI' in base):
+                    raise FormatError('Ambiguous AIRC specialization without an alias string')
+                specialized = aliases[0]
+                alias_tag = Reader(specialized['ALIS'])
+                split = specialized['ALIS'].find(b'\0') + 1
+                alias = alias_tag.string(0, split)
+                if not alias or alias == name or alias_tag.string(split, len(specialized['ALIS']) - split) != name or \
+                        len(specialized.get('HASH', b'')) != 32 or len(base.get('TYPE', b'')) != 1 or specialized.get('TYPE') != base['TYPE']:
+                    raise FormatError('ALIS does not identify the same base function')
+            else:
+                specialized = functions[alias]
+            link = specialized.get('SPCI', b'')
             if len(link) != 41 or link[0] or link[1:33] != base_hash or int.from_bytes(link[33:], 'little') != at - start:
                 raise FormatError('SPCI does not authenticate the specialization source')
             output.append({'member': member_index, 'name': name, 'alias': alias,
-                           'air_sha256': base_hash.hex(), 'constants': values})
+                           'air_sha256': base_hash.hex(), 'constants': values,
+                           'spci': link.hex()})
             at += length
         if at != end:
             raise FormatError('Trailing SLST data')
