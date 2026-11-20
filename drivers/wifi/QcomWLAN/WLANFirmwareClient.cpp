@@ -93,13 +93,17 @@ struct FirmwareClient::State {
             r = call(request);
             if (r == kIOReturnSuccess) {
                 port = request.port; epoch = generation; firmwareReady = msaReady = false;
-                owner->setProperty("WLANQMIServicePort",port,32);
-                return port ? Result::Success : Result::Fault;
+                break;
             }
-            if (r != kIOReturnBusy && r != kIOReturnNotReady) return ioResult(r);
+            if (r != kIOReturnBusy && r != kIOReturnNotReady) break;
             IOSleep(10);
         } while (nowMS() < end);
-        return Result::Timeout;
+        owner->setProperty("WLANModemOpenStatus",uint32_t(r),32);
+        if (r != kIOReturnSuccess)
+            return r == kIOReturnBusy || r == kIOReturnNotReady ? Result::Timeout : ioResult(r);
+        if (!port) return Result::Fault;
+        owner->setProperty("WLANQMIServicePort",port,32);
+        return Result::Success;
     }
     Result close() {
         if (!port) return Result::Success;
@@ -262,8 +266,11 @@ FirmwareClient *FirmwareClient::create(IOService *owner,uint64_t address,uint32_
 Result FirmwareClient::bootstrap(const FirmwareConfiguration &configuration,uint64_t epoch) {
     if (!configuration.valid() || configuration.msaAddress != state->msaAddress ||
         configuration.msaBytes != state->msaBytes) return Result::Invalid;
-    const auto r = state->connect(epoch);
-    return r == Result::Success ? state->firmware.bootstrap(configuration,epoch) : r;
+    state->owner->setProperty("WLANFirmwareStep","discover-service");
+    const auto result = state->connect(epoch);
+    if (result != Result::Success) return result;
+    state->owner->setProperty("WLANFirmwareStep","wlfw-bootstrap");
+    return state->firmware.bootstrap(configuration,epoch);
 }
 Result FirmwareClient::enable() {
     uint8_t payload[1024]; size_t bytes = 0;

@@ -16,10 +16,14 @@ template<class Backend> class Lifecycle {
     uint32_t held = 0;
     uint64_t generation = 0;
     Result last = Result::Success;
-    static constexpr Resource order[6] = {Power, Clock, Interconnect, DMA, Firmware, CopyEngines};
+    // WLFW discovery and MSA bootstrap run over the modem transport. Leave
+    // the host DMA aperture untouched until they succeed.
+    static constexpr Resource startOrder[] = {Power, Clock, Interconnect, Firmware, DMA, CopyEngines};
+    // Keep host mappings until both mission mode and firmware ownership have
+    // been retired, including firmware that failed before enabling the radio.
+    static constexpr Resource stopOrder[] = {CopyEngines, Firmware, DMA, Interconnect, Clock, Power};
     Result unwind() {
-        for (unsigned i = 6; i; --i) {
-            const Resource resource = order[i - 1];
+        for (const auto resource : stopOrder) {
             if (!(held & resource)) continue;
             const Result result = backend.release(resource, generation);
             if (result != Result::Success) {
@@ -46,7 +50,7 @@ public:
         if (state != State::WaitingForResources || held) return Result::Busy;
         if (generation == UINT64_MAX) return last = Result::Fault;
         ++generation; state = State::Starting;
-        for (const Resource resource : order) {
+        for (const auto resource : startOrder) {
             const Result result = backend.acquire(resource, generation);
             if (result != Result::Success) {
                 if (backend.uncertain(resource,generation)) held |= resource;

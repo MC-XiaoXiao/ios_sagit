@@ -21,6 +21,7 @@ constexpr uint32_t BankBase = 0x20000, BankStride = 0x1000, GlobalBankBase = 0x1
 constexpr uint16_t StationStreams[] = {0x1900, 0x1901};
 constexpr uint32_t ValidStream = 1u << 31, FaultStream = 2u << 16;
 constexpr uint32_t StreamType = 3u << 16;
+constexpr uint32_t StreamRoute = StreamType | 0xff;
 constexpr uint32_t BankRegisters[] = {0x10, 0x30, 0x34, 0x38, 0x3c};
 
 WLAN::Result result(Status status) {
@@ -110,7 +111,32 @@ struct WLANMapper::State {
     void write64(uint32_t offset,uint64_t value) { *reinterpret_cast<volatile uint64_t *>(registers + offset) = value; }
     void barrier() { __asm__ volatile("dsb osh" ::: "memory"); }
     void delay(unsigned us) { IODelay(us); }
-    bool writeChecked(uint32_t offset,uint32_t value) { write(offset,value); barrier(); return read(offset) == value; }
+    Status noteFailure(const char *stage,Status status,uint32_t offset = UINT32_MAX,
+                       uint64_t expected = 0,uint64_t observed = 0) {
+        provider->setProperty("WLANMapperFailureStage",stage);
+        provider->setProperty("WLANMapperFailureStatus",uint32_t(status),32);
+        if (offset == UINT32_MAX) {
+            provider->removeProperty("WLANMapperFailureRegister");
+            provider->removeProperty("WLANMapperFailureExpected");
+            provider->removeProperty("WLANMapperFailureObserved");
+        } else {
+            provider->setProperty("WLANMapperFailureRegister",offset,32);
+            provider->setProperty("WLANMapperFailureExpected",expected,64);
+            provider->setProperty("WLANMapperFailureObserved",observed,64);
+        }
+        return status;
+    }
+    Status contextFailure(const char *stage,Status status) {
+        uint64_t failure[4]{};
+        if (context.copyWriteFailure(failure))
+            return noteFailure(stage,status,uint32_t(failure[0]),failure[2] & failure[1],failure[3] & failure[1]);
+        return noteFailure(stage,status);
+    }
+    Status restoreRegister(const char *stage,uint32_t offset,uint32_t value) {
+        write(offset,value); barrier();
+        const auto observed = read(offset);
+        return observed == value ? OK : noteFailure(stage,Failed,offset,value,observed);
+    }
     uint32_t cb() const { return BankBase + bank * BankStride; }
     uint32_t cbar(unsigned index) const { return GlobalBankBase + 4 * index; }
     uint32_t cba2r(unsigned index) const { return GlobalBankBase + 0x800 + 4 * index; }
@@ -201,11 +227,7 @@ struct WLANMapper::State {
         if (read(cb()) || read64(cb() + 0x20) || read64(cb() + 0x28) ||
             read(cbar(bank)) != priorCBAR || read(cba2r(bank)) != priorCBA2R) return Busy;
         status = context.attachPolled(tables.root());
-        if (status != OK) {
-            uint64_t failure[4]{};
-            if (context.copyWriteFailure(failure)) provider->setProperty("WLANMapperWriteFailure",failure,sizeof(failure));
-            return status;
-        }
+        if (status != OK) return contextFailure("attach-context",status);
         status = engine.begin();
         if (status == OK) {
             uint32_t topology[] = {bank,asid,vmid,streams[0].slot,streams[1].slot};
@@ -217,62 +239,86 @@ struct WLANMapper::State {
 
     Status blockOwnedStreams() {
         const auto status = accessible();
-        if (status != OK) return status;
-        for (const auto &stream : streams) {
+        if (status != OK) return noteFailure("access-check",status,0,control,read(0));
+        for (unsigned i = 0; i < sizeof(streams) / sizeof(streams[0]); ++i) {
+            const auto &stream = streams[i];
             const uint32_t offset = 0xc00 + 4 * stream.slot;
-            const auto smr = read(0x800 + 4 * stream.slot);
+            const uint32_t match = 0x800 + 4 * stream.slot;
+            const auto smr = read(match);
             const auto route = read(offset);
-            if (smr != 0 && smr != stream.id && smr != (ValidStream | stream.id)) return Denied;
+            if (smr != 0 && smr != stream.id && smr != (ValidStream | stream.id))
+                return noteFailure("block-stream-match",Denied,match,ValidStream | stream.id,smr);
             if ((route & StreamType) == FaultStream) continue;
-            if (route == UINT32_MAX || (route & StreamType) || (route & 0xff) != bank) return Denied;
-            write(offset,(route & ~StreamType) | FaultStream);
+            if ((route & StreamRoute) != bank)
+                return noteFailure("block-stream-owner",Denied,offset,bank,route);
+            // Restore this group's verified reset route, including the inactive
+            // context selector. A failed write never tries the BYPASS encoding.
+            const auto expected = (route & ~StreamRoute) | (priorS2CR[i] & StreamRoute);
+            write(offset,expected);
             barrier();
             const auto blocked = read(offset);
-            if (blocked == UINT32_MAX || (blocked & StreamType) != FaultStream) return Failed;
+            if ((blocked & StreamRoute) != (expected & StreamRoute))
+                return noteFailure("block-stream-fault",Failed,offset,expected,blocked);
         }
         return isolated();
     }
 
     Status isolateRoot(uint64_t epoch) {
         if (!epoch || (isolatedEpoch && isolatedEpoch != epoch)) return Invalid;
-        if (detachedRoot) return rootDetached();
+        if (detachedRoot) {
+            const auto status = rootDetached();
+            return status == OK ? status : contextFailure("verify-detached-root",status);
+        }
         if (!context.hasHardwareOwnership()) return OK;
         running = false;
         auto status = blockOwnedStreams();
         if (status != OK) return status;
         status = context.detach();
-        if (status != OK) return status;
+        if (status != OK) return contextFailure("detach-context",status);
         status = engine.isolate();
         if (status == OK) { detachedRoot = true; isolatedEpoch = epoch; }
-        return status;
+        return status == OK ? status : contextFailure("retire-mappings",status);
     }
 
     Status retire(uint64_t epoch) {
-        if (engine.count()) return Busy;
+        if (engine.count()) return noteFailure("mapped-buffers-remain",Busy);
         if (restoredStreams == 2) return OK;
         if (!restoreBank) {
             auto status = isolateRoot(epoch);
             if (status != OK) return status;
             status = tables.destroy();
-            if (status != OK) return status;
+            if (status != OK) return contextFailure("destroy-tables",status);
             if (!context.hasHardwareOwnership()) { restoredStreams = 2; return OK; }
             restoreBank = true;
         }
-        if (accessible() != OK || read(cb()) || read64(cb() + 0x20) || read64(cb() + 0x28)) return Failed;
+        if (accessible() != OK || read(cb()) || read64(cb() + 0x20) || read64(cb() + 0x28))
+            return noteFailure("verify-bank-disabled",Failed);
         for (unsigned slot = 0; slot < StreamGroups; ++slot) {
             const auto smr = read(0x800 + 4 * slot), route = read(0xc00 + 4 * slot);
-            if (smr == UINT32_MAX || route == UINT32_MAX) return Failed;
-            if ((smr & ValidStream) && !(route & StreamType) && (route & 0xff) == bank) return Busy;
+            if (smr == UINT32_MAX || route == UINT32_MAX) return noteFailure("read-stream-routes",Failed);
+            if ((smr & ValidStream) && !(route & StreamType) && (route & 0xff) == bank)
+                return noteFailure("restore-bank-owner",Busy,0xc00 + 4 * slot,FaultStream,route);
         }
-        for (unsigned i = 0; i < sizeof(priorBank) / sizeof(priorBank[0]); ++i)
-            if (!writeChecked(cb() + BankRegisters[i],priorBank[i])) return Failed;
-        if (!writeChecked(cbar(bank),priorCBAR) || !writeChecked(cba2r(bank),priorCBA2R)) return Failed;
+        for (unsigned i = 0; i < sizeof(priorBank) / sizeof(priorBank[0]); ++i) {
+            const auto status = restoreRegister("restore-bank",cb() + BankRegisters[i],priorBank[i]);
+            if (status != OK) return status;
+        }
+        auto status = restoreRegister("restore-cbar",cbar(bank),priorCBAR);
+        if (status != OK) return status;
+        status = restoreRegister("restore-cba2r",cba2r(bank),priorCBA2R);
+        if (status != OK) return status;
         for (; restoredStreams < 2; ++restoredStreams) {
             const auto &stream = streams[restoredStreams];
             const auto match = 0x800 + 4 * stream.slot, route = 0xc00 + 4 * stream.slot;
             const auto smr = read(match), s2cr = read(route);
-            if ((smr && smr != (ValidStream | stream.id)) || (s2cr & StreamType) != FaultStream) return Denied;
-            if (!writeChecked(match,0) || !writeChecked(route,priorS2CR[restoredStreams])) return Failed;
+            if (smr && smr != (ValidStream | stream.id))
+                return noteFailure("restore-stream-match",Denied,match,ValidStream | stream.id,smr);
+            if ((s2cr & StreamType) != FaultStream)
+                return noteFailure("restore-stream-route",Denied,route,FaultStream,s2cr);
+            status = restoreRegister("restore-stream-match",match,0);
+            if (status != OK) return status;
+            status = restoreRegister("restore-stream-route",route,priorS2CR[restoredStreams]);
+            if (status != OK) return status;
         }
         return OK;
     }

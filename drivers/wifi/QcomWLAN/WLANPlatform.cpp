@@ -14,6 +14,9 @@ using WLAN::Result;
 constexpr uint64_t SagitMSAAddress = 0x95715000;
 constexpr uint32_t ReferenceClock = 0x3002;
 constexpr uint32_t SNOC = 0x2001, BIMC = 0x2002;
+constexpr const char *MapperProperties[] = {"WLANMapperStatus", "WLANMapperFailureStage",
+    "WLANMapperFailureStatus", "WLANMapperFailureRegister", "WLANMapperFailureExpected",
+    "WLANMapperFailureObserved"};
 struct Rail { uint32_t id, microvolts; };
 // Mi 6 board supplies in msm8998-xiaomi-sagit.dts, at the minimum of each
 // range accepted by the PM8998 RPM catalogue. BT has an independent vote.
@@ -136,6 +139,7 @@ Result WLANPlatformBackend::isolate(void *context,uint64_t epoch) {
     if (!state.mapper || !epoch) return Result::NotReady;
     if (state.isolatedEpoch == epoch) return Result::Success;
     const auto result = state.mapper->isolate(epoch);
+    if (result != Result::Success) state.publishMapperState();
     if (result == Result::Success) state.isolatedEpoch = epoch;
     return result;
 }
@@ -144,9 +148,30 @@ bool WLANPlatformBackend::accessible(void *context) {
     return static_cast<WLANPlatformBackend *>(context)->access;
 }
 
+void WLANPlatformBackend::publishMapperState() {
+    for (const auto *key : MapperProperties) {
+        if (auto *value = provider->copyProperty(key)) {
+            owner->setProperty(key,value);
+            value->release();
+        } else owner->removeProperty(key);
+    }
+}
+
 Result WLANPlatformBackend::acquire(WLAN::Resource resource,uint64_t epoch) {
+    if (resource == WLAN::Power) {
+        owner->removeProperty("WLANReleaseStage");
+        owner->removeProperty("WLANReleaseResult");
+        owner->removeProperty("WLANReleaseStep");
+    }
+    owner->setProperty("WLANStartStage",uint32_t(resource),32);
+    owner->removeProperty("WLANStartResult");
+    const auto result = acquireResource(resource,epoch);
+    owner->setProperty("WLANStartResult",uint32_t(result),32);
+    return result;
+}
+
+Result WLANPlatformBackend::acquireResource(WLAN::Resource resource,uint64_t epoch) {
     using namespace WLAN;
-    if (owner) owner->setProperty("WLANStartStage",uint32_t(resource),32);
     switch (resource) {
     case Power:
         if (!configuration.valid() || !provider || provider->getDeviceMemoryCount() != 2) return Result::NotReady;
@@ -154,12 +179,18 @@ Result WLANPlatformBackend::acquire(WLAN::Resource resource,uint64_t epoch) {
     case Clock: return setReferenceClock(true);
     case Interconnect: return verifyInterconnect();
     case DMA: {
+        for (const auto *key : MapperProperties) provider->removeProperty(key);
         const auto result = WLANMapper::create(provider,mapper);
+        publishMapperState();
         if (result != Result::Success) return result;
         dma = DeviceDMA::create(mapper,isolate,this);
         return dma ? dma->prepare() : Result::NotReady;
     }
     case Firmware: {
+        owner->removeProperty("WLANLastQMIRequest");
+        owner->removeProperty("WLANLastQMIError");
+        owner->removeProperty("WLANModemOpenStatus");
+        owner->setProperty("WLANFirmwareStep","create-client");
         firmware = FirmwareClient::create(owner,configuration.msaAddress,configuration.msaBytes);
         if (!firmware) return Result::NotReady;
         return firmware->bootstrap(configuration,epoch);
@@ -183,10 +214,20 @@ Result WLANPlatformBackend::acquire(WLAN::Resource resource,uint64_t epoch) {
 }
 
 Result WLANPlatformBackend::release(WLAN::Resource resource,uint64_t epoch) {
+    owner->setProperty("WLANReleaseStage",uint32_t(resource),32);
+    owner->removeProperty("WLANReleaseResult");
+    owner->removeProperty("WLANReleaseStep");
+    const auto result = releaseResource(resource,epoch);
+    owner->setProperty("WLANReleaseResult",uint32_t(result),32);
+    return result;
+}
+
+Result WLANPlatformBackend::releaseResource(WLAN::Resource resource,uint64_t epoch) {
     using namespace WLAN;
     switch (resource) {
     case CopyEngines:
         if (firmwareEnableAttempted) {
+            owner->setProperty("WLANReleaseStep","mission-mode-off");
             const auto disabled = firmware->disable();
             if (disabled != Result::Success) {
                 // Faulting the two stream IDs only inhibits further host DMA.
@@ -197,13 +238,16 @@ Result WLANPlatformBackend::release(WLAN::Resource resource,uint64_t epoch) {
             firmwareEnableAttempted = false;
         }
         if (radio && radioStarted) {
+            owner->setProperty("WLANReleaseStep","mapper-isolate");
             const auto isolated = isolate(this,epoch);
             if (isolated != Result::Success) return isolated;
+            owner->setProperty("WLANReleaseStep","radio-stop");
             const auto stopped = radio->stop(epoch);
             if (stopped != Result::Success) return stopped;
             radioStarted = false;
         }
         if (radio) {
+            owner->setProperty("WLANReleaseStep","radio-destroy");
             const auto result = radio->destroy();
             if (result != Result::Success) return result;
             radio = nullptr;
@@ -214,6 +258,7 @@ Result WLANPlatformBackend::release(WLAN::Resource resource,uint64_t epoch) {
         return Result::Success;
     case Firmware:
         if (firmware) {
+            owner->setProperty("WLANReleaseStep","firmware-destroy");
             const auto result = firmware->destroy();
             if (result != Result::Success) return result;
             firmware = nullptr;
@@ -221,16 +266,20 @@ Result WLANPlatformBackend::release(WLAN::Resource resource,uint64_t epoch) {
         return Result::Success;
     case DMA:
         if (mapper) {
+            owner->setProperty("WLANReleaseStep","mapper-isolate");
             const auto result = isolate(this,epoch);
             if (result != Result::Success) return result;
         }
         if (dma) {
+            owner->setProperty("WLANReleaseStep","dma-destroy");
             const auto result = dma->destroy();
             if (result != Result::Success) return result;
             dma = nullptr;
         }
         if (mapper) {
+            owner->setProperty("WLANReleaseStep","mapper-retire");
             const auto result = mapper->shutdown(epoch);
+            if (result != Result::Success) publishMapperState();
             if (result != Result::Success) return result;
             OSSafeReleaseNULL(mapper);
         }

@@ -60,9 +60,16 @@ bool diagnostics(const char *name, const char *const (&properties)[Count]) {
 
 bool diagnostics() {
     const char *const wlan[] = {"WLANState", "WLANTransportReady", "WLANNativeInterfaceReady",
-        "WLANMissingRequirements", "WLANStartStage", "WLANLastResult", "WLANLastQMIRequest", "WLANLastQMIError"};
-    const char *const baseband[] = {"BasebandBootStep", "BasebandBootResult", "BasebandRuntimeResult",
-        "BasebandFailedClockOperation", "BasebandFailedClockID", "BasebandFailedClockStatus", "BasebandPDMapperReady"};
+        "WLANMissingRequirements", "WLANResourceMask", "WLANGeneration", "WLANQuarantined", "WLANLastResult",
+        "WLANStartStage", "WLANStartResult", "WLANReleaseStage", "WLANReleaseResult", "WLANReleaseStep",
+        "WLANFirmwareStep", "WLANModemOpenStatus", "WLANQMIServicePort", "WLANLastQMIRequest", "WLANLastQMIError",
+        "WLANMapperStatus", "WLANMapperFailureStage", "WLANMapperFailureStatus",
+        "WLANMapperFailureRegister", "WLANMapperFailureExpected", "WLANMapperFailureObserved"};
+    const char *const baseband[] = {"BasebandState", "BasebandHardwareReady", "BasebandBootStep",
+        "BasebandBootResult", "BasebandRuntimeResult", "BasebandMissingRequirements",
+        "BasebandFailedClockOperation", "BasebandFailedClockID", "BasebandFailedClockStatus",
+        "BasebandFailedAXIPort", "BasebandNativeQuarantined", "BasebandResourcesQuarantined",
+        "BasebandPDMapperReady"};
     const char *const interface[] = {"IOInterfaceName", "BSD Name", "IO80211InterfaceRole", "IOInterfaceFlags"};
     const bool haveWLAN = diagnostics("QcomWLAN", wlan);
     const bool haveBaseband = diagnostics("QcomBaseband", baseband);
