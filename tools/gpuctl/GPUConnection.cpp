@@ -190,6 +190,13 @@ kern_return_t NativeConnection::retiredTiming(const Native::QueueData &queue,uin
     if(!result && (value.version!=Native::Timing::Version || value.bytes!=sizeof(value) || value.token!=token))return Error;
     if(!result)out=value;return result;
 }
+kern_return_t NativeConnection::retiredIndirect(const Native::QueueData &queue,uint64_t token,bool &invalidGrid) {
+    const uint64_t input[]={queue.id,queue.uniqueID,token};GPU::IndirectDispatch::RetiredResult value;
+    auto status=call(IndirectDispatch::ResultSelector,input,3,nullptr,0,&value,sizeof(value));
+    if(!status && (value.token!=token || value.invalidGrid>1 || value.reserved))return Error;
+    if(!status)invalidGrid=value.invalidGrid==1;
+    return status;
+}
 kern_return_t NativeConnection::uniformBufferStatistics(UniformBuffers::Statistics &out) {
     UniformBuffers::Statistics value;
     auto status=query(UniformBuffers::StatisticsSelector,&value,sizeof(value));
@@ -340,7 +347,7 @@ kern_return_t NativeConnection::writeShaderCommand(const Native::ShmemData &shme
     const void *payload, size_t bytes, const uint32_t *responsibleTasks, uint32_t taskCount)
 {
     if (!port) return NotOpen;
-    size_t expected = opcode == ShaderDispatch ? sizeof(Shader::Dispatch) : opcode == ShaderDraw ? sizeof(Shader::Draw) : 0;
+    size_t expected = Native::shaderPayloadBytes(opcode,Native::CommandVersion);
     const auto commands=Native::commandOffset(taskCount);const size_t offset=commands+sizeof(Command);
     if (!commands || (taskCount && !responsibleTasks) || !payload || !expected || bytes != expected || !shmem.address || shmem.bytes < offset + bytes) return BadArgument;
     Native::CommandHeader header{Native::CommandMagic, Native::CommandVersion, 1, taskCount};
@@ -366,7 +373,7 @@ kern_return_t NativeConnection::writeShaderBatch(const Native::ShmemData &shmem,
     if(!storage.data)return kIOReturnNoMemory;
     auto *commands=storage.data;size_t cursor=offset+count*sizeof(Command);
     for(uint32_t i=0;i<count;++i) {
-        const size_t expected=opcodes[i]==ShaderDraw?sizeof(Shader::Draw):opcodes[i]==ShaderDispatch?sizeof(Shader::Dispatch):0;
+        const size_t expected=Native::shaderPayloadBytes(opcodes[i],version);
         if(!expected || sizes[i]!=expected || !payloads[i] || cursor>shmem.bytes || expected>shmem.bytes-cursor)return BadArgument;
         if(pass && (opcodes[i]!=ShaderDraw || !RenderPass::drawMatches(*pass,*static_cast<const Shader::Draw *>(payloads[i]))))return BadArgument;
         commands[i]={opcodes[i],0,0,cursor,uint32_t(expected),0};cursor+=expected;

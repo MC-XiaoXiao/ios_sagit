@@ -50,6 +50,10 @@
         "PlaneCopyBody.inc": "PlaneCopyBody.inc",
         "GPUPlaneOffset.inc": "../../include/GPUPlaneOffset.inc"
       }
+    },
+    {
+      "path": "IndirectDispatch.metal",
+      "includes": {"IndirectDispatchPrepare.inc": "IndirectDispatchPrepare.inc"}
     }
   ],
   "gpu": 540,

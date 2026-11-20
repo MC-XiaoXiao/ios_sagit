@@ -18,6 +18,7 @@
 #include <GPUArchiveBuild.h>
 #include "GPUConnection.h"
 #include <GPUShaderProtocol.h>
+#include <GPUIndirectDispatch.h>
 #include <GPUSurfaceProtocol.h>
 #include <GPUBlit.h>
 #include <GPUPlaneTransfer.h>
@@ -285,7 +286,7 @@ __attribute__((visibility("default")))
     NSLock *_inlinePoolLock;
     BOOL _inlinePoolStopped;
     uint32_t _inlinePressureLevel;
-    BOOL _nativePurgeableStorage,_purgeableStorageAvailable,_visibilityQueries;
+    BOOL _nativePurgeableStorage,_purgeableStorageAvailable,_visibilityQueries,_indirectDispatch;
     dispatch_queue_t _memoryPressureQueue;
     dispatch_source_t _memoryPressureSource;
     uint64_t _memoryPressureSerial; // pressure queue only; invalidates pending continuations
@@ -598,6 +599,8 @@ public:
     GPU::Native::CompletionWindow _completions;
     MetalExecutionTiming::Interval *_timingOwners[GPU::MaxJobs];
     uint64_t _timingTokens[GPU::MaxJobs];
+    __weak QcomMTLCommandBuffer *_indirectOwners[GPU::MaxJobs];
+    uint64_t _indirectTokens[GPU::MaxJobs];
     mach_timebase_info_data_t _gpuTimebase;
     BOOL _timingUnsupported;
     uint64_t _nativeProgress;
@@ -639,6 +642,7 @@ public:
 - (void)notificationReady;
 - (void)failNative:(kern_return_t)status;
 - (void)recordTimingToken:(uint64_t)token;
+- (BOOL)recordIndirectToken:(uint64_t)token;
 - (void)retireTimingTokensEntered:(uint64_t)entered locked:(uint64_t)locked;
 - (kern_return_t)admitNative;
 - (kern_return_t)deferNativeForBuffer:(QcomMTLCommandBuffer *)buffer;
@@ -689,6 +693,7 @@ public:
 - (void)retainInternalResource:(id)resource;
 - (QcomMTLBuffer *)newInlineSnapshot:(const void *)bytes length:(NSUInteger)length;
 - (void)fail:(NSError *)error;
+- (void)failIndirectGrid;
 - (void)record:(QcomMTLOperation *)operation;
 - (BOOL)run;
 - (BOOL)completeRetirement;
@@ -1813,6 +1818,7 @@ QcomMTLLibrary *compileLibrary(QcomMTLDevice *device, NSData *data, BOOL msl, NS
     _localEventDependencies=caps.flags&GPU::MetalCapabilities::LocalEventDependencies;
     _purgeableStorageAvailable=caps.flags&GPU::MetalCapabilities::PurgeableStorage;
     _visibilityQueries=caps.flags&GPU::MetalCapabilities::VisibilityQueries;
+    _indirectDispatch=caps.flags&GPU::MetalCapabilities::IndirectDispatch;
     _metalDiagnosticsEnabled=caps.flags&GPU::MetalCapabilities::Diagnostics;
     // A540 sysmem draws are slower than the vector compute clear. Keep the
     // draw path available to the diagnostic comparison only.
@@ -4392,6 +4398,7 @@ static bool makeBlitDispatch(const GPU::Blit::ComputePlan &plan,GPU::Shader::Dis
     for(unsigned i=0;i<GPU::MaxJobs;++i)if(auto *interval=_timingOwners[i]) {
         _timingOwners[i]=nullptr;_timingTokens[i]=0;interval->invalidate();interval->release();
     }
+    for(unsigned i=0;i<GPU::MaxJobs;++i){_indirectOwners[i]=nil;_indirectTokens[i]=0;}
     auto count=_completions.abort();
     if(count<=_owner->_nativeJobs)_owner->_nativeJobs-=count;
     else _owner->_nativeJobs=0;
@@ -4431,6 +4438,14 @@ static bool makeBlitDispatch(const GPU::Blit::ComputePlan &plan,GPU::Shader::Dis
     }
     interval->invalidate(); // Profiling capacity never fails or retires GPU work.
 }
+- (BOOL)recordIndirectToken:(uint64_t)token {
+    auto *buffer=_executing;
+    if(!buffer)return NO;
+    for(unsigned i=0;i<GPU::MaxJobs;++i)if(!_indirectTokens[i]) {
+        _indirectTokens[i]=token;_indirectOwners[i]=buffer;return YES;
+    }
+    return NO;
+}
 - (void)retireTimingTokensEntered:(uint64_t)entered locked:(uint64_t)locked {
     for(unsigned i=0;i<GPU::MaxJobs;++i) {
         auto *interval=_timingOwners[i];if(!interval || _timingTokens[i]>_completions.retired())continue;
@@ -4462,6 +4477,14 @@ static bool makeBlitDispatch(const GPU::Blit::ComputePlan &plan,GPU::Shader::Dis
         if(retired>_owner->_nativeJobs)status=kIOReturnIOError;
         else _owner->_nativeJobs-=retired;
         _retiredToken=_completions.retired();
+        // Match semantic GPU validation results to their command buffer.
+        // A rejected grid still has a physically successful Family end token.
+        for(unsigned i=0;!status && i<GPU::MaxJobs;++i)if(_indirectTokens[i] && _indirectTokens[i]<=_retiredToken) {
+            bool invalid=false;
+            status=_owner->_connection.retiredIndirect(_queue,_indirectTokens[i],invalid);
+            if(!status && invalid)[_indirectOwners[i] failIndirectGrid];
+            _indirectOwners[i]=nil;_indirectTokens[i]=0;
+        }
         if(!status)[self retireTimingTokensEntered:entered locked:locked];
         for(NSUInteger i=_fenceUpdates.count;i;--i)
             if([_fenceUpdates[i-1] retireThrough:_retiredToken])[_fenceUpdates removeObjectAtIndex:i-1];
@@ -4696,6 +4719,7 @@ static bool makeBlitDispatch(const GPU::Blit::ComputePlan &plan,GPU::Shader::Dis
     status=connection.submit(uint32_t(_queue.id),_shmem.id,_token,endToken);
     if(uint32_t(status)==GPU::Native::AdmissionDeferredStatus)return status;
     if(!status && !_completions.admit(_token,endToken))status=kIOReturnIOError;
+    if(!status && opcode==GPU::ShaderDispatchIndirect && ![self recordIndirectToken:endToken])status=kIOReturnIOError;
     if(!status)[self recordTimingToken:endToken];
     _token+=2;
     if(status){[self failNative:status];[self armRetirement];return status;}
@@ -4718,8 +4742,10 @@ static bool makeBlitDispatch(const GPU::Blit::ComputePlan &plan,GPU::Shader::Dis
     auto *opcodes=static_cast<uint32_t *>(opcodeData.mutableBytes);
     auto *payloads=static_cast<const void **>(payloadData.mutableBytes);
     auto *sizes=static_cast<size_t *>(sizeData.mutableBytes);
+    bool indirect=false;
     for(NSUInteger i=0;i<operations.count;++i) {
         auto operation=operations[i];opcodes[i]=operation.shaderOpcode;payloads[i]=operation.shaderPayload.bytes;sizes[i]=operation.shaderPayload.length;
+        indirect|=opcodes[i]==GPU::ShaderDispatchIndirect;
         if(!_owner->_pipelinedAdmission && opcodes[i]==GPU::ShaderDraw && sizes[i]==sizeof(GPU::Shader::Draw) &&
             static_cast<const GPU::Shader::Draw *>(payloads[i])->indexSize && _owner->_nativeJobs)return kIOReturnNotReady;
     }
@@ -4732,6 +4758,7 @@ static bool makeBlitDispatch(const GPU::Blit::ComputePlan &plan,GPU::Shader::Dis
     if(!status && pass)__atomic_add_fetch(&_owner->_gmemPasses,1,__ATOMIC_RELAXED);
     if(uint32_t(status)==GPU::Native::AdmissionDeferredStatus)return status;
     if(!status && !_completions.admit(_token,endToken))status=kIOReturnIOError;
+    if(!status && indirect && ![self recordIndirectToken:endToken])status=kIOReturnIOError;
     if(!status)[self recordTimingToken:endToken];
     _token+=2;
     if(status){[self failNative:status];[self armRetirement];return status;}
@@ -4804,6 +4831,11 @@ static bool makeBlitDispatch(const GPU::Blit::ComputePlan &plan,GPU::Shader::Dis
     [_condition lock]; if (!_error && _status < MTLCommandBufferStatusCommitted) _error = error; [_condition unlock];
     [_queue->_owner reportMetalFailure:GPU::Diagnostics::Encoder error:error];
 }
+- (void)failIndirectGrid {
+    [_condition lock];
+    if(!_error)_error=failure(@"Indirect workgroup counts exceed the A540 dispatch limits",MTLCommandBufferErrorInvalidResource);
+    [_condition unlock];
+}
 - (void)retainInternalResource:(id)resource {
     if(!resource)return;[_condition lock];
     if(_status<MTLCommandBufferStatusCommitted)[_ownedResources addObject:resource];
@@ -4875,7 +4907,8 @@ static bool makeBlitDispatch(const GPU::Blit::ComputePlan &plan,GPU::Shader::Dis
                 const auto &draw=*static_cast<const GPU::Shader::Draw *>(operation.shaderPayload.bytes);
                 for(unsigned i=0;i<QGPU_COLOR_TARGET_COUNT;++i)writes|=GPU::Shader::colorTarget(draw,i).resource==id;
                 writes|=draw.depth.resource==id || draw.stencil.resource==id;
-            } else if(operation.shaderOpcode==GPU::ShaderDispatch && operation.shaderPayload.length==sizeof(GPU::Shader::Dispatch) &&
+            } else if(GPU::Native::computeOpcode(operation.shaderOpcode) &&
+                      operation.shaderPayload.length==GPU::Native::shaderPayloadBytes(operation.shaderOpcode,GPU::Native::CommandVersion) &&
                       (texture.usage&MTLTextureUsageShaderWrite)) {
                 const auto &dispatch=*static_cast<const GPU::Shader::Dispatch *>(operation.shaderPayload.bytes);
                 for(const auto &image:dispatch.images)writes|=image.resource==id;
@@ -5303,7 +5336,9 @@ static bool makeBlitDispatch(const GPU::Blit::ComputePlan &plan,GPU::Shader::Dis
                     const bool planned=plan.append(operation.shaderOpcode,operation.shaderPayload.bytes,operation.shaderPayload.length);
                     auto batchableShader=[](QcomMTLOperation *op)->bool {
                         if(op.shaderOpcode==GPU::ShaderDraw)return op.shaderPayload.length==sizeof(GPU::Shader::Draw);
-                        if(op.shaderOpcode!=GPU::ShaderDispatch || op.shaderPayload.length!=sizeof(GPU::Shader::Dispatch))return false;
+                        if(!GPU::Native::computeOpcode(op.shaderOpcode) ||
+                           op.shaderPayload.length!=GPU::Native::shaderPayloadBytes(op.shaderOpcode,GPU::Native::CommandVersion))return false;
+                        if(op.shaderOpcode==GPU::ShaderDispatchIndirect)return true;
                         const auto &d=*static_cast<const GPU::Shader::Dispatch *>(op.shaderPayload.bytes);
                         const auto *p=GPUPrograms::lookup(d.program);
                         // These builtins freeze layout parameters on the CPU.
@@ -5708,6 +5743,23 @@ void resourceBarrier(QcomMTLCommandBuffer *buffer,const id<MTLResource> resource
     [self encodeDispatch:groups local:local grid:MTLSizeMake(0,0,0)];
 }
 - (void)encodeDispatch:(MTLSize)groups local:(MTLSize)local grid:(MTLSize)grid {
+    [self encodeDispatch:groups local:local grid:grid indirectBuffer:nil indirectOffset:0];
+}
+- (void)dispatchThreadgroupsWithIndirectBuffer:(id<MTLBuffer>)indirectBuffer
+    indirectBufferOffset:(NSUInteger)offset threadsPerThreadgroup:(MTLSize)local {
+    checkEncoder(_ended);
+    if(!_buffer->_queue->_owner->_indirectDispatch || _tileDimensions) {
+        [_buffer fail:failure(@"Indirect compute dispatch is unavailable")];return;
+    }
+    auto *arguments=[indirectBuffer isKindOfClass:[QcomMTLBuffer class]]?(QcomMTLBuffer *)indirectBuffer:nil;
+    if(!arguments || arguments.device!=self.device ||
+       !GPU::IndirectDispatch::argumentRange(arguments.length,arguments->_nativeOffset,offset)) {
+        [_buffer fail:failure(@"Invalid indirect dispatch arguments",MTLCommandBufferErrorInvalidResource)];return;
+    }
+    [self encodeDispatch:MTLSizeMake(1,1,1) local:local grid:MTLSizeMake(0,0,0) indirectBuffer:arguments indirectOffset:offset];
+}
+- (void)encodeDispatch:(MTLSize)groups local:(MTLSize)local grid:(MTLSize)grid
+    indirectBuffer:(QcomMTLBuffer *)arguments indirectOffset:(NSUInteger)argumentOffset {
     checkEncoder(_ended);
     __attribute__((objc_precise_lifetime)) NSArray *live=[self copyLiveBindings];
     if(!live){[_buffer fail:failure(@"An unretained compute binding expired",MTLCommandBufferErrorInvalidResource)];return;}
@@ -5723,13 +5775,18 @@ void resourceBarrier(QcomMTLCommandBuffer *buffer,const id<MTLResource> resource
         [_buffer fail:failure(@"Visible function table belongs to a different pipeline")];return;
     }
     const auto *program = _pipeline.get()->_function->_program;
-    GPU::Shader::Dispatch dispatch{}; dispatch.registry = GPUPrograms::Registry;
+    GPU::Shader::DispatchIndirect indirect{};
+    auto &dispatch=indirect.dispatch;dispatch.registry = GPUPrograms::Registry;
     dispatch.version = GPU::Shader::Version; dispatch.program = program->id;dispatch.tileDimensions=_tileDimensions;
     dispatch.groups[0]=(uint32_t)groups.width;dispatch.groups[1]=(uint32_t)groups.height;dispatch.groups[2]=(uint32_t)groups.depth;
     dispatch.local[0]=(uint32_t)local.width;dispatch.local[1]=(uint32_t)local.height;dispatch.local[2]=(uint32_t)local.depth;
     dispatch.grid[0]=(uint32_t)grid.width;dispatch.grid[1]=(uint32_t)grid.height;dispatch.grid[2]=(uint32_t)grid.depth;
     for (unsigned i=0;i<GPU::Shader::MaxBindings;++i) if (program->threadgroupMask&(1u<<i)) dispatch.threadgroupLengths[i]=_threadgroupLengths[i];
     NSMutableArray *retained = [NSMutableArray arrayWithObject:_pipeline.get()];
+    if(arguments) {
+        indirect.arguments={arguments->_resource.id,uint32_t(arguments->_nativeOffset+argumentOffset),GPU::IndirectDispatch::ArgumentBytes,0};
+        [retained addObject:arguments];
+    }
     for(unsigned i=0;i<QGPU_COMPUTE_IMAGE_COUNT;++i) if((program->imageMask|program->sampleMask|program->queryMask)&(1u<<i)) {
         if(_tileImageMask&(1u<<i)) {
             if(!_tileTargets[i].get()){[_buffer fail:failure(@"Expired tile attachment")];return;}
@@ -5808,8 +5865,10 @@ void resourceBarrier(QcomMTLCommandBuffer *buffer,const id<MTLResource> resource
     }
     for(unsigned g=0;staging && g<staging->count;++g)
         if(!recordColorStaging(_buffer,staging->groups[g],groupOwners[g],stagingBuffers[g],NO))return;
-    QcomMTLOperation *operation = [QcomMTLOperation new]; operation.shaderOpcode = GPU::ShaderDispatch;
-    operation.shaderPayload = [NSData dataWithBytes:&dispatch length:sizeof(dispatch)]; operation.resources = retained;
+    QcomMTLOperation *operation = [QcomMTLOperation new];
+    operation.shaderOpcode=arguments?GPU::ShaderDispatchIndirect:GPU::ShaderDispatch;
+    operation.shaderPayload=arguments?[NSData dataWithBytes:&indirect length:sizeof(indirect)]:[NSData dataWithBytes:&dispatch length:sizeof(dispatch)];
+    operation.resources=retained;
     [_buffer record:operation];
     for(unsigned g=0;staging && g<staging->count;++g)if(staging->groups[g].write)
         if(!recordColorStaging(_buffer,staging->groups[g],groupOwners[g],stagingBuffers[g],YES))return;

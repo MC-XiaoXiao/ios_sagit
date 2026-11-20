@@ -58,6 +58,16 @@ static bool nativeCPUParameterBinding(const GPU::Shader::Program *program,unsign
     slot=copy?2:1;bytes=words?16:32;return true;
 }
 
+static const GPU::Shader::Program *nativeIndirectPreparation() {
+    for(const auto &program:GPUPrograms::Programs)if(!strcmp(program.name,"prepare_indirect_dispatch")) {
+        if(program.stage==GPU::Shader::Compute && program.bufferMask==7 && program.writeMask==2 &&
+            (program.flags&QGPU_VARIABLE_LOCAL_SIZE) && !program.privateBytes && !program.sharedBytes &&
+            !(program.imageMask|program.sampleMask|program.queryMask) && GPU::Shader::validInterface(program))return &program;
+        break;
+    }
+    return nullptr;
+}
+
 class QcomGPUTask : public IOGPUTask {
     OSDeclareDefaultStructors(QcomGPUTask);
 };
@@ -686,7 +696,8 @@ public:
              selector==GPU::Diagnostics::MetalConfigurationSelector || selector==GPU::MetalTiming::ReportSelector || selector==GPU::MetalTiming::CopySelector ||
              selector==GPU::MetalCapabilities::Selector || selector==GPU::Native::Dependencies::StatisticsSelector ||
              selector==GPU::UniformBuffers::PolicySelector || selector==GPU::UniformBuffers::StatisticsSelector ||
-             selector==GPU::Native::Timing::Selector || selector==GPU::MemoryPressure::Selector || selector==GPU::Purgeable::Selector || selector==GPU::Purgeable::PolicySelector) &&
+             selector==GPU::Native::Timing::Selector || selector==GPU::IndirectDispatch::ResultSelector ||
+             selector==GPU::MemoryPressure::Selector || selector==GPU::Purgeable::Selector || selector==GPU::Purgeable::PolicySelector) &&
             (!device() || !QcomGPU::nativeShaderTask(device()->owningTask())))
             return kIOReturnNotPrivileged;
         if (selector < 6) ob = sizes[selector];
@@ -712,6 +723,7 @@ public:
             case GPU::Purgeable::Selector: ib=sizeof(GPU::Purgeable::Request);ob=sizeof(GPU::Purgeable::Snapshot);break;
             case GPU::MemoryPressure::Selector: ib=sizeof(GPU::MemoryPressure::Request);ob=sizeof(GPU::MemoryPressure::Snapshot);break;
             case GPU::Native::Timing::Selector: ni=3;ob=sizeof(GPU::Native::Timing::Sample);break;
+            case GPU::IndirectDispatch::ResultSelector: ni=3;ob=sizeof(GPU::IndirectDispatch::RetiredResult);break;
             case GPU::UniformBuffers::PolicySelector: ni=2;break;
             case GPU::UniformBuffers::StatisticsSelector: ob=sizeof(GPU::UniformBuffers::Statistics);break;
             default: return kIOReturnUnsupported;
@@ -817,14 +829,18 @@ public:
             return fGPU->nativeMemoryPressure(this,*static_cast<const GPU::MemoryPressure::Request *>(a->structureInput),
                 *static_cast<GPU::MemoryPressure::Snapshot *>(a->structureOutput));
         }
-        if(selector==GPU::Native::Timing::Selector) {
+        if(selector==GPU::Native::Timing::Selector || selector==GPU::IndirectDispatch::ResultSelector) {
             const auto id=a->scalarInput[0],token=a->scalarInput[2];bool owned=false;
             for(auto queue:fQueues)owned|=queue && queue==id;
             if(!owned || id>UINT32_MAX || !token)return kIOReturnBadArgument;
             auto *object=device()->copyCommandQueue(UInt32(id));auto *queue=OSDynamicCast(QcomGPUCommandQueue,object);
-            auto &out=*static_cast<GPU::Native::Timing::Sample *>(a->structureOutput);
             const GPU::Native::Dependencies::Reference reference{id,a->scalarInput[1],token};
-            const bool found=queue && queue->matchesIdentity(device(),reference) && queue->copyTiming(token,out);
+            bool found=queue && queue->matchesIdentity(device(),reference);
+            if(found) {
+                if(selector==GPU::Native::Timing::Selector)
+                    found=queue->copyTiming(token,*static_cast<GPU::Native::Timing::Sample *>(a->structureOutput));
+                else found=queue->copyIndirectResult(token,*static_cast<GPU::IndirectDispatch::RetiredResult *>(a->structureOutput));
+            }
             if(object)object->release();return found?kIOReturnSuccess:kIOReturnNotFound;
         }
         if(selector==GPU::UniformBuffers::StatisticsSelector) {
@@ -867,6 +883,7 @@ public:
             flag("IOGPUNativeImmutableBlitParameters",GPU::MetalCapabilities::ImmutableBlit);
             if(fGPU->nativePurgeableStorage())caps.flags|=GPU::MetalCapabilities::PurgeableStorage;
             if(fGPU->nativeVisibilityQueries())caps.flags|=GPU::MetalCapabilities::VisibilityQueries;
+            if(nativeIndirectPreparation())caps.flags|=GPU::MetalCapabilities::IndirectDispatch;
             caps.flags|=GPU::MetalCapabilities::GMEM|GPU::MetalCapabilities::TiledMemoryless|GPU::MetalCapabilities::ASTCLDR;
             const struct Feature {const char *key;uint32_t bit;} features[]={
                 {"IOGPUNativeMixedShaderBatchVersion",GPU::MetalCapabilities::MixedBatch},
@@ -1121,12 +1138,14 @@ public:
                             }
                         }
                     } else if(pass)planValid=false;
-                    else if(commands[i].opcode==GPU::ShaderDispatch) {
+                    else if(GPU::Native::computeOpcode(commands[i].opcode)) {
                         const auto *dispatch=static_cast<const GPU::Shader::Dispatch *>(copy->getBytesNoCopy(commands[i].offset,sizeof(GPU::Shader::Dispatch)));
                         const auto *program=GPUPrograms::lookup(dispatch->program);unsigned slot=0,bytes=0;
                         const auto *privateProgram=dispatch->program<GPU::JIT::FirstID?program:lookupProgram(dispatch->program);
                         if(!nativePrivateMemory(privateProgram,privateRequest) || !nativeUniformStages(privateProgram,uniformStages))planValid=false;
-                        if(pipelined && nativeCPUParameterBinding(program,slot,bytes)) {
+                        if(commands[i].opcode==GPU::ShaderDispatchIndirect) {
+                            if(nativeCPUParameterBinding(program,slot,bytes))planValid=false;
+                        } else if(pipelined && nativeCPUParameterBinding(program,slot,bytes)) {
                             const auto &parameters=dispatch->buffers[slot];
                             if(parameters.bytes<bytes || !cpuRead(parameters.resource,parameters.offset,bytes))planValid=false;
                         }
@@ -1826,7 +1845,7 @@ IOReturn QcomGPU::submitNative(QcomGPUCommandQueue *queue, IOGPUDevice *device,
                 sizeof(GPU::Shader::Dispatch),sizeof(GPU::Shader::Draw),end,header.version);
         } else if(valid) for(UInt32 i=0;i<header.count;++i) {
             const auto &c=commands[i];
-            if(c.opcode!=GPU::ShaderDispatch && c.opcode!=GPU::ShaderDraw)continue;
+            if(!GPU::Native::computeOpcode(c.opcode) && c.opcode!=GPU::ShaderDraw)continue;
             UInt32 end=0;
             valid=header.count==1 && GPU::Native::shaderBatchLayout(commands,1,commandsOffset,length,
                 sizeof(GPU::Shader::Dispatch),sizeof(GPU::Shader::Draw),end,header.version);break;
@@ -2017,6 +2036,13 @@ IOReturn QcomGPU::submitNative(QcomGPUCommandQueue *queue, IOGPUDevice *device,
         if(program && (!strcmp(program->name,"blit_fill_rows_2d") || !strcmp(program->name,"blit_fill_pairs_2d") ||
             !strcmp(program->name,"blit_fill_rows_2d_tail") || !strcmp(program->name,"blit_fill_pairs_2d_tail")))scratchBytes=GPU::PageBytes;
     }
+    const GPU::Shader::Program *indirectPreparation=nullptr;
+    for(UInt32 i=0;i<header.count;++i)if(commands[i].opcode==GPU::ShaderDispatchIndirect) {
+        indirectPreparation=nativeIndirectPreparation();
+        if(!indirectPreparation)result=kIOReturnUnsupported;
+        else {job.indirectDispatch=true;scratchBytes=GPU::PageBytes;}
+        break;
+    }
     const bool inplace=nativeFramebufferInplace(device->owningTask());
     UInt32 fullScratchBytes=scratchBytes;
     bool framebuffer=renderPass!=nullptr;
@@ -2044,7 +2070,7 @@ IOReturn QcomGPU::submitNative(QcomGPUCommandQueue *queue, IOGPUDevice *device,
     uint32_t uniformStages=0;GPU::UniformBuffers::JobLayout uniformStorage;
     bool visibilityQueries=false;GPU::Visibility::Layout visibilityStorage;
     for(UInt32 i=0;result==kIOReturnSuccess && i<header.count;++i) {
-        if(commands[i].opcode==GPU::ShaderDispatch) {
+        if(GPU::Native::computeOpcode(commands[i].opcode)) {
             const auto &d=*reinterpret_cast<const GPU::Shader::Dispatch *>(bytes+commands[i].offset);
             if(!nativePrivateMemory(lookupProgram(d.program),privateRequest) ||
                 !nativeUniformStages(lookupProgram(d.program),uniformStages))result=kIOReturnBadArgument;
@@ -2244,14 +2270,28 @@ IOReturn QcomGPU::submitNative(QcomGPUCommandQueue *queue, IOGPUDevice *device,
             encoded = pipeline.operation(job.commandBuffers?&allocator:nullptr,fCompactIndirectBuffers,
                 [&](Adreno::IndirectBufferAllocator *) {return encoder.copy(source->address+sourceOffset,
                     destination->address+destinationOffset,command.bytes);});
-        } else if (command.opcode == GPU::ShaderDispatch) {
+        } else if (GPU::Native::computeOpcode(command.opcode)) {
             const auto &d = *reinterpret_cast<const GPU::Shader::Dispatch *>(bytes+command.offset); const auto *program = lookupProgram(d.program);
+            const bool indirect=command.opcode==GPU::ShaderDispatchIndirect;
             auto &bindings=encodingBindings.bindings;__builtin_memset(&bindings,0,sizeof(bindings));
             UInt64 elements=0;unsigned dimensions=0;
             if (d.registry != GPUPrograms::Registry || d.version != GPU::Shader::Version || !program ||
                 !GPU::Shader::dispatchFootprint(d,*program,elements,dimensions) ||
                 !resolveBindings(*program,d.buffers,elements,bindings)) {
                 result = kIOReturnBadArgument; break;
+            }
+            GPU::IndirectDispatch::Limits indirectLimits{};
+            UInt64 indirectSource=0;
+            if(indirect) {
+                const auto &arguments=reinterpret_cast<const GPU::Shader::DispatchIndirect *>(bytes+command.offset)->arguments;
+                auto *buffer=retainBuffer(arguments.resource);
+                unsigned slot=0,layoutBytes=0;
+                if(!buffer || !GPU::IndirectDispatch::validArguments(arguments,buffer->length) ||
+                    !GPU::IndirectDispatch::limits(d,*program,indirectLimits) || nativeCPUParameterBinding(program,slot,layoutBytes)) {
+                    result=kIOReturnBadArgument;break;
+                }
+                indirectSource=buffer->address+arguments.offset;
+                if(!recordAddress(indirectSource,GPU::IndirectDispatch::ArgumentBytes)){result=kIOReturnBadArgument;break;}
             }
             shaderWrites=(program->writeMask|program->imageWriteMask)!=0;
             const bool builtin=program==GPUPrograms::lookup(d.program);
@@ -2370,6 +2410,7 @@ IOReturn QcomGPU::submitNative(QcomGPUCommandQueue *queue, IOGPUDevice *device,
             Adreno::ComputeRestore::Registration registered;
             encoded = pipeline.operation(job.commandBuffers?&allocator:nullptr,fCompactIndirectBuffers,
                 [&](Adreno::IndirectBufferAllocator *) {
+                    if(indirect)return pipeline.dispatchIndirect(d,*program,bindings,*indirectPreparation,indirectSource,indirectLimits);
                     if(hardwareClear)return pipeline.clearRows(bindings.addresses[0],bindings.bytes[0],frozenParameters,pairFill);
                     if(freezeParameters) {
                         UInt32 offset=0;auto status=encoder.data(frozenParameters,8,offset);
@@ -2383,8 +2424,8 @@ IOReturn QcomGPU::submitNative(QcomGPUCommandQueue *queue, IOGPUDevice *device,
             }
             if(operation) {
                 auto &info=operation->description;encodingBindings.programDescriptions.describe(info.first,*program);
-                info.firstID=d.program;info.count=uint32_t(elements);info.instances=1;
-                for(unsigned axis=0;axis<3;++axis){info.groups[axis]=d.groups[axis];info.local[axis]=d.local[axis];info.grid[axis]=d.grid[axis];}
+                info.firstID=d.program;info.count=indirect?0:uint32_t(elements);info.instances=1;
+                for(unsigned axis=0;axis<3;++axis){info.groups[axis]=indirect?0:d.groups[axis];info.local[axis]=d.local[axis];info.grid[axis]=d.grid[axis];}
                 if(freezeParameters) {
                     memcpy(info.blitParameters,frozenParameters,sizeof(frozenParameters));
                     info.blitKind=hardwareClear?(pairFill?8:7):wordCopy?1:wordFill?2:byteCopy?3:byteFill?4:rowFill?5:6;
@@ -2656,7 +2697,7 @@ IOReturn QcomGPU::submitNative(QcomGPUCommandQueue *queue, IOGPUDevice *device,
             kIOReturnNoResources : kIOReturnBadArgument;
         if(result==kIOReturnSuccess) {
             ticket->commandKinds|=GPU::Diagnostics::commandKind(command.opcode);
-            if(command.opcode==GPU::ShaderDraw || command.opcode==GPU::ShaderDispatch)++job.shaderOperations;
+            if(command.opcode==GPU::ShaderDraw || GPU::Native::computeOpcode(command.opcode))++job.shaderOperations;
         }
     }
     if(result==kIOReturnSuccess) {

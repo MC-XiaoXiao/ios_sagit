@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause
 #include <GPUJobRing.h>
+#include <GPUIndirectDispatch.h>
 #include <GPUVSCFault.h>
 #include "QcomGPU.h"
 #include "QcomGPUMapper.h"
@@ -1122,6 +1123,14 @@ bool QcomGPU::finishJob(Job &job, bool success)
             ++gmemSamples;
         }
     }
+    bool indirectError=false;
+    const bool indirectCompleted=job.indirectDispatch && issued && success && coherent && job.hardwareDone;
+    if(indirectCompleted) {
+        const auto *record=reinterpret_cast<const volatile GPU::IndirectDispatch::Record *>(
+            static_cast<const UInt8 *>(job.scratch->bytes())+GPU::IndirectDispatch::ScratchOffset);
+        __asm__ volatile("dmb oshld" ::: "memory");
+        indirectError=record->error!=0;
+    }
     if(job.privateBytes>fPrivateMemoryBytes){coherent=false;success=false;fRecoveryFailed=true;}
     else fPrivateMemoryBytes-=job.privateBytes;
     recycleScratch(job.scratch,success && coherent);
@@ -1182,6 +1191,7 @@ bool QcomGPU::finishJob(Job &job, bool success)
     job=emptyJob; // Clear the FIFO before releasing a client which may enter free.
     if (native) {
         if(!success && issued && native->queue)native->queue->fail();
+        if(indirectCompleted && success)native->queue->recordIndirectResult(native->endToken,indirectError);
         if (!completeNative(native,success)) coherent=false;
         if(activity->admitted && fJobHistory) {
             activity->retireEnd=mach_absolute_time();

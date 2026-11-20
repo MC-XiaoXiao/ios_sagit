@@ -39,7 +39,7 @@ constexpr uint64_t HardwareRequirements = PowerClocks | Interconnect | IsolatedS
     CommandFirmware | SecureZap | PowerFirmware | InterruptCompletion | CommandValidation;
 constexpr uint64_t AllRequirements = HardwareRequirements | NativeGPUABI | MetalBackend;
 // Submit buffers contain these descriptors, never raw PM4 or GPU addresses.
-enum CommandOpcode : uint32_t { Fill32 = 1, Barrier = 2, Copy32 = 3, ShaderDispatch = 4, ShaderDraw = 5 };
+enum CommandOpcode : uint32_t { Fill32 = 1, Barrier = 2, Copy32 = 3, ShaderDispatch = 4, ShaderDraw = 5, ShaderDispatchIndirect = 6 };
 struct Command {
     uint32_t opcode, reserved;
     uint64_t destination, offset;

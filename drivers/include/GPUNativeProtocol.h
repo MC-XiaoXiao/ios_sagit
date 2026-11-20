@@ -75,6 +75,16 @@ constexpr uint32_t RenderPassCommandVersion = 8;
 struct CommandHeader { uint32_t magic, version, count, responsibleTaskCount; };
 constexpr uint32_t MinShaderPayloadBytes = sizeof(Shader::Dispatch)<sizeof(Shader::Draw)?sizeof(Shader::Dispatch):sizeof(Shader::Draw);
 constexpr uint32_t MaxBatchCommands = (MaxShmemBytes-sizeof(CommandHeader))/(sizeof(Command)+MinShaderPayloadBytes);
+static_assert(sizeof(Shader::DispatchIndirect)<=sizeof(Shader::Draw),"draw determines the largest snapshot item");
+inline constexpr bool computeOpcode(uint32_t opcode) {
+    return opcode==ShaderDispatch || opcode==ShaderDispatchIndirect;
+}
+inline constexpr uint32_t shaderPayloadBytes(uint32_t opcode,uint32_t version,
+    uint32_t dispatchBytes=sizeof(Shader::Dispatch),uint32_t drawBytes=sizeof(Shader::Draw)) {
+    if(opcode==ShaderDispatchIndirect)
+        return (version==CommandVersion || version==BatchCommandVersion)?sizeof(Shader::DispatchIndirect):0;
+    return opcode==ShaderDispatch?dispatchBytes:opcode==ShaderDraw?drawBytes:0;
+}
 inline constexpr bool shaderBatchVersion(uint32_t version) {
     return version==LegacyBatchCommandVersion || version==ExtendedBatchCommandVersion || version==BatchCommandVersion;
 }
@@ -103,7 +113,7 @@ inline bool shaderBatchLayout(const Command *commands,uint32_t count,uint32_t of
         uint64_t(offset)+uint64_t(count)*sizeof(Command)>length)return false;
     uint64_t cursor=uint64_t(offset)+uint64_t(count)*sizeof(Command);
     for(uint32_t i=0;i<count;++i) {
-        const auto &c=commands[i];const uint32_t bytes=c.opcode==ShaderDraw?drawBytes:c.opcode==ShaderDispatch?dispatchBytes:0;
+        const auto &c=commands[i];const uint32_t bytes=shaderPayloadBytes(c.opcode,version,dispatchBytes,drawBytes);
         if(!bytes || c.reserved || c.destination || c.value || c.offset!=cursor || c.bytes!=bytes ||
             cursor>length || bytes>length-cursor)return false;
         cursor+=bytes;

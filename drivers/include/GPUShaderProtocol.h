@@ -227,6 +227,10 @@ struct Dispatch {
     Sampler samplers[QGPU_COMPUTE_IMAGE_COUNT];
     uint32_t tileDimensions=0,tileReserved=0; // width | height<<16, zero for ordinary compute
 };
+struct DispatchIndirect {
+    Dispatch dispatch;
+    Binding arguments; // exactly three GPU-produced uint32_t workgroup counts
+};
 struct Draw {
     uint64_t registry;
     uint32_t version, vertex, fragment, primitive, start, count;

@@ -48,7 +48,7 @@ inline uint32_t commandKind(uint32_t opcode) {
     switch(opcode) {
     case Barrier:return Marker;
     case Fill32:case Copy32:return Transfer;
-    case ShaderDispatch:return Compute;
+    case ShaderDispatch: case ShaderDispatchIndirect:return Compute;
     case ShaderDraw:return Render;
     default:return 0;
     }

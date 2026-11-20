@@ -8,6 +8,7 @@
 #include <GPUNativeMemory.h>
 #include <GPUSurfaceAccess.h>
 #include <GPUNativeDependencies.h>
+#include <GPUIndirectDispatch.h>
 #include "QcomGPUBuffer.h"
 class QcomGPU;
 class QcomGPUAddressSpace;
@@ -87,6 +88,7 @@ class QcomGPUCommandQueue : public IOGPUCommandQueue {
     GPU::Native::Dependencies::Identity fIdentity;
     GPU::Native::Dependencies::Statistics fDependencyStatistics;
     GPU::Native::Timing::History fTimingHistory;
+    GPU::IndirectDispatch::Results fIndirectResults;
     UInt32 fPending = 0;
     UInt32 fPriority = 0;
     bool fNativeInitialized = false,fFaulted=false;
@@ -115,6 +117,8 @@ public:
     }
     __attribute__((noinline)) void recordTiming(const GPU::Native::Timing::Sample &s) {fTimingHistory.append(s);}
     bool copyTiming(UInt64 token,GPU::Native::Timing::Sample &out) const {return !fFaulted && fTimingHistory.copy(token,out);}
+    void recordIndirectResult(UInt64 token,bool invalid) {fIndirectResults.append(token,invalid);}
+    bool copyIndirectResult(UInt64 token,GPU::IndirectDispatch::RetiredResult &out) const {return fIndirectResults.copy(token,out);}
     UInt64 retiredToken() const {return fRetiredToken;}
     void retireToken(UInt64 token) {if(token>fRetiredToken)fRetiredToken=token;}
     const GPU::Native::Dependencies::Statistics &dependencyStatistics() const {return fDependencyStatistics;}

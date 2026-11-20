@@ -8,6 +8,7 @@
 #include "AdrenoVisibilityQuery.h"
 #include "AdrenoGMEM.h"
 #include <GPUShaderProtocol.h>
+#include <GPUIndirectDispatch.h>
 #include <GPUShaderCounters.h>
 #include <GPUOperationActivity.h>
 #include <GPUHardwarePhases.h>
@@ -16,6 +17,9 @@
 #include "AdrenoTextureFormat.h"
 
 namespace Adreno {
+static_assert(ConstantWindowScratch+QGPU_MAX_CONSTANT_WINDOWS*QGPU_CONSTANT_WINDOW_BYTES<=GPU::IndirectDispatch::ScratchOffset &&
+    GPU::IndirectDispatch::ScratchOffset+sizeof(GPU::IndirectDispatch::Record)<=GMEMOrigin,
+    "indirect dispatch scratch must avoid constant windows and GMEM origin");
 static_assert(GPU::HardwarePhases::ScratchOffset+GPU::HardwarePhases::ScratchBytes<=ComputeRestore::WitnessOffset &&
     ComputeRestore::WitnessOffset+ComputeRestore::WitnessBytes<=GPU::OperationActivity::ScratchOffset,
     "restore witness clocks must stay between hardware phases and operation timestamps");
@@ -517,7 +521,12 @@ class PipelineEncoder {
         }
         if(copied && status==GPU::Result::Success)status=e.barrier();
     }
-    void constants(const GPU::Shader::Program &program, const uint32_t *driver, uint32_t driverWords,const uint32_t *threadgroup=nullptr,const ShaderBuffers *bindings=nullptr) {
+    void indirectConstants(uint32_t destination,uint32_t words,uint64_t address) {
+        // fd5_emit_const_bo uses 64-byte destination/count granularity.
+        const uint32_t packet[]={destination/4|(2u<<16)|(13u<<18)|(words/4<<22),uint32_t(address)|1u,uint32_t(address>>32)};
+        p(0x30,packet,3);
+    }
+    void constants(const GPU::Shader::Program &program, const uint32_t *driver, uint32_t driverWords,const uint32_t *threadgroup=nullptr,const ShaderBuffers *bindings=nullptr,uint64_t indirect=0) {
         uint32_t values[515] = {}; uint32_t n = program.constlen*4;
         if (n > 512 || (program.immediateCount && program.immediateBase+program.immediateCount > n) ||
             (program.driverCount && (program.driverBase+program.driverCount > n || program.driverCount > driverWords))) {
@@ -560,6 +569,27 @@ class PipelineEncoder {
             }
         }
         p(0x30,values,n+3);
+        if(indirect && status==GPU::Result::Success) {
+            using GPU::IndirectDispatch::Record;
+            if(program.flags&QGPU_DISPATCH_GEOMETRY)
+                indirectConstants(QGPU_DISPATCH_CONSTANT_BASE,QGPU_DISPATCH_CONSTANT_WORDS,indirect+__builtin_offsetof(Record,geometry));
+            if(program.driverCount && status==GPU::Result::Success) {
+                // Compose the affected 64-byte blocks from the same state as
+                // the direct load, then replace the leading geometry words.
+                // Adjacent immediates, pointers and immutable driver data can
+                // share those blocks even when driverBase is not aligned.
+                const uint32_t dynamicWords=program.driverCount<4?program.driverCount:4;
+                const uint32_t first=program.driverBase&~15u,last=(program.driverBase+dynamicWords+15)&~15u;
+                const uint32_t count=last-first;
+                uint32_t data[32]={};
+                for(uint32_t i=first;i<last && i<n;++i)data[i-first]=values[3+i];
+                const uint64_t source=upload(data,count),target=indirect+__builtin_offsetof(Record,driver);
+                if(status==GPU::Result::Success)status=e.copy(source,target,count*4);
+                if(status==GPU::Result::Success)status=e.copy(indirect+__builtin_offsetof(Record,groups),target+(program.driverBase-first)*4,dynamicWords*4);
+                if(status==GPU::Result::Success)status=e.barrier();
+                indirectConstants(first,count,target);
+            }
+        }
         for(unsigned i=0;i<program.ubo.rangeCount;++i)
             if(workspace.uniformPlans[program.stage][i].active)p(0x30,workspace.uniformPlans[program.stage][i].packet,3);
     }
@@ -1066,8 +1096,32 @@ public:
         flush(29,0); // Publish color writes before compute or texture reads.
         return status;
     }
+    GPU::Result dispatchIndirect(const GPU::Shader::Dispatch &d,const GPU::Shader::Program &program,
+        const ShaderBuffers &bindings,const GPU::Shader::Program &preparation,uint64_t source,const GPU::IndirectDispatch::Limits &limits) {
+        using namespace GPU::IndirectDispatch;
+        if(gmem || !deviceRange(source,ArgumentBytes) || (source&3) ||
+            scratchBytes<GPU::PageBytes || !deviceRange(completionScratch,GPU::PageBytes))return GPU::Result::Invalid;
+        const auto record=completionScratch+ScratchOffset;
+        // Prior shader and CP stores can produce the argument resource. The
+        // trusted shader snapshots it after publication in the same GPU job.
+        flush(4,2);p(0x12,nullptr,0);idle();
+        const uint32_t parameters[]={limits.localX,limits.localY,limits.localZ,limits.maxGroupsX,limits.maxGroupsYZ,limits.maxTotalGroups};
+        auto &prepared=workspace.copyBindings;prepared={};
+        prepared.addresses[0]=source;prepared.bytes[0]=ArgumentBytes;
+        prepared.addresses[1]=record;prepared.bytes[1]=sizeof(Record);
+        prepared.addresses[2]=upload(parameters,sizeof(parameters)/sizeof(*parameters));prepared.bytes[2]=sizeof(parameters);
+        auto &setup=workspace.copy;setup={};
+        for(unsigned axis=0;axis<3;++axis)setup.groups[axis]=setup.local[axis]=1;
+        auto result=dispatch(setup,preparation,prepared);
+        if(result!=GPU::Result::Success)return result;
+        // Match fd5_launch_grid's cache flush and idle before the CP reads
+        // the indirect group counts. The timestamp wait also covers the
+        // predicate and indirect geometry constant loads.
+        flush(4,2);
+        return dispatch(d,program,bindings,nullptr,0,nullptr,false,false,record);
+    }
     GPU::Result dispatch(const GPU::Shader::Dispatch &d, const GPU::Shader::Program &program, const ShaderBuffers &bindings,
-                         ComputeRestore::Target *restores=nullptr,uint32_t restoreCount=0,ComputeRestore::Registration *registration=nullptr,bool checkpoint=false,bool restoreWitness=false) {
+                         ComputeRestore::Target *restores=nullptr,uint32_t restoreCount=0,ComputeRestore::Registration *registration=nullptr,bool checkpoint=false,bool restoreWitness=false,uint64_t indirect=0) {
         if(registration)*registration={};
         if(restoreWitness && (!checkpoint || scratchBytes<GPU::PageBytes ||
             !deviceRange(completionScratch,GPU::PageBytes)))return GPU::Result::Invalid;
@@ -1139,13 +1193,13 @@ public:
         uint32_t driver[16] = {tile.groups[0],tile.groups[1],tile.groups[2],dimensions,0,0,0,program.subgroupSize,
             tile.local[0],tile.local[1],tile.local[2],0,0,0,0,0};
         driver[11] = program.subgroupSize ? 31-__builtin_clz(program.subgroupSize) : 0;
-        constants(program,driver,16,memory,&bindings);
-        r(REG_A5XX_HLSQ_CS_NDRANGE_0,A5XX_HLSQ_CS_NDRANGE_0_KERNELDIM(dimensions)|
+        constants(program,driver,16,memory,&bindings,indirect);
+        r(REG_A5XX_HLSQ_CS_NDRANGE_0,A5XX_HLSQ_CS_NDRANGE_0_KERNELDIM(indirect?3:dimensions)|
             A5XX_HLSQ_CS_NDRANGE_0_LOCALSIZEX(tile.local[0]-1)|A5XX_HLSQ_CS_NDRANGE_0_LOCALSIZEY(tile.local[1]-1)|
             A5XX_HLSQ_CS_NDRANGE_0_LOCALSIZEZ(tile.local[2]-1));
-        r(REG_A5XX_HLSQ_CS_NDRANGE_1,tile.groups[0]*tile.local[0]); r(REG_A5XX_HLSQ_CS_NDRANGE_2,0);
-        r(REG_A5XX_HLSQ_CS_NDRANGE_3,tile.groups[1]*tile.local[1]); r(REG_A5XX_HLSQ_CS_NDRANGE_4,0);
-        r(REG_A5XX_HLSQ_CS_NDRANGE_5,tile.groups[2]*tile.local[2]); r(REG_A5XX_HLSQ_CS_NDRANGE_6,0);
+        r(REG_A5XX_HLSQ_CS_NDRANGE_1,indirect?0:tile.groups[0]*tile.local[0]); r(REG_A5XX_HLSQ_CS_NDRANGE_2,0);
+        r(REG_A5XX_HLSQ_CS_NDRANGE_3,indirect?0:tile.groups[1]*tile.local[1]); r(REG_A5XX_HLSQ_CS_NDRANGE_4,0);
+        r(REG_A5XX_HLSQ_CS_NDRANGE_5,indirect?0:tile.groups[2]*tile.local[2]); r(REG_A5XX_HLSQ_CS_NDRANGE_6,0);
         r(REG_A5XX_HLSQ_CS_KERNEL_GROUP_X,1); r(REG_A5XX_HLSQ_CS_KERNEL_GROUP_Y,1); r(REG_A5XX_HLSQ_CS_KERNEL_GROUP_Z,1);
         if(restores) {
             if(status==GPU::Result::Success)status=ComputeRestore::capture(e.commandSpan(commonBegin,commonEnd),e.commandSpan(regionBegin,e.size()),restores[region]);
@@ -1193,7 +1247,21 @@ public:
                 const uint32_t allow=1;p(0x6a,&allow,1);
             }
         }
-        uint32_t exec[] = {0,tile.groups[0],tile.groups[1],tile.groups[2]}; p(0x33,exec,4); idle();
+        if(indirect) {
+            using GPU::IndirectDispatch::Record;
+            const uint64_t active=indirect+__builtin_offsetof(Record,active),groups=indirect+__builtin_offsetof(Record,groups);
+            // CP_COND_EXEC compares *active != 0 && *active < 2. Skip
+            // exactly one five-dword packet for zero or invalid grids.
+            const uint32_t condition[]={uint32_t(active),uint32_t(active>>32),uint32_t(active),uint32_t(active>>32),2,5};
+            p(0x13,nullptr,0); // Drain ME before the PFP fetches the predicate.
+            p(0x44,condition,6);
+            const uint32_t exec[]={0,uint32_t(groups),uint32_t(groups>>32),
+                (tile.local[0]-1)<<2|(tile.local[1]-1)<<12|(tile.local[2]-1)<<22};
+            p(0x41,exec,4); // CP_EXEC_CS_INDIRECT, pinned Mesa fd5_compute.c
+        } else {
+            const uint32_t exec[]={0,tile.groups[0],tile.groups[1],tile.groups[2]};p(0x33,exec,4);
+        }
+        idle();
         if(registration) {
             // WAIT_FOR_IDLE is only forwarded by PFP. WAIT_FOR_ME drains its
             // ME stream before PFP can clear the internal helper registers.

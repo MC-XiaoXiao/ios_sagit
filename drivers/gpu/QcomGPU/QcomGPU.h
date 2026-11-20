@@ -85,7 +85,7 @@ class QcomGPU : public IOGPU {
         uint32_t admissionDepth=0;
         uint32_t ringDepth=0,hardwareRing=0;
         uint64_t copiedFramebufferBytes=0,framebufferPrimitives=0,copiedFramebuffer2DBytes=0,uncroppedFramebufferBytes=0,inplaceFramebufferPrimitives=0;
-        bool hardwareDone=false,accessFailed=false,hardwarePhases=false;
+        bool hardwareDone=false,accessFailed=false,hardwarePhases=false,indirectDispatch=false;
         uint64_t fence = 0, submitted = 0;
         uint64_t admitted=0,retireStarted=0;
         uint64_t prepareBegin=0,observed=0,gpuBegin=0,gpuEnd=0;
