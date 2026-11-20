@@ -1572,14 +1572,15 @@ private:
         for (unsigned i=0;i<8;++i) { r(REG_A5XX_VPC_VARYING_INTERP_MODE(i),linkage.interpolation[i]); r(REG_A5XX_VPC_VARYING_PS_REPL_MODE(i),0); }
         r(REG_A5XX_HLSQ_CONTROL_0_REG,0x880|A5XX_HLSQ_CONTROL_0_REG_FSTHREADSIZE(fs.threadSize));
         r(REG_A5XX_HLSQ_CONTROL_1_REG,A5XX_HLSQ_CONTROL_1_REG_PRIMALLOCTHRESHOLD(63));
-        const uint32_t sampleID=(fs.sampleFlags&QGPU_SAMPLE_ID)?fs.sampleID:252,
+        const uint32_t faceRegister=qgpu_front_face_regid(fs.sampleFlags),
+            sampleID=(fs.sampleFlags&QGPU_SAMPLE_ID)?fs.sampleID:252,
             sampleMaskIn=(fs.sampleFlags&QGPU_SAMPLE_MASK_IN)?fs.sampleMaskIn:252,
             sampleMaskOut=(d.rasterSamples && (fs.sampleFlags&QGPU_SAMPLE_MASK_OUT))?fs.sampleMaskOut:252,
             perspectiveCentroid=(fs.sampleFlags&QGPU_CENTROID_PERSPECTIVE)?fs.perspectiveCentroid:252,
             linearCentroid=(fs.sampleFlags&QGPU_CENTROID_LINEAR)?fs.linearCentroid:252,
             perspectiveSample=(fs.sampleFlags&QGPU_SAMPLE_PERSPECTIVE)?fs.perspectiveSample:252,
             linearSample=(fs.sampleFlags&QGPU_SAMPLE_LINEAR)?fs.linearSample:252;
-        r(REG_A5XX_HLSQ_CONTROL_2_REG,A5XX_HLSQ_CONTROL_2_REG_FACEREGID(252)|
+        r(REG_A5XX_HLSQ_CONTROL_2_REG,A5XX_HLSQ_CONTROL_2_REG_FACEREGID(faceRegister)|
             A5XX_HLSQ_CONTROL_2_REG_SAMPLEID(sampleID)|A5XX_HLSQ_CONTROL_2_REG_SAMPLEMASK(sampleMaskIn)|A5XX_HLSQ_CONTROL_2_REG_CENTERRHW(fs.centerRHW));
         r(REG_A5XX_HLSQ_CONTROL_3_REG,A5XX_HLSQ_CONTROL_3_REG_IJ_PERSP_PIXEL(fs.perspective)|
             A5XX_HLSQ_CONTROL_3_REG_IJ_LINEAR_PIXEL(fs.linear)|A5XX_HLSQ_CONTROL_3_REG_IJ_PERSP_CENTROID(perspectiveCentroid)|
@@ -1627,14 +1628,15 @@ private:
             ((fs.flags&QGPU_BUFFER_SIZE_CONSTANTS)?fs.bufferMask<<QGPU_FRAGMENT_BUFFER_BASE:0));
         r(REG_A5XX_SP_SP_CNTL,0x10);
         r(REG_A5XX_GRAS_CNTL,(fs.fragMask ? A5XX_GRAS_CNTL_COORD_MASK(fs.fragMask)|A5XX_GRAS_CNTL_IJ_LINEAR_PIXEL : 0)|
-            (fs.perspective!=252 ? A5XX_GRAS_CNTL_IJ_PERSP_PIXEL : 0)|((fs.linear!=252 || fs.centerRHW!=252) ? A5XX_GRAS_CNTL_IJ_LINEAR_PIXEL : 0)|
+            (fs.perspective!=252 ? A5XX_GRAS_CNTL_IJ_PERSP_PIXEL : 0)|((fs.linear!=252 || fs.centerRHW!=252 || faceRegister!=252) ? A5XX_GRAS_CNTL_IJ_LINEAR_PIXEL : 0)|
             (perspectiveCentroid!=252?A5XX_GRAS_CNTL_IJ_PERSP_CENTROID:0)|(linearCentroid!=252?A5XX_GRAS_CNTL_IJ_LINEAR_CENTROID:0)|
             (perspectiveSample!=252?A5XX_GRAS_CNTL_IJ_PERSP_SAMPLE:0)|(linearSample!=252?A5XX_GRAS_CNTL_IJ_LINEAR_SAMPLE:0));
         r(REG_A5XX_RB_RENDER_CONTROL0,(fs.fragMask ? A5XX_RB_RENDER_CONTROL0_COORD_MASK(fs.fragMask)|A5XX_RB_RENDER_CONTROL0_IJ_LINEAR_PIXEL : 0)|
-            (fs.perspective!=252 ? A5XX_RB_RENDER_CONTROL0_IJ_PERSP_PIXEL : 0)|((fs.linear!=252 || fs.centerRHW!=252) ? A5XX_RB_RENDER_CONTROL0_IJ_LINEAR_PIXEL : 0)|
+            (fs.perspective!=252 ? A5XX_RB_RENDER_CONTROL0_IJ_PERSP_PIXEL : 0)|((fs.linear!=252 || fs.centerRHW!=252 || faceRegister!=252) ? A5XX_RB_RENDER_CONTROL0_IJ_LINEAR_PIXEL : 0)|
             (perspectiveCentroid!=252?A5XX_RB_RENDER_CONTROL0_IJ_PERSP_CENTROID:0)|(linearCentroid!=252?A5XX_RB_RENDER_CONTROL0_IJ_LINEAR_CENTROID:0)|
             (perspectiveSample!=252?A5XX_RB_RENDER_CONTROL0_IJ_PERSP_SAMPLE:0)|(linearSample!=252?A5XX_RB_RENDER_CONTROL0_IJ_LINEAR_SAMPLE:0));
         r(REG_A5XX_RB_RENDER_CONTROL1,(sampleID!=252?A5XX_RB_RENDER_CONTROL1_SAMPLEID:0)|
+            (faceRegister!=252?A5XX_RB_RENDER_CONTROL1_FACENESS:0)|
             (sampleMaskIn!=252?A5XX_RB_RENDER_CONTROL1_SAMPLEMASK:0)|(fs.centerRHW!=252?A5XX_RB_RENDER_CONTROL1_CENTERRHW:0)|
             ((d.rasterSamples && (fs.sampleFlags&QGPU_SAMPLE_EXECUTION))?A5XX_RB_RENDER_CONTROL1_SAMPLEMODE(3):0));
         r(REG_A5XX_RB_FS_OUTPUT_CNTL,A5XX_RB_FS_OUTPUT_CNTL_MRT(targetCount)|

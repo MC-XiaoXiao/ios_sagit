@@ -290,15 +290,7 @@ def prepare_gpu_compiler():
       nir_foreach_variable_with_modes(var, nir, nir_var_system_value)
          if (var->data.location == SYSTEM_VALUE_INSTANCE_ID) var->data.location = SYSTEM_VALUE_INSTANCE_INDEX;
    }
-   if (stage == MESA_SHADER_FRAGMENT) {
-      nir_foreach_variable_with_modes(var, nir, nir_var_shader_in) {
-         if (var->data.location == VARYING_SLOT_POS) {
-            var->data.mode = nir_var_system_value;
-            var->data.location = SYSTEM_VALUE_FRAG_COORD;
-         }
-      }
-      nir_fixup_deref_modes(nir);
-   }''', 1)
+   if (stage == MESA_SHADER_FRAGMENT) qgpu_fragment_system_values(nir);''', 1)
     io_locations = '   nir_assign_var_locations(nir, nir_var_uniform, &nir->num_uniforms,'
     if io_locations not in body: raise RuntimeError('Mesa uniform location assignment changed')
     body = body.replace(io_locations, '   qgpu_assign_graphics_io(nir);\n'+io_locations, 1)

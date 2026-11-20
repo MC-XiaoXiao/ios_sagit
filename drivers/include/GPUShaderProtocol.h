@@ -537,7 +537,9 @@ template<class P> inline bool validInterface(const P &p) {
         if(logicalTextures&(1u<<logical))return false;
         logicalTextures|=1u<<logical;
     }
-    if ((p.sampleFlags&~QGPU_SAMPLE_FLAGS) || (p.stage!=Fragment && p.sampleFlags) ||
+    const uint32_t faceRegister=(p.sampleFlags&QGPU_FRONT_FACE_REG_MASK)>>QGPU_FRONT_FACE_REG_SHIFT;
+    if ((p.sampleFlags&~(QGPU_SAMPLE_FLAGS|QGPU_FRONT_FACE_REG_MASK)) || (p.stage!=Fragment && p.sampleFlags) ||
+        faceRegister>252 || faceRegister>p.halfRegs*4 ||
         ((p.sampleFlags&QGPU_SAMPLE_EXECUTION) && !(p.sampleFlags&QGPU_SAMPLE_ID))) return false;
     const uint32_t sampleRegs[]={p.sampleID,p.sampleMaskIn,p.sampleMaskOut,
         p.perspectiveCentroid,p.linearCentroid,p.perspectiveSample,p.linearSample};

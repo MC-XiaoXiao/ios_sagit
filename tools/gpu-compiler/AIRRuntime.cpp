@@ -999,6 +999,10 @@ public:
                 // conversion, rather than expanding a texture read per use.
                 auto input="_qframebuffer_input"+std::to_string(slot);
                 framebufferInputs+=type(t)+" "+input+" = "+v.text+";\n";v.text=input;
+            } else if (stage==2 && has(md,"air.front_facing")) {
+                if(!integer(t,1) || text(field(md,"air.arg_type_name"))!="bool" || !computeInputs.insert("front_facing").second)
+                    fail("invalid/duplicate front-facing input");
+                v.text="gl_FrontFacing";
             } else if (stage==2 && (has(md,"air.sample_id") || has(md,"air.sample_mask"))) {
                 bool id=has(md,"air.sample_id");auto key=id?"sample_id":"sample_mask";
                 if(!integer(t,32) || text(field(md,"air.arg_type_name"))!="uint" || has(md,"air.post_depth_coverage") ||

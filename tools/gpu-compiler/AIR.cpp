@@ -1387,6 +1387,10 @@ public:
         if(half(t))x.text=type(t)+"("+x.text+")";
         auto input="_qframebuffer_input"+std::to_string(slot);
         framebufferInputs+=type(t)+" "+input+" = "+x.text+";\n";x.text=input;
+      } else if (stage==2 && has(desc,"air.front_facing")) {
+        if(!arg->getType()->isIntegerTy(1) || stringField(desc,"air.arg_type_name")!="bool" || !computeInputs.insert("front_facing").second)
+          fail("invalid/duplicate front-facing input");
+        x.text="gl_FrontFacing";
       } else if (stage==2 && (has(desc,"air.sample_id") || has(desc,"air.sample_mask"))) {
         bool id=has(desc,"air.sample_id");auto key=id?"sample_id":"sample_mask";
         if(!arg->getType()->isIntegerTy(32) || stringField(desc,"air.arg_type_name")!="uint" || has(desc,"air.post_depth_coverage") ||

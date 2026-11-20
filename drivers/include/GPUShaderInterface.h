@@ -50,6 +50,14 @@
 #define QGPU_SAMPLE_LINEAR (1u << 7)
 #define QGPU_SAMPLE_MSAA (1u << 8)
 #define QGPU_SAMPLE_FLAGS 511u
+// FACEREGID is a half-register scalar. Store index + 1 in the fragment
+// system-value word so zero-initialized and existing program images stay valid.
+#define QGPU_FRONT_FACE_REG_SHIFT 9u
+#define QGPU_FRONT_FACE_REG_MASK (255u << QGPU_FRONT_FACE_REG_SHIFT)
+static inline uint32_t qgpu_front_face_regid(uint32_t flags) {
+    const uint32_t encoded=(flags&QGPU_FRONT_FACE_REG_MASK)>>QGPU_FRONT_FACE_REG_SHIFT;
+    return encoded?encoded-1:252;
+}
 #define QGPU_HARDWARE_SAMPLER_COUNT 16u
 #define QGPU_MAX_CONSTANT_SAMPLERS 16u
 // Semantic state, never a hardware descriptor. Immutable AOT/JIT programs

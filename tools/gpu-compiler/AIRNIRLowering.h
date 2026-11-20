@@ -1601,6 +1601,11 @@ void Direct::interface(LLVMValueRef metadata) {
             value.index = integer(t, 32) ? (instance ? 2 : 1) : 0;
         } else if (stage == 2 && has(md, "air.fragment_input")) {
             value.def = nir_f2fN(&b, nir_load_var(&b, varying(md, t, false)), bits(t));
+        } else if (stage == 2 && has(md, "air.front_facing")) {
+            if (!integer(t,1) || text(field(md,"air.arg_type_name"))!="bool" ||
+                !systemInputs.insert("front_facing").second)
+                fail("NIR invalid/duplicate front-facing input");
+            value.def=nir_load_front_face(&b,1);
         } else if (stage == 2 && (has(md, "air.sample_id") || has(md, "air.sample_mask"))) {
             bool id = has(md, "air.sample_id");
             if (!integer(t, 32) || text(field(md, "air.arg_type_name")) != "uint" ||

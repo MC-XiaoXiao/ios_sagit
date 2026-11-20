@@ -778,6 +778,17 @@ static void qgpu_center_fragment_position(nir_shader *nir,bool msaa) {
     }
     nir_metadata_preserve(impl,nir_metadata_none);
 }
+static void qgpu_fragment_system_values(nir_shader *nir) {
+    nir_foreach_variable_with_modes(var,nir,nir_var_shader_in) {
+        unsigned location;
+        if(var->data.location==VARYING_SLOT_POS)location=SYSTEM_VALUE_FRAG_COORD;
+        else if(var->data.location==VARYING_SLOT_FACE)location=SYSTEM_VALUE_FRONT_FACE;
+        else continue;
+        var->data.mode=nir_var_system_value;
+        var->data.location=location;
+    }
+    nir_fixup_deref_modes(nir);
+}
 static bool qgpu_capture_interface(nir_shader *nir,QGPUProgramDescription *p) {
     p->stage=nir->info.stage==MESA_SHADER_COMPUTE?0:nir->info.stage==MESA_SHADER_VERTEX?1:2;
     memset(p->varyings,0,sizeof(p->varyings));p->varyingCount=0;
@@ -819,6 +830,10 @@ static bool qgpu_export_interface(const struct ir3_shader_variant *v,QGPUProgram
     p->linear=ir3_find_sysval_regid(v,SYSTEM_VALUE_BARYCENTRIC_LINEAR_PIXEL);
     p->centerRHW=ir3_find_sysval_regid(v,SYSTEM_VALUE_BARYCENTRIC_PERSP_CENTER_RHW);
     p->sampleFlags=v->type==MESA_SHADER_FRAGMENT?((v->per_samp?QGPU_SAMPLE_EXECUTION:0)|(v->key.msaa?QGPU_SAMPLE_MSAA:0)):0;
+    if(v->type==MESA_SHADER_FRAGMENT) {
+        unsigned face=ir3_find_sysval_regid(v,SYSTEM_VALUE_FRONT_FACE);
+        if(face<252)p->sampleFlags|=(face+1)<<QGPU_FRONT_FACE_REG_SHIFT;
+    }
     uint32_t *registers[]={&p->sampleID,&p->sampleMaskIn,&p->sampleMaskOut,&p->perspectiveCentroid,
         &p->linearCentroid,&p->perspectiveSample,&p->linearSample};
     const unsigned values[]={ir3_find_sysval_regid(v,SYSTEM_VALUE_SAMPLE_ID),ir3_find_sysval_regid(v,SYSTEM_VALUE_SAMPLE_MASK_IN),

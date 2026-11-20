@@ -734,12 +734,7 @@ static bool prepare_shader(const char *source, unsigned kind, struct qgpu_prepar
         nir_foreach_variable_with_modes(var,nir,nir_var_system_value)
             if (var->data.location==SYSTEM_VALUE_INSTANCE_ID) var->data.location=SYSTEM_VALUE_INSTANCE_INDEX;
     }
-    if (stage==MESA_SHADER_FRAGMENT) {
-        nir_foreach_variable_with_modes(var,nir,nir_var_shader_in) if (var->data.location==VARYING_SLOT_POS) {
-            var->data.mode=nir_var_system_value;var->data.location=SYSTEM_VALUE_FRAG_COORD;
-        }
-        nir_fixup_deref_modes(nir);
-    }
+    if (stage==MESA_SHADER_FRAGMENT) qgpu_fragment_system_values(nir);
     NIR_PASS_V(nir,nir_lower_io_to_temporaries,nir_shader_get_entrypoint(nir),true,stage==MESA_SHADER_VERTEX || options->lower_all_io_to_temps);
     NIR_PASS_V(nir,nir_lower_global_vars_to_local);NIR_PASS_V(nir,nir_split_var_copies);NIR_PASS_V(nir,nir_lower_var_copies);
     NIR_PASS_V(nir,gl_nir_lower_atomics,prog,true);NIR_PASS_V(nir,gl_nir_lower_buffers,prog);

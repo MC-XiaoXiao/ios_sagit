@@ -111,17 +111,18 @@ inline bool emptyVariant(const QGPUProgramVariant &variant) {
 }
 inline bool compatibleConstantWindow(const QGPUProgramDescription &p,const QGPUProgramDescription &w) {
     if(!validDescription(w) || p.stage!=Shader::Fragment || !p.constantWindowCount || w.bufferBindings!=p.bufferBindings ||
+        bool(p.sampleFlags&QGPU_FRONT_FACE_REG_MASK)!=bool(w.sampleFlags&QGPU_FRONT_FACE_REG_MASK) ||
         w.flags!=(p.flags|QGPU_CONSTANT_WINDOWS_REQUIRED))return false;
     const uint32_t a[]={p.stage,p.bufferMask,p.writeMask,p.imageUintMask,p.instanceMask,p.varyingCount,p.framebufferMask,
         p.textureBindings,p.textureCount,p.sampleMask,p.samplerMask,p.explicitSamplerMask,p.cubeSamplerMask,
         p.fetchMask,p.queryMask,p.implicitSamplerMask,p.constantSamplerMask,p.constantImplicitSamplerMask,
         p.constantExplicitSamplerMask,p.constantCubeSamplerMask,p.colorMask,p.multisampleMask,p.depthTextureMask,p.volumeMask,p.imageblockMask,p.imageblockBindings,p.imageblockSampleBytes,
-        p.sampleFlags,p.attributeMask,p.constantWindowCount};
+        p.sampleFlags&QGPU_SAMPLE_FLAGS,p.attributeMask,p.constantWindowCount};
     const uint32_t b[]={w.stage,w.bufferMask,w.writeMask,w.imageUintMask,w.instanceMask,w.varyingCount,w.framebufferMask,
         w.textureBindings,w.textureCount,w.sampleMask,w.samplerMask,w.explicitSamplerMask,w.cubeSamplerMask,
         w.fetchMask,w.queryMask,w.implicitSamplerMask,w.constantSamplerMask,w.constantImplicitSamplerMask,
         w.constantExplicitSamplerMask,w.constantCubeSamplerMask,w.colorMask,w.multisampleMask,w.depthTextureMask,w.volumeMask,w.imageblockMask,w.imageblockBindings,w.imageblockSampleBytes,
-        w.sampleFlags,w.attributeMask,w.constantWindowCount};
+        w.sampleFlags&QGPU_SAMPLE_FLAGS,w.attributeMask,w.constantWindowCount};
     if(!sameBytes(a,b,sizeof(a)) || !sameBytes(p.strides,w.strides,sizeof(p.strides)) ||
         !sameBytes(p.constantWindows,w.constantWindows,sizeof(p.constantWindows)) ||
         !sameBytes(p.constantSamplerSlots,w.constantSamplerSlots,sizeof(p.constantSamplerSlots)) ||
@@ -148,6 +149,7 @@ inline bool valid(const QGPUProgramImage &image, uint64_t registry) {
         return emptyVariant(image.msaa) && emptyVariant(image.constantWindow) && emptyVariant(image.msaaConstantWindow);
     }
     if (m.stage!=p.stage || !(m.sampleFlags&QGPU_SAMPLE_MSAA) || (m.flags&QGPU_CONSTANT_WINDOWS_REQUIRED) || !validDescription(m) ||
+        bool(p.sampleFlags&QGPU_FRONT_FACE_REG_MASK)!=bool(m.sampleFlags&QGPU_FRONT_FACE_REG_MASK) ||
         m.bufferMask!=p.bufferMask || m.writeMask!=p.writeMask || m.instanceMask!=p.instanceMask || m.varyingCount!=p.varyingCount || m.framebufferMask!=p.framebufferMask || m.textureBindings!=p.textureBindings || m.bufferBindings!=p.bufferBindings ||
         ((m.flags^p.flags)&(QGPU_FRAMEBUFFER_TILE_ORIGIN|QGPU_TILE_SHADER|QGPU_SIMD_MATRIX))) return false;
     for (unsigned i=0;i<8;++i) if (m.strides[i]!=p.strides[i]) return false;
