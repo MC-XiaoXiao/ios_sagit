@@ -52,6 +52,7 @@ class Direct {
     std::map<std::string, nir_variable *> uniforms;
     std::map<LLVMValueRef, std::vector<NV>> tables;
     nir_variable *dynamicShared = nullptr;
+    nir_variable *quadShared = nullptr;
     unsigned sharedBytes = 0, privateBytes = 0;
     std::set<LLVMValueRef> resolving;
     std::vector<LLVMBasicBlockRef> blocks;
@@ -1281,6 +1282,38 @@ class Direct {
     void instruction(LLVMValueRef i);
     void interface(LLVMValueRef metadata);
     void flow();
+    nir_def *tileQuadShuffle(nir_def *source,unsigned mask) {
+        if(!mask)return source;
+        _nir_barrier_indices barrier{};
+        barrier.execution_scope=SCOPE_WORKGROUP;
+        barrier.memory_scope=SCOPE_WORKGROUP;
+        barrier.memory_modes=nir_var_mem_shared;
+        barrier.memory_semantics=NIR_MEMORY_ACQ_REL;
+        if(quadShared) {
+            // A wave can reuse the scratch only after all waves read the previous exchange.
+            _nir_build_barrier(&b,barrier);
+        } else {
+            const unsigned bytes=Shader::MaxComputeThreads*8;
+            if(sharedBytes>QGPU_MAX_THREADGROUP_BYTES-bytes)fail("NIR tile quad shared memory limit");
+            sharedBytes+=bytes;
+            quadShared=nir_variable_create(b.shader,nir_var_mem_shared,
+                glsl_array_type(glsl_vector_type(GLSL_TYPE_UINT,2),Shader::MaxComputeThreads,0),"_qtile_quad");
+        }
+        auto local=nir_load_local_invocation_id(&b),size=nir_load_workgroup_size(&b);
+        auto linear=[&](nir_def *x,nir_def *y) {return nir_iadd(&b,x,nir_imul(&b,y,c(size,0)));};
+        auto here=linear(c(local,0),c(local,1));
+        auto x=nir_ixor(&b,c(local,0),u(mask&1)),y=nir_ixor(&b,c(local,1),u(mask>>1));
+        auto inBounds=nir_iand(&b,nir_ult(&b,x,c(size,0)),nir_ult(&b,y,c(size,1)));
+        auto peer=nir_bcsel(&b,inBounds,linear(x,y),here);
+        auto scratch=nir_build_deref_var(&b,quadShared);
+        auto packed=nir_vec2(&b,nir_pack_32_2x16_split(&b,c(source,0),c(source,1)),
+                                nir_pack_32_2x16_split(&b,c(source,2),c(source,3)));
+        nir_store_deref(&b,nir_build_deref_array(&b,scratch,here),packed,3);
+        _nir_build_barrier(&b,barrier);
+        auto value=nir_load_deref(&b,nir_build_deref_array(&b,scratch,peer));
+        return nir_vec4(&b,nir_unpack_32_2x16_split_x(&b,c(value,0)),nir_unpack_32_2x16_split_y(&b,c(value,0)),
+                           nir_unpack_32_2x16_split_x(&b,c(value,1)),nir_unpack_32_2x16_split_y(&b,c(value,1)));
+    }
 
   public:
     QGPUProgramDescription reflection{};
@@ -1591,6 +1624,16 @@ void Direct::interface(LLVMValueRef metadata) {
             if (lanes(t) != 4)
                 raw = nir_channels(&b, raw, (1u << lanes(t)) - 1);
             value.def = nir_f2fN(&b, raw, bits(t));
+        } else if(!stage && has(md,"air.thread_index_in_quadgroup")) {
+            if(!systemInputs.insert("thread_index_in_quadgroup").second || (!integer(t,16) && !integer(t,32)))
+                fail("NIR quad group lane input");
+            if(imageblocks.empty())value.def=nir_iand_imm(&b,nir_load_local_invocation_index(&b),3);
+            else {
+                auto local=nir_load_local_invocation_id(&b);
+                value.def=nir_ior(&b,nir_iand_imm(&b,c(local,0),1),
+                    nir_ishl_imm(&b,nir_iand_imm(&b,c(local,1),1),1));
+            }
+            if(integer(t,16))value.def=nir_u2u16(&b,value.def);
         } else if (!stage && !computeInputSemantic([&](const char *key) {
                                   return has(md, std::string("air.") + key);
                               }).empty()) {
@@ -1648,6 +1691,16 @@ void Direct::call(LLVMValueRef i) {
         fail("NIR indirect/uninlined call");
     if (n.rfind("llvm.lifetime.", 0) == 0 || n.rfind("llvm.dbg.", 0) == 0)
         return;
+    if(n=="air.quad_shuffle_xor.v4f16") {
+        // Only the entry block proves that every workgroup invocation reaches the exchange.
+        if(stage || imageblocks.empty() || LLVMGetInstructionParent(i)!=LLVMGetEntryBasicBlock(f) ||
+           count!=2 || !half(t) || lanes(t)!=4 || LLVMTypeOf(LLVMGetOperand(i,0))!=t ||
+           !integer(LLVMTypeOf(LLVMGetOperand(i,1)),16) || !LLVMIsAConstantInt(LLVMGetOperand(i,1)))
+            fail("NIR tile quad shuffle signature or convergence");
+        const auto mask=number(LLVMGetOperand(i,1));
+        if(mask>3)fail("NIR tile quad shuffle mask");
+        set(i,tileQuadShuffle(arg(i,0),unsigned(mask)));return;
+    }
     if(matrixCall(i,n))return;
     AIRSIMD simd;
     if(airSIMD(n,simd)) {
