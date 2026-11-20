@@ -1,0 +1,766 @@
+{
+  "bundle_identifier": "com.apple.iokit.IONetworkingFamily",
+  "image_sha256": "aa65c36c486a8b5cb1d7a2d565d1d6b3cc228b3c172f8c69c5da664ee19832cf",
+  "architecture": "arm64",
+  "classes": {
+    "IONetworkController": {
+      "super": "IOService",
+      "instance_size": 272,
+      "vtable_slots": 233
+    },
+    "IOEthernetController": {
+      "super": "IONetworkController",
+      "instance_size": 280,
+      "vtable_slots": 250
+    },
+    "IONetworkInterface": {
+      "super": "IOService",
+      "instance_size": 272,
+      "vtable_slots": 221
+    },
+    "IOEthernetInterface": {
+      "super": "IONetworkInterface",
+      "instance_size": 328,
+      "vtable_slots": 221
+    }
+  },
+  "required_symbols": [
+    "__ZN18IONetworkInterface10handleOpenEP9IOServicejPv",
+    "__ZN18IONetworkInterface11handleCloseEP9IOServicej",
+    "__ZN18IONetworkInterface11inputPacketEP6__mbufjjPv",
+    "__ZN18IONetworkInterface13newUserClientEP4taskPvjPP12IOUserClient",
+    "__ZN18IONetworkInterface13setExtraFlagsEjj",
+    "__ZN18IONetworkInterface13setUnitNumberEt",
+    "__ZN18IONetworkInterface14addNetworkDataEP13IONetworkData",
+    "__ZN18IONetworkInterface15clearInputQueueEv",
+    "__ZN18IONetworkInterface15flushInputQueueEv",
+    "__ZN18IONetworkInterface16handleClientOpenEP9IOServicejPv",
+    "__ZN18IONetworkInterface16requestTerminateEP9IOServicej",
+    "__ZN18IONetworkInterface16setInterfaceTypeEh",
+    "__ZN18IONetworkInterface17handleClientCloseEP9IOServicej",
+    "__ZN18IONetworkInterface17removeNetworkDataEPK8OSSymbol",
+    "__ZN18IONetworkInterface17removeNetworkDataEPKc",
+    "__ZN18IONetworkInterface17setInterfaceStateEjj",
+    "__ZN18IONetworkInterface18enqueueInputPacketEP6__mbufP11IOMbufQueuej",
+    "__ZN18IONetworkInterface18setMaxTransferUnitEj",
+    "__ZN18IONetworkInterface19setInterfaceSubTypeEj",
+    "__ZN18IONetworkInterface20dequeueOutputPacketsEjPP6__mbufS2_PjPy",
+    "__ZN18IONetworkInterface20setMediaHeaderLengthEh",
+    "__ZN18IONetworkInterface21powerStateDidChangeToEmmP9IOService",
+    "__ZN18IONetworkInterface21registerOutputHandlerEP8OSObjectMS0_FjP6__mbufPvE",
+    "__ZN18IONetworkInterface21setMediaAddressLengthEh",
+    "__ZN18IONetworkInterface22powerStateWillChangeToEmmP9IOService",
+    "__ZN18IONetworkInterface23reportDataTransferRatesEyyyy",
+    "__ZN18IONetworkInterface24configureOutputPullModelEjjjjj",
+    "__ZN18IONetworkInterface27configureInputPacketPollingEjj",
+    "__ZN18IONetworkInterface36dequeueOutputPacketsWithServiceClassEj18IOMbufServiceClassPP6__mbufS3_PjPy",
+    "__ZN18IONetworkInterface4lockEv",
+    "__ZN18IONetworkInterface6unlockEv",
+    "__ZN18IONetworkInterface7messageEjP9IOServicePv",
+    "__ZN18IONetworkInterface8setFlagsEtt",
+    "__ZN18IONetworkInterface9initIfnetEP5ifnet",
+    "__ZN19IOEthernetInterface10gMetaClassE",
+    "__ZN19IOEthernetInterface10inputEventEjPv",
+    "__ZN19IOEthernetInterface13willTerminateEP9IOServicej",
+    "__ZN19IOEthernetInterface15initIfnetParamsEP17ifnet_init_params",
+    "__ZN19IOEthernetInterface17controllerDidOpenEP19IONetworkController",
+    "__ZN19IOEthernetInterface18feedPacketInputTapEP6__mbuf",
+    "__ZN19IOEthernetInterface19controllerWillCloseEP19IONetworkController",
+    "__ZN19IOEthernetInterface19feedPacketOutputTapEP6__mbuf",
+    "__ZN19IOEthernetInterface29controllerDidChangePowerStateEP19IONetworkControllermjP9IOService",
+    "__ZN19IOEthernetInterface30controllerWillChangePowerStateEP19IONetworkControllermjP9IOService",
+    "__ZN19IOEthernetInterface4freeEv",
+    "__ZN19IOEthernetInterface4initEP19IONetworkController",
+    "__ZN19IOEthernetInterfaceC2EPK11OSMetaClass",
+    "__ZN19IOEthernetInterfaceD2Ev",
+    "__ZN19IONetworkController10copyPacketEP6__mbufj",
+    "__ZN19IONetworkController10freePacketEP6__mbufj",
+    "__ZN19IONetworkController10handleOpenEP9IOServicejPv",
+    "__ZN19IONetworkController10sendPacketEPvj",
+    "__ZN19IONetworkController11handleCloseEP9IOServicej",
+    "__ZN19IONetworkController11outputStartEP18IONetworkInterfacej",
+    "__ZN19IONetworkController12selectMediumEPK15IONetworkMedium",
+    "__ZN19IONetworkController13receivePacketEPvPjj",
+    "__ZN19IONetworkController13replacePacketEPP6__mbufj",
+    "__ZN19IONetworkController13setLinkStatusEjPK15IONetworkMediumyP6OSData",
+    "__ZN19IONetworkController14allocatePacketEj",
+    "__ZN19IONetworkController14createWorkLoopEv",
+    "__ZN19IONetworkController14executeCommandEP8OSObjectPFiPvS2_S2_S2_S2_ES2_S2_S2_S2_S2_",
+    "__ZN19IONetworkController15attachInterfaceEPP18IONetworkInterfaceb",
+    "__ZN19IONetworkController15detachInterfaceEP18IONetworkInterfaceb",
+    "__ZN19IONetworkController15setDebuggerModeEb",
+    "__ZN19IONetworkController16pollInputPacketsEP18IONetworkInterfacejP11IOMbufQueuePv",
+    "__ZN19IONetworkController16setMaxPacketSizeEj",
+    "__ZN19IONetworkController17createOutputQueueEv",
+    "__ZN19IONetworkController17getChecksumDemandEP6__mbufjPjPvS3_",
+    "__ZN19IONetworkController17setAggressivenessEmm",
+    "__ZN19IONetworkController17setChecksumResultEP6__mbufjjjjj",
+    "__ZN19IONetworkController17setSelectedMediumEPK15IONetworkMedium",
+    "__ZN19IONetworkController18configureInterfaceEP18IONetworkInterface",
+    "__ZN19IONetworkController18getChecksumSupportEPjjb",
+    "__ZN19IONetworkController18releaseFreePacketsEv",
+    "__ZN19IONetworkController18setHardwareAssistsEjj",
+    "__ZN19IONetworkController18systemWillShutdownEj",
+    "__ZN19IONetworkController19replaceOrCopyPacketEPP6__mbufjPb",
+    "__ZN19IONetworkController20allocatePacketNoWaitEj",
+    "__ZN19IONetworkController20attachDebuggerClientEPP16IOKernelDebugger",
+    "__ZN19IONetworkController20detachDebuggerClientEP16IOKernelDebugger",
+    "__ZN19IONetworkController20selectMediumWithNameEPK8OSSymbol",
+    "__ZN19IONetworkController21getDebuggerLinkStatusEv",
+    "__ZN19IONetworkController23publishMediumDictionaryEPK12OSDictionary",
+    "__ZN19IONetworkController23registerWithPolicyMakerEP9IOService",
+    "__ZN19IONetworkController27setInputPacketPollingEnableEP18IONetworkInterfaceb",
+    "__ZN19IONetworkController28networkInterfaceNotificationEP18IONetworkInterfacejPv",
+    "__ZN19IONetworkController5startEP9IOService",
+    "__ZN19IONetworkController6enableEP16IOKernelDebugger",
+    "__ZN19IONetworkController6enableEP9IOService",
+    "__ZN19IONetworkController7disableEP16IOKernelDebugger",
+    "__ZN19IONetworkController7disableEP9IOService",
+    "__ZN19IONetworkController7messageEjP9IOServicePv",
+    "__ZN19IONetworkController7prepareEv",
+    "__ZN19IONetworkController8doEnableEP9IOService",
+    "__ZN19IONetworkController9doDisableEP9IOService",
+    "__ZN20IOEthernetController10gMetaClassE",
+    "__ZN20IOEthernetController10setVlanTagEP6__mbufj",
+    "__ZN20IOEthernetController16getVlanTagDemandEP6__mbufPj",
+    "__ZN20IOEthernetController17publishPropertiesEv",
+    "__ZN20IOEthernetController18enablePacketFilterEPK8OSSymboljjj",
+    "__ZN20IOEthernetController18getHardwareAddressEPvPj",
+    "__ZN20IOEthernetController18setHardwareAddressEPK17IOEthernetAddress",
+    "__ZN20IOEthernetController18setHardwareAddressEPKvj",
+    "__ZN20IOEthernetController18setPromiscuousModeEb",
+    "__ZN20IOEthernetController19disablePacketFilterEPK8OSSymboljjj",
+    "__ZN20IOEthernetController20cleanupTransmitQueueEj",
+    "__ZN20IOEthernetController20setWakeOnMagicPacketEb",
+    "__ZN20IOEthernetController21setAVBControllerStateE28IOEthernetControllerAVBState",
+    "__ZN20IOEthernetController22transmitTimeSyncPacketEPNS_19IOEthernetAVBPacketEy",
+    "__ZN20IOEthernetController23transmitRealtimePacketsEjPPNS_19IOEthernetAVBPacketEjbPj",
+    "__ZN20IOEthernetController29getRealtimeReceiveQueueFilterEjPNS_33IOEthernetAVBIngressFilterElementEPj",
+    "__ZN20IOEthernetController29setRealtimeReceiveQueueFilterEjPNS_33IOEthernetAVBIngressFilterElementEj",
+    "__ZN20IOEthernetController36setRealtimeReceiveDestinationMACListEjP17IOEthernetAddressi",
+    "__ZN20IOEthernetController36setRealtimeReceiveQueuePacketHandlerEjPFvPvPNS_19IOEthernetAVBPacketEES0_",
+    "__ZN20IOEthernetController4initEP12OSDictionary",
+    "__ZN20IOEthernetControllerC2EPK11OSMetaClass",
+    "__ZN20IOEthernetControllerD2Ev",
+    "__ZNK18IONetworkInterface12handleIsOpenEPK9IOService",
+    "__ZNK18IONetworkInterface12isRegisteredEv",
+    "__ZNK18IONetworkInterface13getControllerEv",
+    "__ZNK18IONetworkInterface13getExtraFlagsEv",
+    "__ZNK18IONetworkInterface13getUnitNumberEv",
+    "__ZNK18IONetworkInterface14getNetworkDataEPK8OSSymbol",
+    "__ZNK18IONetworkInterface14getNetworkDataEPKc",
+    "__ZNK18IONetworkInterface16getInterfaceTypeEv",
+    "__ZNK18IONetworkInterface17getInterfaceStateEv",
+    "__ZNK18IONetworkInterface18getMaxTransferUnitEv",
+    "__ZNK18IONetworkInterface18isPrimaryInterfaceEv",
+    "__ZNK18IONetworkInterface19serializePropertiesEP11OSSerialize",
+    "__ZNK18IONetworkInterface20getMediaHeaderLengthEv",
+    "__ZNK18IONetworkInterface21getMediaAddressLengthEv",
+    "__ZNK18IONetworkInterface8getFlagsEv",
+    "__ZNK18IONetworkInterface8getIfnetEv",
+    "__ZNK19IOEthernetInterface13getNamePrefixEv",
+    "__ZNK19IONetworkController11getFeaturesEv",
+    "__ZNK19IONetworkController12handleIsOpenEPK9IOService",
+    "__ZNK19IONetworkController14getCommandGateEv",
+    "__ZNK19IONetworkController14getOutputQueueEv",
+    "__ZNK19IONetworkController14newModelStringEv",
+    "__ZNK19IONetworkController15newVendorStringEv",
+    "__ZNK19IONetworkController16getCommandClientEv",
+    "__ZNK19IONetworkController16getOutputHandlerEv",
+    "__ZNK19IONetworkController17getSelectedMediumEv",
+    "__ZNK19IONetworkController17newRevisionStringEv",
+    "__ZNK19IONetworkController19getMediumDictionaryEv",
+    "__ZNK19IONetworkController20copyMediumDictionaryEv",
+    "__ZNK19IONetworkController26getPacketBufferConstraintsEP25IOPacketBufferConstraints",
+    "__ZNK20IOEthernetController16getMaxPacketSizeEPj",
+    "__ZNK20IOEthernetController16getMinPacketSizeEPj",
+    "__ZNK20IOEthernetController16getPacketFiltersEPK8OSSymbolPj",
+    "__ZNK20IOEthernetController16getPacketFiltersEPj",
+    "__ZTV19IOEthernetInterface",
+    "__ZTV20IOEthernetController"
+  ],
+  "virtual_symbols": {
+    "__ZN18IONetworkInterface10handleOpenEP9IOServicejPv": {
+      "class": "IOEthernetInterface",
+      "slot": 91
+    },
+    "__ZN18IONetworkInterface11handleCloseEP9IOServicej": {
+      "class": "IOEthernetInterface",
+      "slot": 92
+    },
+    "__ZN18IONetworkInterface11inputPacketEP6__mbufjjPv": {
+      "class": "IOEthernetInterface",
+      "slot": 173
+    },
+    "__ZN18IONetworkInterface13newUserClientEP4taskPvjPP12IOUserClient": {
+      "class": "IOEthernetInterface",
+      "slot": 141
+    },
+    "__ZN18IONetworkInterface13setExtraFlagsEjj": {
+      "class": "IOEthernetInterface",
+      "slot": 194
+    },
+    "__ZN18IONetworkInterface13setUnitNumberEt": {
+      "class": "IOEthernetInterface",
+      "slot": 197
+    },
+    "__ZN18IONetworkInterface14addNetworkDataEP13IONetworkData": {
+      "class": "IOEthernetInterface",
+      "slot": 186
+    },
+    "__ZN18IONetworkInterface15clearInputQueueEv": {
+      "class": "IOEthernetInterface",
+      "slot": 175
+    },
+    "__ZN18IONetworkInterface15flushInputQueueEv": {
+      "class": "IOEthernetInterface",
+      "slot": 174
+    },
+    "__ZN18IONetworkInterface16handleClientOpenEP9IOServicejPv": {
+      "class": "IOEthernetInterface",
+      "slot": 205
+    },
+    "__ZN18IONetworkInterface16requestTerminateEP9IOServicej": {
+      "class": "IOEthernetInterface",
+      "slot": 75
+    },
+    "__ZN18IONetworkInterface16setInterfaceTypeEh": {
+      "class": "IOEthernetInterface",
+      "slot": 191
+    },
+    "__ZN18IONetworkInterface17handleClientCloseEP9IOServicej": {
+      "class": "IOEthernetInterface",
+      "slot": 206
+    },
+    "__ZN18IONetworkInterface17removeNetworkDataEPK8OSSymbol": {
+      "class": "IOEthernetInterface",
+      "slot": 187
+    },
+    "__ZN18IONetworkInterface17removeNetworkDataEPKc": {
+      "class": "IOEthernetInterface",
+      "slot": 188
+    },
+    "__ZN18IONetworkInterface17setInterfaceStateEjj": {
+      "class": "IOEthernetInterface",
+      "slot": 207
+    },
+    "__ZN18IONetworkInterface18enqueueInputPacketEP6__mbufP11IOMbufQueuej": {
+      "class": "IOEthernetInterface",
+      "slot": 220
+    },
+    "__ZN18IONetworkInterface18setMaxTransferUnitEj": {
+      "class": "IOEthernetInterface",
+      "slot": 192
+    },
+    "__ZN18IONetworkInterface20dequeueOutputPacketsEjPP6__mbufS2_PjPy": {
+      "class": "IOEthernetInterface",
+      "slot": 218
+    },
+    "__ZN18IONetworkInterface20setMediaHeaderLengthEh": {
+      "class": "IOEthernetInterface",
+      "slot": 196
+    },
+    "__ZN18IONetworkInterface21powerStateDidChangeToEmmP9IOService": {
+      "class": "IOEthernetInterface",
+      "slot": 160
+    },
+    "__ZN18IONetworkInterface21registerOutputHandlerEP8OSObjectMS0_FjP6__mbufPvE": {
+      "class": "IOEthernetInterface",
+      "slot": 177
+    },
+    "__ZN18IONetworkInterface21setMediaAddressLengthEh": {
+      "class": "IOEthernetInterface",
+      "slot": 195
+    },
+    "__ZN18IONetworkInterface22powerStateWillChangeToEmmP9IOService": {
+      "class": "IOEthernetInterface",
+      "slot": 159
+    },
+    "__ZN18IONetworkInterface23reportDataTransferRatesEyyyy": {
+      "class": "IOEthernetInterface",
+      "slot": 217
+    },
+    "__ZN18IONetworkInterface24configureOutputPullModelEjjjjj": {
+      "class": "IOEthernetInterface",
+      "slot": 215
+    },
+    "__ZN18IONetworkInterface27configureInputPacketPollingEjj": {
+      "class": "IOEthernetInterface",
+      "slot": 216
+    },
+    "__ZN18IONetworkInterface36dequeueOutputPacketsWithServiceClassEj18IOMbufServiceClassPP6__mbufS3_PjPy": {
+      "class": "IOEthernetInterface",
+      "slot": 219
+    },
+    "__ZN18IONetworkInterface4lockEv": {
+      "class": "IOEthernetInterface",
+      "slot": 198
+    },
+    "__ZN18IONetworkInterface6unlockEv": {
+      "class": "IOEthernetInterface",
+      "slot": 199
+    },
+    "__ZN18IONetworkInterface7messageEjP9IOServicePv": {
+      "class": "IOEthernetInterface",
+      "slot": 132
+    },
+    "__ZN18IONetworkInterface8setFlagsEtt": {
+      "class": "IOEthernetInterface",
+      "slot": 193
+    },
+    "__ZN18IONetworkInterface9initIfnetEP5ifnet": {
+      "class": "IOEthernetInterface",
+      "slot": 204
+    },
+    "__ZN19IOEthernetInterface10inputEventEjPv": {
+      "class": "IOEthernetInterface",
+      "slot": 176
+    },
+    "__ZN19IOEthernetInterface13willTerminateEP9IOServicej": {
+      "class": "IOEthernetInterface",
+      "slot": 76
+    },
+    "__ZN19IOEthernetInterface15initIfnetParamsEP17ifnet_init_params": {
+      "class": "IOEthernetInterface",
+      "slot": 214
+    },
+    "__ZN19IOEthernetInterface17controllerDidOpenEP19IONetworkController": {
+      "class": "IOEthernetInterface",
+      "slot": 200
+    },
+    "__ZN19IOEthernetInterface18feedPacketInputTapEP6__mbuf": {
+      "class": "IOEthernetInterface",
+      "slot": 212
+    },
+    "__ZN19IOEthernetInterface19controllerWillCloseEP19IONetworkController": {
+      "class": "IOEthernetInterface",
+      "slot": 201
+    },
+    "__ZN19IOEthernetInterface19feedPacketOutputTapEP6__mbuf": {
+      "class": "IOEthernetInterface",
+      "slot": 213
+    },
+    "__ZN19IOEthernetInterface29controllerDidChangePowerStateEP19IONetworkControllermjP9IOService": {
+      "class": "IOEthernetInterface",
+      "slot": 209
+    },
+    "__ZN19IOEthernetInterface30controllerWillChangePowerStateEP19IONetworkControllermjP9IOService": {
+      "class": "IOEthernetInterface",
+      "slot": 208
+    },
+    "__ZN19IOEthernetInterface4freeEv": {
+      "class": "IOEthernetInterface",
+      "slot": 14
+    },
+    "__ZN19IOEthernetInterface4initEP19IONetworkController": {
+      "class": "IOEthernetInterface",
+      "slot": 169
+    },
+    "__ZN19IONetworkController10copyPacketEP6__mbufj": {
+      "class": "IOEthernetController",
+      "slot": 196
+    },
+    "__ZN19IONetworkController10freePacketEP6__mbufj": {
+      "class": "IOEthernetController",
+      "slot": 199
+    },
+    "__ZN19IONetworkController10handleOpenEP9IOServicejPv": {
+      "class": "IOEthernetController",
+      "slot": 91
+    },
+    "__ZN19IONetworkController10sendPacketEPvj": {
+      "class": "IOEthernetController",
+      "slot": 224
+    },
+    "__ZN19IONetworkController11handleCloseEP9IOServicej": {
+      "class": "IOEthernetController",
+      "slot": 92
+    },
+    "__ZN19IONetworkController11outputStartEP18IONetworkInterfacej": {
+      "class": "IOEthernetController",
+      "slot": 227
+    },
+    "__ZN19IONetworkController12selectMediumEPK15IONetworkMedium": {
+      "class": "IOEthernetController",
+      "slot": 188
+    },
+    "__ZN19IONetworkController13receivePacketEPvPjj": {
+      "class": "IOEthernetController",
+      "slot": 223
+    },
+    "__ZN19IONetworkController13replacePacketEPP6__mbufj": {
+      "class": "IOEthernetController",
+      "slot": 197
+    },
+    "__ZN19IONetworkController13setLinkStatusEjPK15IONetworkMediumyP6OSData": {
+      "class": "IOEthernetController",
+      "slot": 206
+    },
+    "__ZN19IONetworkController14allocatePacketEj": {
+      "class": "IOEthernetController",
+      "slot": 195
+    },
+    "__ZN19IONetworkController14createWorkLoopEv": {
+      "class": "IOEthernetController",
+      "slot": 208
+    },
+    "__ZN19IONetworkController14executeCommandEP8OSObjectPFiPvS2_S2_S2_S2_ES2_S2_S2_S2_S2_": {
+      "class": "IOEthernetController",
+      "slot": 168
+    },
+    "__ZN19IONetworkController15attachInterfaceEPP18IONetworkInterfaceb": {
+      "class": "IOEthernetController",
+      "slot": 214
+    },
+    "__ZN19IONetworkController15detachInterfaceEP18IONetworkInterfaceb": {
+      "class": "IOEthernetController",
+      "slot": 215
+    },
+    "__ZN19IONetworkController15setDebuggerModeEb": {
+      "class": "IOEthernetController",
+      "slot": 226
+    },
+    "__ZN19IONetworkController16pollInputPacketsEP18IONetworkInterfacejP11IOMbufQueuePv": {
+      "class": "IOEthernetController",
+      "slot": 229
+    },
+    "__ZN19IONetworkController16setMaxPacketSizeEj": {
+      "class": "IOEthernetController",
+      "slot": 185
+    },
+    "__ZN19IONetworkController17createOutputQueueEv": {
+      "class": "IOEthernetController",
+      "slot": 218
+    },
+    "__ZN19IONetworkController17getChecksumDemandEP6__mbufjPjPvS3_": {
+      "class": "IOEthernetController",
+      "slot": 203
+    },
+    "__ZN19IONetworkController17setAggressivenessEmm": {
+      "class": "IOEthernetController",
+      "slot": 150
+    },
+    "__ZN19IONetworkController17setChecksumResultEP6__mbufjjjjj": {
+      "class": "IOEthernetController",
+      "slot": 202
+    },
+    "__ZN19IONetworkController17setSelectedMediumEPK15IONetworkMedium": {
+      "class": "IOEthernetController",
+      "slot": 205
+    },
+    "__ZN19IONetworkController18configureInterfaceEP18IONetworkInterface": {
+      "class": "IOEthernetController",
+      "slot": 217
+    },
+    "__ZN19IONetworkController18getChecksumSupportEPjjb": {
+      "class": "IOEthernetController",
+      "slot": 201
+    },
+    "__ZN19IONetworkController18releaseFreePacketsEv": {
+      "class": "IOEthernetController",
+      "slot": 200
+    },
+    "__ZN19IONetworkController18setHardwareAssistsEjj": {
+      "class": "IOEthernetController",
+      "slot": 232
+    },
+    "__ZN19IONetworkController18systemWillShutdownEj": {
+      "class": "IOEthernetController",
+      "slot": 79
+    },
+    "__ZN19IONetworkController19replaceOrCopyPacketEPP6__mbufjPb": {
+      "class": "IOEthernetController",
+      "slot": 198
+    },
+    "__ZN19IONetworkController20allocatePacketNoWaitEj": {
+      "class": "IOEthernetController",
+      "slot": 231
+    },
+    "__ZN19IONetworkController20attachDebuggerClientEPP16IOKernelDebugger": {
+      "class": "IOEthernetController",
+      "slot": 221
+    },
+    "__ZN19IONetworkController20detachDebuggerClientEP16IOKernelDebugger": {
+      "class": "IOEthernetController",
+      "slot": 222
+    },
+    "__ZN19IONetworkController20selectMediumWithNameEPK8OSSymbol": {
+      "class": "IOEthernetController",
+      "slot": 189
+    },
+    "__ZN19IONetworkController21getDebuggerLinkStatusEv": {
+      "class": "IOEthernetController",
+      "slot": 225
+    },
+    "__ZN19IONetworkController23publishMediumDictionaryEPK12OSDictionary": {
+      "class": "IOEthernetController",
+      "slot": 204
+    },
+    "__ZN19IONetworkController23registerWithPolicyMakerEP9IOService": {
+      "class": "IOEthernetController",
+      "slot": 207
+    },
+    "__ZN19IONetworkController27setInputPacketPollingEnableEP18IONetworkInterfaceb": {
+      "class": "IOEthernetController",
+      "slot": 228
+    },
+    "__ZN19IONetworkController28networkInterfaceNotificationEP18IONetworkInterfacejPv": {
+      "class": "IOEthernetController",
+      "slot": 230
+    },
+    "__ZN19IONetworkController5startEP9IOService": {
+      "class": "IOEthernetController",
+      "slot": 86
+    },
+    "__ZN19IONetworkController6enableEP16IOKernelDebugger": {
+      "class": "IOEthernetController",
+      "slot": 219
+    },
+    "__ZN19IONetworkController6enableEP9IOService": {
+      "class": "IOEthernetController",
+      "slot": 183
+    },
+    "__ZN19IONetworkController7disableEP16IOKernelDebugger": {
+      "class": "IOEthernetController",
+      "slot": 220
+    },
+    "__ZN19IONetworkController7disableEP9IOService": {
+      "class": "IOEthernetController",
+      "slot": 184
+    },
+    "__ZN19IONetworkController7messageEjP9IOServicePv": {
+      "class": "IOEthernetController",
+      "slot": 132
+    },
+    "__ZN19IONetworkController7prepareEv": {
+      "class": "IOEthernetController",
+      "slot": 209
+    },
+    "__ZN19IONetworkController8doEnableEP9IOService": {
+      "class": "IOEthernetController",
+      "slot": 178
+    },
+    "__ZN19IONetworkController9doDisableEP9IOService": {
+      "class": "IOEthernetController",
+      "slot": 179
+    },
+    "__ZN20IOEthernetController10setVlanTagEP6__mbufj": {
+      "class": "IOEthernetController",
+      "slot": 241
+    },
+    "__ZN20IOEthernetController16getVlanTagDemandEP6__mbufPj": {
+      "class": "IOEthernetController",
+      "slot": 240
+    },
+    "__ZN20IOEthernetController17publishPropertiesEv": {
+      "class": "IOEthernetController",
+      "slot": 210
+    },
+    "__ZN20IOEthernetController18enablePacketFilterEPK8OSSymboljjj": {
+      "class": "IOEthernetController",
+      "slot": 191
+    },
+    "__ZN20IOEthernetController18getHardwareAddressEPvPj": {
+      "class": "IOEthernetController",
+      "slot": 181
+    },
+    "__ZN20IOEthernetController18setHardwareAddressEPK17IOEthernetAddress": {
+      "class": "IOEthernetController",
+      "slot": 235
+    },
+    "__ZN20IOEthernetController18setHardwareAddressEPKvj": {
+      "class": "IOEthernetController",
+      "slot": 182
+    },
+    "__ZN20IOEthernetController18setPromiscuousModeEb": {
+      "class": "IOEthernetController",
+      "slot": 238
+    },
+    "__ZN20IOEthernetController19disablePacketFilterEPK8OSSymboljjj": {
+      "class": "IOEthernetController",
+      "slot": 192
+    },
+    "__ZN20IOEthernetController20cleanupTransmitQueueEj": {
+      "class": "IOEthernetController",
+      "slot": 244
+    },
+    "__ZN20IOEthernetController20setWakeOnMagicPacketEb": {
+      "class": "IOEthernetController",
+      "slot": 239
+    },
+    "__ZN20IOEthernetController21setAVBControllerStateE28IOEthernetControllerAVBState": {
+      "class": "IOEthernetController",
+      "slot": 242
+    },
+    "__ZN20IOEthernetController22transmitTimeSyncPacketEPNS_19IOEthernetAVBPacketEy": {
+      "class": "IOEthernetController",
+      "slot": 249
+    },
+    "__ZN20IOEthernetController23transmitRealtimePacketsEjPPNS_19IOEthernetAVBPacketEjbPj": {
+      "class": "IOEthernetController",
+      "slot": 243
+    },
+    "__ZN20IOEthernetController29getRealtimeReceiveQueueFilterEjPNS_33IOEthernetAVBIngressFilterElementEPj": {
+      "class": "IOEthernetController",
+      "slot": 246
+    },
+    "__ZN20IOEthernetController29setRealtimeReceiveQueueFilterEjPNS_33IOEthernetAVBIngressFilterElementEj": {
+      "class": "IOEthernetController",
+      "slot": 245
+    },
+    "__ZN20IOEthernetController36setRealtimeReceiveDestinationMACListEjP17IOEthernetAddressi": {
+      "class": "IOEthernetController",
+      "slot": 248
+    },
+    "__ZN20IOEthernetController36setRealtimeReceiveQueuePacketHandlerEjPFvPvPNS_19IOEthernetAVBPacketEES0_": {
+      "class": "IOEthernetController",
+      "slot": 247
+    },
+    "__ZN20IOEthernetController4initEP12OSDictionary": {
+      "class": "IOEthernetController",
+      "slot": 21
+    },
+    "__ZNK18IONetworkInterface12handleIsOpenEPK9IOService": {
+      "class": "IOEthernetInterface",
+      "slot": 93
+    },
+    "__ZNK18IONetworkInterface12isRegisteredEv": {
+      "class": "IOEthernetInterface",
+      "slot": 170
+    },
+    "__ZNK18IONetworkInterface13getControllerEv": {
+      "class": "IOEthernetInterface",
+      "slot": 172
+    },
+    "__ZNK18IONetworkInterface13getExtraFlagsEv": {
+      "class": "IOEthernetInterface",
+      "slot": 182
+    },
+    "__ZNK18IONetworkInterface13getUnitNumberEv": {
+      "class": "IOEthernetInterface",
+      "slot": 185
+    },
+    "__ZNK18IONetworkInterface14getNetworkDataEPK8OSSymbol": {
+      "class": "IOEthernetInterface",
+      "slot": 190
+    },
+    "__ZNK18IONetworkInterface14getNetworkDataEPKc": {
+      "class": "IOEthernetInterface",
+      "slot": 189
+    },
+    "__ZNK18IONetworkInterface16getInterfaceTypeEv": {
+      "class": "IOEthernetInterface",
+      "slot": 179
+    },
+    "__ZNK18IONetworkInterface17getInterfaceStateEv": {
+      "class": "IOEthernetInterface",
+      "slot": 171
+    },
+    "__ZNK18IONetworkInterface18getMaxTransferUnitEv": {
+      "class": "IOEthernetInterface",
+      "slot": 180
+    },
+    "__ZNK18IONetworkInterface18isPrimaryInterfaceEv": {
+      "class": "IOEthernetInterface",
+      "slot": 168
+    },
+    "__ZNK18IONetworkInterface19serializePropertiesEP11OSSerialize": {
+      "class": "IOEthernetInterface",
+      "slot": 43
+    },
+    "__ZNK18IONetworkInterface20getMediaHeaderLengthEv": {
+      "class": "IOEthernetInterface",
+      "slot": 184
+    },
+    "__ZNK18IONetworkInterface21getMediaAddressLengthEv": {
+      "class": "IOEthernetInterface",
+      "slot": 183
+    },
+    "__ZNK18IONetworkInterface8getFlagsEv": {
+      "class": "IOEthernetInterface",
+      "slot": 181
+    },
+    "__ZNK18IONetworkInterface8getIfnetEv": {
+      "class": "IOEthernetInterface",
+      "slot": 203
+    },
+    "__ZNK19IOEthernetInterface13getNamePrefixEv": {
+      "class": "IOEthernetInterface",
+      "slot": 178
+    },
+    "__ZNK19IONetworkController11getFeaturesEv": {
+      "class": "IOEthernetController",
+      "slot": 170
+    },
+    "__ZNK19IONetworkController12handleIsOpenEPK9IOService": {
+      "class": "IOEthernetController",
+      "slot": 93
+    },
+    "__ZNK19IONetworkController14getCommandGateEv": {
+      "class": "IOEthernetController",
+      "slot": 180
+    },
+    "__ZNK19IONetworkController14getOutputQueueEv": {
+      "class": "IOEthernetController",
+      "slot": 193
+    },
+    "__ZNK19IONetworkController14newModelStringEv": {
+      "class": "IOEthernetController",
+      "slot": 172
+    },
+    "__ZNK19IONetworkController15newVendorStringEv": {
+      "class": "IOEthernetController",
+      "slot": 171
+    },
+    "__ZNK19IONetworkController16getCommandClientEv": {
+      "class": "IOEthernetController",
+      "slot": 211
+    },
+    "__ZNK19IONetworkController16getOutputHandlerEv": {
+      "class": "IOEthernetController",
+      "slot": 177
+    },
+    "__ZNK19IONetworkController17getSelectedMediumEv": {
+      "class": "IOEthernetController",
+      "slot": 174
+    },
+    "__ZNK19IONetworkController17newRevisionStringEv": {
+      "class": "IOEthernetController",
+      "slot": 173
+    },
+    "__ZNK19IONetworkController19getMediumDictionaryEv": {
+      "class": "IOEthernetController",
+      "slot": 175
+    },
+    "__ZNK19IONetworkController20copyMediumDictionaryEv": {
+      "class": "IOEthernetController",
+      "slot": 176
+    },
+    "__ZNK19IONetworkController26getPacketBufferConstraintsEP25IOPacketBufferConstraints": {
+      "class": "IOEthernetController",
+      "slot": 194
+    },
+    "__ZNK20IOEthernetController16getMaxPacketSizeEPj": {
+      "class": "IOEthernetController",
+      "slot": 186
+    },
+    "__ZNK20IOEthernetController16getMinPacketSizeEPj": {
+      "class": "IOEthernetController",
+      "slot": 187
+    },
+    "__ZNK20IOEthernetController16getPacketFiltersEPK8OSSymbolPj": {
+      "class": "IOEthernetController",
+      "slot": 190
+    },
+    "__ZNK20IOEthernetController16getPacketFiltersEPj": {
+      "class": "IOEthernetController",
+      "slot": 233
+    }
+  },
+  "function_bindings": {
+    "__ZN18IONetworkInterface19setInterfaceSubTypeEj": {
+      "address": "0xfffffff0058e4e3c",
+      "bytes": "084840f9680000b5098440f9211901b91f0100f1e0179f1ac0035fd6"
+    }
+  }
+}

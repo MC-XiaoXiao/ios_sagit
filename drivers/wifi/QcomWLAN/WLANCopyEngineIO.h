@@ -12,8 +12,8 @@ template<class IO,unsigned Count,bool Receive> class CopyEngineIO {
     CopyEngineRing<Count> ledger;
     volatile uint8_t *descriptors = nullptr;
     uint32_t capacities[Count]{};
-    uint32_t base = 0;
-    unsigned producer = 0, consumer = 0, maximum = 0;
+    uint32_t base = 0, doorbell = 0;
+    unsigned producer = 0, consumer = 0, maximum = 0, engineID = 0;
     uint64_t generation = 0;
     bool configured = false, fault = false;
     void *ringOwner = nullptr;
@@ -39,22 +39,32 @@ public:
         if (engine >= CopyEngineCount || engine == 6 || !epoch || !maximumBytes || maximumBytes > UINT16_MAX ||
             ring.currentState() != DMAState::Allocated || ring.capacity() != Count * sizeof(CEDescriptor) ||
             !ring.bytes() || !validDMA(ring.busAddress(),ring.capacity(),8)) return Result::Invalid;
-        auto result = io.isolated(epoch); if (result != Result::Success) return result;
         base = 0x240000 + engine * 0x1000;
-        // Only stopped, empty rings may adopt a fresh memory allocation.
-        if (io.read(base + Producer) || io.read(base + Consumer)) return Result::Busy;
-        result = ledger.begin(epoch); if (result != Result::Success) return result;
+        engineID = engine;
+        doorbell = Receive ? base + Producer : 0x32000 + engine * 4;
+        const auto cursor = io.read(base + Consumer);
+        // WCN3990 enables WMI before host CE initialization. Only an empty
+        // host ring with no existing backing memory can be claimed here.
+        const auto high = io.read(base + BaseHigh);
+        if (cursor >= Count || io.read(base + Producer) != cursor || io.read(base + Size) ||
+            io.read(base + BaseLow) || high == UINT32_MAX || (high & 7)) return Result::Busy;
+        auto result = ledger.begin(epoch,cursor); if (result != Result::Success) return result;
+        auto *initial = static_cast<uint8_t *>(ring.bytes());
+        for (unsigned i = 0; i < ring.capacity(); ++i) initial[i] = 0;
         result = ring.publish(epoch);
         if (result != Result::Success) { ledger.retireAfterIsolation(epoch); return result; }
         ringOwner = &ring;
         quarantineRing = [](void *p) { static_cast<Buffer *>(p)->quarantine(); };
         isolateRing = [](void *p,uint64_t e) { return static_cast<Buffer *>(p)->isolate(e); };
-        generation = epoch; descriptors = static_cast<volatile uint8_t *>(ring.bytes()); maximum = maximumBytes;
+        generation = epoch; producer = consumer = cursor;
+        descriptors = static_cast<volatile uint8_t *>(ring.bytes()); maximum = maximumBytes;
         io.publishBarrier();
         const uint32_t old = io.read(base + 0x18);
+        const auto upper = uint32_t(ring.busAddress() >> 32);
+        const auto control = Receive ? old & ~(1u << 18) : (old & ~0xffffu & ~(1u << 17)) | maximumBytes;
         if (old == UINT32_MAX || !write(0x2c,0) || !write(0x34,0) ||
-            !write(BaseLow,uint32_t(ring.busAddress())) || !write(BaseHigh,uint32_t(ring.busAddress() >> 32)) ||
-            !write(Size,Count) || !write(0x18,(old & ~0xffffu & ~(7u << 17)) | maximumBytes)) return poison();
+            !write(BaseLow,uint32_t(ring.busAddress())) || !write(BaseHigh,Receive ? (high & ~7u) | upper : upper) ||
+            !write(Size,Count) || !write(0x18,control) || !write(Receive ? 0x50 : 0x4c,Count)) return poison();
         configured = true; return Result::Success;
     }
     // address is an IODMACommand segment of a retained DMABuffer. Failure
@@ -78,7 +88,9 @@ public:
         capacities[index] = bytes;
         for (unsigned i = 0; i < sizeof(descriptor); ++i) descriptors[index * sizeof(descriptor) + i] = descriptor.bytes[i];
         io.publishBarrier(); producer = (producer + 1) & (Count - 1);
-        if (!write(Producer,producer)) return poison();
+        // SNOC source producer updates use the WCN3990 shadow aperture.
+        // Reading the producer immediately can race shadow propagation.
+        io.write(doorbell,producer);
         return Result::Success;
     }
     Result completion(uint64_t epoch,uint64_t &cookie,uint32_t &bytes,uint16_t &metadata) {
@@ -87,7 +99,7 @@ public:
         if (errors == UINT32_MAX || (errors & 0x3e0)) return poison();
         if (!ledger.pending()) return Result::NotReady;
         if constexpr (!Receive) {
-            const auto hardware = io.read(base + Consumer);
+            const auto hardware = io.readSourceIndex(engineID);
             if (hardware >= Count || ((hardware - consumer) & (Count - 1)) > ledger.pending()) return poison();
             if (hardware == consumer) return Result::NotReady;
         }
@@ -108,7 +120,11 @@ public:
         if (epoch != generation) return Result::NotReady;
         auto result = io.isolated(epoch);
         if (result != Result::Success) { fault = true; ledger.timeout(); return result; }
-        if (!write(0x2c,0) || !write(0x34,0) || !write(Size,0) || !write(BaseLow,0) || !write(BaseHigh,0)) return poison();
+        const auto cursor = io.read(base + Consumer);
+        const auto high = io.read(base + BaseHigh);
+        if (cursor >= Count || high == UINT32_MAX || !write(0x2c,0) || !write(0x34,0) || !write(Size,0) ||
+            !write(BaseLow,0) || !write(BaseHigh,Receive ? high & ~7u : 0) || !write(Receive ? 0x50 : 0x4c,0)) return poison();
+        io.write(doorbell,cursor);
         result = isolateRing(ringOwner,epoch); if (result != Result::Success) return poison();
         io.consumeBarrier(); result = ledger.retireAfterIsolation(epoch);
         if (result != Result::Success) return result;

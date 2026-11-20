@@ -42,10 +42,10 @@ template<unsigned Count> class CopyEngineRing {
 public:
     unsigned pending() const { return (producer - consumer) & (Count - 1); }
     bool isQuarantined() const { return quarantined; }
-    Result begin(uint64_t epoch) {
+    Result begin(uint64_t epoch,unsigned cursor = 0) {
         if (generation || pending() || quarantined) return Result::Busy;
-        if (!epoch || epoch <= lastGeneration) return Result::Invalid;
-        generation = lastGeneration = epoch; producer = consumer = 0; return Result::Success;
+        if (!epoch || epoch <= lastGeneration || cursor >= Count) return Result::Invalid;
+        generation = lastGeneration = epoch; producer = consumer = cursor; return Result::Success;
     }
     Result submit(uint64_t epoch, uint64_t cookie, unsigned &index) {
         if (!generation || epoch != generation || quarantined) return Result::NotReady;

@@ -19,6 +19,7 @@ public:
     Result prepare();
     bool ownsMemory() const;
     DMABuffer<IOMemoryAPI> *ring(unsigned engine,bool receive) const;
+    Result allocatePacketBuffer(DMABuffer<IOMemoryAPI> *&,uint32_t bytes);
     Result release();
     Result destroy(); // deletes this only after complete release
 };

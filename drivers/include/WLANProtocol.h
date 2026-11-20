@@ -24,9 +24,64 @@ enum Missing : uint32_t {
     DeviceMapper = 1U << 3, NativeInterfaceABI = 1U << 4
 };
 constexpr uint32_t InitialMissing = PlatformBackend | FirmwareService | BoardData | DeviceMapper | NativeInterfaceABI;
-enum Selector : uint32_t { GetInfo = 0, GetStatus = 1, SetPower = 2, SelectorCount = 3 };
+enum Selector : uint32_t {
+    GetInfo = 0, GetStatus = 1, SetPower = 2,
+    StartScan = 3, GetScanStatus = 4, GetScanResult = 5,
+    JoinNetwork = 6, GetLinkStatus = 7, LeaveNetwork = 8, SelectorCount = 9
+};
 constexpr unsigned InfoScalars = 6;
 constexpr unsigned StatusScalars = 6;
+constexpr unsigned ScanChannelLimit = 64;
+constexpr unsigned SSIDLimit = 32;
+constexpr unsigned ScanIELimit = 768;
+constexpr unsigned ScanResultLimit = 128;
+
+enum class ScanState : uint32_t { Idle, Starting, Running, Complete, Failed };
+enum class LinkState : uint32_t { Disconnected, Joining, Associated, Failed, Securing };
+
+struct ScanRequest {
+    uint16_t frequencies[ScanChannelLimit]; // MHz; count zero scans the enabled channels.
+    uint8_t ssid[SSIDLimit];
+    uint8_t channelCount;
+    uint8_t ssidLength;
+    uint8_t passive;
+    uint8_t reserved;
+};
+
+struct ScanToken { uint64_t generation; };
+struct ScanStatus { ScanState state; uint32_t count; };
+
+struct ScanIndex {
+    uint64_t generation;
+    uint32_t index;
+    uint32_t reserved;
+};
+
+struct ScanResult {
+    uint64_t tsf;
+    uint16_t frequency;
+    int16_t rssi;
+    uint16_t capability;
+    uint16_t beaconInterval;
+    uint16_t ieLength;
+    uint8_t bssid[6];
+    uint8_t ssid[SSIDLimit];
+    uint8_t ssidLength;
+    uint8_t reserved[7];
+    uint8_t ies[ScanIELimit];
+};
+
+struct LinkStatus {
+    LinkState state;
+    uint16_t frequency;
+    uint8_t bssid[6];
+    uint8_t ssid[SSIDLimit];
+    uint8_t ssidLength;
+    uint8_t reserved[3];
+};
+
+static_assert(sizeof(ScanRequest) == 164 && sizeof(ScanToken) == 8 && sizeof(ScanStatus) == 8);
+static_assert(sizeof(ScanIndex) == 16 && sizeof(ScanResult) == 832 && sizeof(LinkStatus) == 48);
 
 inline bool validCall(uint32_t selector, unsigned inputs, unsigned outputs, uint64_t value = 0) {
     switch (selector) {

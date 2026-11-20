@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause
 #pragma once
 #include "WLANFirmware.h"
+#include "WLANBoardData.h"
 
 namespace WLAN {
 inline uint64_t read64(const void *p) {
@@ -47,10 +48,11 @@ struct FirmwareConfiguration {
     uint32_t chipID = 0, boardID = 0;
     const uint8_t *board = nullptr; uint32_t boardBytes = 0;
     bool hostCapability8Bit = true, noMSAReadyIndicator = true;
+    const uint8_t *catalog = nullptr; size_t catalogBytes = 0;
     bool valid() const {
         return msaAddress && !(msaAddress & 4095) && msaBytes >= MinimumMSABytes && !(msaBytes & 4095) &&
-            msaAddress < (1ULL << 40) && msaBytes <= (1ULL << 40) - msaAddress && board &&
-            boardBytes && boardBytes <= 1024 * 1024;
+            msaAddress < (1ULL << 40) && msaBytes <= (1ULL << 40) - msaAddress &&
+            ((board && boardBytes && boardBytes <= 1024 * 1024) || (catalog && catalogBytes));
     }
 };
 
@@ -67,7 +69,7 @@ private:
     Phase phase = Phase::Empty;
     uint8_t request[QMI::MaximumPayload]{};
     MSARegion regions[2]{}; unsigned regionCount = 0;
-    bool permissions = false, registered = false;
+    bool permissions = false, registered = false, modeAttempted = false;
     Result exchange(uint16_t id,TLVWriter &writer,QMI::Message &response) {
         if (!writer.valid()) return Result::Invalid;
         auto result = io.exchange(generation,id,request,writer.length(),response);
@@ -110,16 +112,29 @@ private:
     bool capabilities(const QMI::Message &message) {
         QMI::TLVs tlvs(message); uint8_t tag; uint16_t bytes; const uint8_t *data;
         bool chip = false, board = false;
+        uint32_t chipID = 0xff, boardID = 0xff; // WLFW omits unprogrammed IDs
         while (tlvs.next(tag,data,bytes)) {
             if (tag == 0x10) {
-                if (chip || bytes != 8 || read32(data) != configuration.chipID) return false;
+                if (chip || bytes != 8) return false;
+                chipID = read32(data);
                 chip = true;
             } else if (tag == 0x11) {
-                if (board || bytes != 4 || read32(data) != configuration.boardID) return false;
+                if (board || bytes != 4) return false;
+                boardID = read32(data);
                 board = true;
             }
         }
-        return chip && board && tlvs.valid();
+        if (!tlvs.valid()) return false;
+        if (!configuration.catalog)
+            return chip && board && chipID == configuration.chipID && boardID == configuration.boardID;
+        BoardView view;
+        if (selectSNOCBoard(configuration.catalog, configuration.catalogBytes, boardID, view) != Result::Success)
+            return false;
+        configuration.chipID = chipID;
+        configuration.boardID = boardID;
+        configuration.board = view.data;
+        configuration.boardBytes = view.length;
+        return true;
     }
 public:
     explicit WLFW(Transport &transport) : io(transport) {}
@@ -167,13 +182,13 @@ public:
             if (result != Result::Success) return fault(result);
         }
         // Board data is pinned to the exact chip/board IDs before transmission.
-        for (uint32_t offset = 0, segment = 0; offset < config.boardBytes; ++segment) {
-            const uint32_t count = config.boardBytes - offset > 6144 ? 6144 : config.boardBytes - offset;
+        for (uint32_t offset = 0, segment = 0; offset < configuration.boardBytes; ++segment) {
+            const uint32_t count = configuration.boardBytes - offset > 6144 ? 6144 : configuration.boardBytes - offset;
             TLVWriter download(request,sizeof(request));
             download.scalar(1,1,1); download.scalar(0x10,0,4);
-            download.scalar(0x11,config.boardBytes,4); download.scalar(0x12,segment,4);
-            download.array(0x13,config.board + offset,count,2,count);
-            download.scalar(0x14,offset + count == config.boardBytes,1);
+            download.scalar(0x11,configuration.boardBytes,4); download.scalar(0x12,segment,4);
+            download.array(0x13,configuration.board + offset,count,2,count);
+            download.scalar(0x14,offset + count == configuration.boardBytes,1);
             result = exchange(QMI::BoardDownload,download,response);
             if (result != Result::Success) return fault(result);
             offset += count;
@@ -210,15 +225,22 @@ public:
         if (result == Result::Success) result = response.type == QMI::Response && response.id == QMI::WLANConfiguration ? QMI::responseStatus(response,error) : Result::Invalid;
         if (result != Result::Success) return fault(result);
         TLVWriter mode(request,sizeof(request)); mode.scalar(1,0,4); // mission mode
+        modeAttempted = true;
         result = exchange(QMI::WLANMode,mode,response);
         if (result != Result::Success) return fault(result);
         phase = Phase::Enabled; return Result::Success;
     }
-    Result shutdown() {
-        if (!registered && !permissions) { phase = Phase::Empty; return Result::Success; }
+    Result disable() {
+        if (!modeAttempted) return Result::Success;
         TLVWriter mode(request,sizeof(request)); mode.scalar(1,4,4); // OFF, explicit firmware ACK
         QMI::Message response{}; auto result = exchange(QMI::WLANMode,mode,response);
         if (result != Result::Success) return fault(result);
+        modeAttempted = false;
+        return Result::Success;
+    }
+    Result shutdown() {
+        auto result = disable();
+        if (result != Result::Success) return result;
         if (permissions) {
             result = io.unshareMSA(generation,regions,regionCount);
             if (result != Result::Success) return fault(result);

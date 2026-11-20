@@ -34,6 +34,11 @@ bool DeviceDMA::ownsMemory() const {
 DMABuffer<IOMemoryAPI> *DeviceDMA::ring(unsigned engine,bool receive) const {
     return engine < CopyEngineCount ? rings[engine][receive ? 1 : 0] : nullptr;
 }
+Result DeviceDMA::allocatePacketBuffer(DMABuffer<IOMemoryAPI> *&out,uint32_t bytes) {
+    if (out) return Result::Busy;
+    out = new DMABuffer<IOMemoryAPI>(api);
+    return out ? out->allocate(bytes,64) : Result::NotReady;
+}
 Result DeviceDMA::release() {
     for (unsigned engine = CopyEngineCount; engine; --engine) {
         for (unsigned direction = 2; direction; --direction) {

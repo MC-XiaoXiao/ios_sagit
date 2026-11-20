@@ -9,6 +9,7 @@ class RegisterIO {
     void *owner;
     bool (*accessible)(void *);
     Result (*isolation)(void *,uint64_t);
+    const volatile uint32_t *readIndices = nullptr;
 public:
     RegisterIO(IOMemoryMap *memory,void *context,bool (*access)(void *),Result (*isolated)(void *,uint64_t)) :
         map(memory),owner(context),accessible(access),isolation(isolated) { if (map) map->retain(); }
@@ -30,6 +31,14 @@ public:
         __asm__ volatile("dmb oshst" ::: "memory"); base[offset / 4] = value;
     }
     Result isolated(uint64_t epoch) { return valid() && accessible(owner) ? isolation(owner,epoch) : Result::NotReady; }
+    void bindReadIndices(const volatile uint32_t *indices) { readIndices = indices; }
+    uint32_t readSourceIndex(unsigned engine) {
+        if (readIndices && engine == 4) {
+            consumeBarrier();
+            return readIndices[engine] & 0xffff;
+        }
+        return read(0x240044 + engine * 0x1000);
+    }
     void publishBarrier() { __asm__ volatile("dsb oshst" ::: "memory"); }
     void consumeBarrier() { __asm__ volatile("dsb oshld" ::: "memory"); }
 };

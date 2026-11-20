@@ -12,7 +12,8 @@
     "abi/apple-usb-common-abi.json",
     "abi/apple-watchdog-abi.json",
     "abi/apple-serial-abi.json",
-    "abi/apple-audio2-abi.json"
+    "abi/apple-audio2-abi.json",
+    "abi/apple-networking-abi.json"
   ],
   "vtable_contracts": {
     "PMI8998WLED": {
@@ -605,8 +606,34 @@
         "86": "QcomWLAN::start",
         "87": "QcomWLAN::stop"
       },
+      "additional_classes": {
+        "WLANApple80211": {
+          "unit": "WLANApple80211.cpp",
+          "slots": 250,
+          "bindings": {
+            "84": "WLANApple80211::registerService",
+            "169": "WLANApple80211::outputPacket",
+            "212": "WLANApple80211::enable",
+            "213": "WLANApple80211::disable",
+            "216": "WLANApple80211::createInterface",
+            "234": "WLANApple80211::getHardwareAddress",
+            "236": "WLANApple80211::setMulticastMode",
+            "237": "WLANApple80211::setMulticastList"
+          }
+        },
+        "WLANEthernetInterface": {
+          "unit": "WLANApple80211.cpp",
+          "slots": 221,
+          "bindings": {
+            "202": "WLANEthernetInterface::performCommand",
+            "210": "WLANEthernetInterface::attachToDataLinkLayer",
+            "211": "WLANEthernetInterface::detachFromDataLinkLayer"
+          }
+        }
+      },
       "native_abi_contracts": [
-        "abi/apple-iomapper-abi.json"
+        "abi/apple-iomapper-abi.json",
+        "abi/apple-networking-abi.json"
       ]
     },
     "SynapticsTouch": {

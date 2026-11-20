@@ -15,7 +15,9 @@ public:
     using Record=typename MappingLedger<Capacity>::Record;
     using Phase=typename MappingLedger<Capacity>::Phase;
     MappingEngine(Tables &t,Context &c,References &r):tables(t),context(c),references(r) {}
-    Status initialize(unsigned bits) { return ledger.initialize(bits); }
+    Status initialize(unsigned bits,uint64_t first=0x10000,uint64_t end=0) {
+        return ledger.initialize(bits,first,end);
+    }
     bool faulted() const { return fault || tables.faulted(); }
     unsigned count() const { return ledger.count(); }
     Status begin() {

@@ -1,0 +1,310 @@
+// SPDX-License-Identifier: BSD-2-Clause
+#pragma once
+#include <WLANProtocol.h>
+
+namespace WLAN {
+constexpr unsigned RadioMaximumChannels = 64;
+constexpr unsigned RadioMaximumResults = 64;
+struct RadioScanRequest {
+    uint16_t frequencies[RadioMaximumChannels]{};
+    uint8_t channelCount = 0;
+    uint8_t ssidLength = 0;
+    uint8_t ssid[32]{};
+    bool passive = true;
+};
+struct RadioBSS {
+    uint8_t bssid[6]{};
+    uint8_t ssid[32]{};
+    uint8_t ssidLength = 0;
+    int8_t rssi = 0;
+    uint16_t frequency = 0, capability = 0, beaconInterval = 0, ieLength = 0;
+    uint64_t tsf = 0;
+    uint8_t ies[768]{};
+};
+enum class RadioScanState : uint8_t { Idle, Starting, Running, Complete, Failed };
+enum class RadioLinkState : uint8_t { Down, Associating, Associated, Authorized, Failed };
+struct RadioAssociationRequest {
+    uint8_t bssid[6]{}, ssid[32]{}, ssidLength = 0;
+    uint16_t frequency = 0;
+    bool wpa2 = false;
+    bool hasPMK = false;
+    uint8_t pmk[32]{};
+};
+struct RadioKey {
+    uint8_t index = 0;
+    bool pairwise = false;
+    uint8_t bytes[16]{};
+    uint64_t receiveSequence = 0;
+};
+
+namespace RadioWire {
+// WCN3990 SNOC protocol fields from the repository's ath10k htc.h and
+// wmi-tlv.h references. The wire is independent of the host C++ layout.
+constexpr unsigned HTCHeader = 8, WMIHeader = 4, EndpointCount = 9;
+constexpr unsigned HTTService = 0x300, WMIService = 0x100;
+constexpr unsigned HTCTargetReady = 1, HTCConnect = 2, HTCConnected = 3, HTCSetup = 5;
+constexpr unsigned WMIInit = 1, WMIServiceReady = 1, WMIReady = 2, WMIServiceAvailable = 3;
+constexpr unsigned WMIStartScan = 0x3001, WMIStopScan = 0x3002, WMIChannelList = 0x3003;
+constexpr unsigned WMIVdevCreate = 0x5001, WMIScanEvent = 0x3001, WMIMgmtRx = 0x7001;
+constexpr unsigned ArrayWords = 16, ArrayBytes = 17, ArrayStructs = 18, ArrayFixed = 19;
+constexpr unsigned ServiceReadyTag = 32, RegulatoryTag = 33, MemoryRequestTag = 34, ReadyTag = 35;
+constexpr unsigned ScanEventTag = 36, MgmtRxTag = 44, InitTag = 74, ResourcesTag = 75, MemoryChunkTag = 76;
+constexpr unsigned ScanTag = 77, StopScanTag = 78, ChannelListTag = 79, ChannelTag = 80, VdevCreateTag = 86;
+constexpr unsigned ServiceAvailableTag = 0x22f;
+constexpr unsigned WMIVdevStart = 0x5003, WMIVdevUp = 0x5005, WMIVdevStop = 0x5006, WMIVdevDown = 0x5007;
+constexpr unsigned WMIInstallKey = 0x5009, WMIPeerCreate = 0x6001, WMIPeerDelete = 0x6002;
+constexpr unsigned WMIPeerSet = 0x6004, WMIPeerAssociate = 0x6005, WMIEcho = 0x1d001;
+constexpr unsigned WMIVdevStartResponse = 0x5001, WMIVdevStopped = 0x5002, WMIKeyInstalled = 0x5003;
+constexpr unsigned WMIPeerKickout = 0x6001;
+constexpr unsigned VdevStartTag = 0x58, VdevUpTag = 0x5c, VdevStopTag = 0x5d, VdevDownTag = 0x5e;
+constexpr unsigned InstallKeyTag = 0x60, PeerCreateTag = 0x61, PeerDeleteTag = 0x62, PeerSetTag = 0x64;
+constexpr unsigned PeerAssociateTag = 0x65, VHTRatesTag = 0x66, EchoTag = 0x95;
+constexpr unsigned VdevStartResponseTag = 0x28, VdevStoppedTag = 0x29, KeyInstalledTag = 0x2a;
+constexpr unsigned PeerKickoutTag = 0x2b, EchoResponseTag = 0x36;
+constexpr uint32_t ABI[] = {0x01000000, 53, 0x5f414351, 0x00004c4d, 0, 0};
+constexpr uint32_t ScanRequestor = 0xa001;
+constexpr unsigned ScanStarted = 1, ScanComplete = 2, ScanDequeued = 16, ScanPreempted = 32, ScanStartFailed = 64;
+constexpr unsigned ScanTimeoutMS = 20000, MaxMemoryChunks = 32;
+constexpr unsigned VdevCount = 4, PeerCount = 33, MSDUCount = 1056;
+
+inline bool same(const uint8_t *a,const uint8_t *b,size_t count) {
+    for (size_t i = 0; i < count; ++i) if (a[i] != b[i]) return false;
+    return true;
+}
+inline void copy(uint8_t *out,const uint8_t *in,size_t count) {
+    for (size_t i = 0; i < count; ++i) out[i] = in[i];
+}
+inline void write64(uint8_t *out,uint64_t value) {
+    write32(out,uint32_t(value)); write32(out + 4,uint32_t(value >> 32));
+}
+inline uint64_t read64(const uint8_t *data) {
+    return uint64_t(read32(data)) | uint64_t(read32(data + 4)) << 32;
+}
+inline bool unicast(const uint8_t *address) {
+    if (address[0] & 1) return false;
+    return address[0] || address[1] || address[2] || address[3] || address[4] || address[5];
+}
+struct Span { const uint8_t *data = nullptr; size_t size = 0; };
+struct HTCFrame { Span payload, trailer; uint8_t endpoint = 0; };
+inline bool frame(const uint8_t *bytes,size_t count,HTCFrame &out) {
+    if (count < HTCHeader || bytes[0] >= EndpointCount) return false;
+    const auto length = read16(bytes + 2);
+    const unsigned trail = bytes[1] & 2 ? bytes[4] : 0;
+    if (length > count - HTCHeader || trail > length || ((bytes[1] & 2) && trail < 4)) return false;
+    out.endpoint = bytes[0];
+    out.payload = {bytes + HTCHeader, size_t(length) - trail};
+    out.trailer = {bytes + HTCHeader + length - trail, trail};
+    return true;
+}
+inline bool credits(Span reports,uint8_t endpoint,unsigned &returned) {
+    returned = 0;
+    while (reports.size) {
+        if (reports.size < 4) return false;
+        const auto length = reports.data[1];
+        if (length > reports.size - 4) return false;
+        if (reports.data[0] == 1) {
+            if (!length || length % 4) return false;
+            for (unsigned i = 4; i < 4u + length; i += 4)
+                if (reports.data[i] == endpoint) returned += reports.data[i + 1];
+        }
+        reports.data += 4 + length;
+        reports.size -= 4 + length;
+    }
+    return true;
+}
+
+class TLVReader {
+    Span remaining;
+    bool valid = true;
+public:
+    explicit TLVReader(Span span) : remaining(span) {}
+    bool next(unsigned &tag,Span &value) {
+        if (!valid || !remaining.size) return false;
+        if (remaining.size < 4) { valid = false; return false; }
+        const auto length = read16(remaining.data);
+        if (length > remaining.size - 4) { valid = false; return false; }
+        tag = read16(remaining.data + 2);
+        value = {remaining.data + 4, length};
+        remaining.data += 4 + length;
+        remaining.size -= 4 + length;
+        return true;
+    }
+    bool good() const { return valid; }
+};
+class TLVWriter {
+    uint8_t *data;
+    size_t capacity, written = 0;
+    bool valid = true;
+public:
+    TLVWriter(uint8_t *buffer,size_t bytes) : data(buffer),capacity(bytes) {}
+    uint8_t *append(unsigned tag,size_t length) {
+        if (!valid || length > UINT16_MAX || capacity - written < 4 || length > capacity - written - 4) {
+            valid = false;
+            return nullptr;
+        }
+        auto *start = data + written;
+        write16(start,uint16_t(length));
+        write16(start + 2,uint16_t(tag));
+        for (size_t i = 0; i < length; ++i) start[i + 4] = 0;
+        written += 4 + length;
+        return start + 4;
+    }
+    size_t size() const { return valid ? written : 0; }
+};
+
+struct MemoryRequest { uint32_t id = 0, unitSize = 0, units = 0; };
+struct MemoryChunk { uint32_t id = 0, bytes = 0; uint64_t address = 0; };
+struct ServiceReady {
+    unsigned channelLimit = 0, count = 0;
+    uint32_t bands = 0, low2G = 0, high2G = 0, low5G = 0, high5G = 0;
+    bool reorder = false, wideAddress = false;
+    MemoryRequest requests[MaxMemoryChunks]{};
+};
+inline bool serviceBit(Span map,unsigned bit) {
+    if (bit >= map.size || map.size % 4) return false;
+    return read32(map.data + 4 * (bit / 4)) & (1u << (bit % 4));
+}
+inline bool serviceReady(Span packet,ServiceReady &out) {
+    Span fixed{}, regulatory{}, memory{}, map{}, item;
+    TLVReader tlvs(packet);
+    unsigned tag;
+    while (tlvs.next(tag,item)) {
+        if (tag == ServiceReadyTag && !fixed.data) fixed = item;
+        if (tag == RegulatoryTag && !regulatory.data) regulatory = item;
+        if (tag == ArrayStructs && !memory.data) memory = item;
+        if (tag == ArrayWords && !map.data) map = item;
+    }
+    if (!tlvs.good() || fixed.size < 84 || regulatory.size < 36 || !memory.data || !map.data) return false;
+    for (unsigned i = 0; i < sizeof(ABI) / sizeof(ABI[0]); ++i)
+        if (i != 1 && read32(fixed.data + 4 + 4 * i) != ABI[i]) return false;
+    out.bands = read32(fixed.data + 28);
+    out.low2G = read32(regulatory.data + 20); out.high2G = read32(regulatory.data + 24);
+    out.low5G = read32(regulatory.data + 28); out.high5G = read32(regulatory.data + 32);
+    out.channelLimit = read32(fixed.data + 76);
+    out.reorder = serviceBit(map,65);
+    const auto count = read32(fixed.data + 72);
+    if (count > MaxMemoryChunks) return false;
+    out.count = 0;
+    TLVReader requests(memory);
+    while (requests.next(tag,item)) {
+        if (out.count >= count || tag != MemoryRequestTag || item.size < 16) return false;
+        const auto id = read32(item.data), unitSize = read32(item.data + 4);
+        const auto flags = read32(item.data + 8);
+        const auto units = flags & 6 ? PeerCount + 1 : flags & 1 ? VdevCount + 1 : read32(item.data + 12);
+        if (!unitSize || unitSize > 1024 * 1024 || !units || (flags & ~7u)) return false;
+        out.requests[out.count++] = {id, (unitSize + 3) & ~3u, units};
+    }
+    return requests.good() && out.count == count;
+}
+
+inline size_t init(uint8_t *data,size_t capacity,const ServiceReady &service,const MemoryChunk *chunks,unsigned count) {
+    if (count > MaxMemoryChunks) return 0;
+    TLVWriter message(data,capacity);
+    auto *fixed = message.append(InitTag,28);
+    auto *resources = message.append(ResourcesTag,176);
+    auto *memory = message.append(ArrayStructs,count * 20);
+    if (!fixed || !resources || !memory) return 0;
+    for (unsigned i = 0; i < sizeof(ABI) / sizeof(ABI[0]); ++i) write32(fixed + 4 * i,ABI[i]);
+    write32(fixed + 24,count);
+    const uint32_t offload = service.reorder ? VdevCount : 0;
+    const uint32_t config[] = {
+        VdevCount, PeerCount, offload, offload, 2, PeerCount * 2, 16, 7, 7,
+        100, 100, 100, 40, 1, 4, VdevCount, VdevCount, 8, 0, 0, 0, 0x400, 2,
+        0, 0, 0, 0, 2, MSDUCount, 2, 1, 32, 2, 5, 22, 6, 0, 1, 1, 0, 0, 0, 0, 0
+    };
+    static_assert(sizeof(config) == 176);
+    for (unsigned i = 0; i < sizeof(config) / sizeof(config[0]); ++i) write32(resources + 4 * i,config[i]);
+    TLVWriter chunkWriter(memory,count * 20);
+    for (unsigned i = 0; i < count; ++i) {
+        auto *item = chunkWriter.append(MemoryChunkTag,16);
+        if (!item || (!service.wideAddress && chunks[i].address > UINT32_MAX)) return 0;
+        write32(item,chunks[i].id);
+        write32(item + 4,uint32_t(chunks[i].address));
+        write32(item + 8,chunks[i].bytes);
+        write32(item + 12,uint32_t(chunks[i].address >> 32));
+    }
+    return message.size();
+}
+inline size_t createStation(uint8_t *data,size_t capacity,const uint8_t *mac) {
+    TLVWriter writer(data,capacity);
+    auto *p = writer.append(VdevCreateTag,20);
+    if (!p || !unicast(mac)) return 0;
+    write32(p + 4,2); // Station vdev 0.
+    copy(p + 12,mac,6);
+    return writer.size();
+}
+inline uint16_t channelFrequency(uint32_t channel) {
+    if (channel && channel < 14) return uint16_t(2407 + channel * 5);
+    if (channel == 14) return 2484;
+    if (channel >= 36 && channel <= 177) return uint16_t(5000 + channel * 5);
+    return 0;
+}
+inline size_t channels(uint8_t *data,size_t capacity,const uint16_t *frequencies,unsigned count) {
+    if (!count || count > RadioMaximumChannels) return 0;
+    TLVWriter message(data,capacity);
+    auto *fixed = message.append(ChannelListTag,4);
+    auto *list = message.append(ArrayStructs,count * 28);
+    if (!fixed || !list) return 0;
+    write32(fixed,count);
+    TLVWriter channelWriter(list,count * 28);
+    for (unsigned i = 0; i < count; ++i) {
+        const auto freq = frequencies[i];
+        auto *channel = channelWriter.append(ChannelTag,24);
+        write32(channel,freq); write32(channel + 4,freq);
+        const uint32_t mode = freq == 2484 ? 2 : freq < 2500 ? 1 : 0;
+        write32(channel + 12,mode | (1u << 7)); // Passive, no probe transmissions.
+    }
+    return message.size();
+}
+inline size_t startScan(uint8_t *data,size_t capacity,const RadioScanRequest &request,uint32_t scanID) {
+    if (!request.channelCount || request.channelCount > RadioMaximumChannels || request.ssidLength > sizeof(request.ssid)) return 0;
+    TLVWriter writer(data,capacity);
+    auto *fixed = writer.append(ScanTag,100);
+    auto *list = writer.append(ArrayWords,request.channelCount * 4);
+    auto *ssid = writer.append(ArrayFixed,request.ssidLength ? 36 : 0);
+    auto *bssid = writer.append(ArrayFixed,8);
+    writer.append(ArrayBytes,0);
+    if (!fixed || !list || !ssid || !bssid || !writer.size()) return 0;
+    const uint32_t config[] = {
+        scanID, ScanRequestor, 0, 0, 0x15f, 50, 150, 50, 500, 0, 0, 0,
+        ScanTimeoutMS, 5, 0x31, 0, request.channelCount, 1, request.ssidLength ? 1u : 0u, 0, 0
+    };
+    for (unsigned i = 0; i < sizeof(config) / sizeof(config[0]); ++i) write32(fixed + 4 * i,config[i]);
+    for (unsigned i = 0; i < request.channelCount; ++i) write32(list + i * 4,request.frequencies[i]);
+    if (request.ssidLength) { write32(ssid,request.ssidLength); copy(ssid + 4,request.ssid,request.ssidLength); }
+    for (unsigned i = 0; i < 6; ++i) bssid[i] = 0xff;
+    return writer.size();
+}
+inline bool parseBeacon(Span frame,uint16_t frequency,int8_t rssi,RadioBSS &out) {
+    if (frame.size < 36 || frame.size - 36 > sizeof(out.ies)) return false;
+    const auto subtype = read16(frame.data) & 0x00ff;
+    if ((subtype != 0x80 && subtype != 0x50) || !unicast(frame.data + 16) || !frequency) return false;
+    bool sawSSID = false;
+    for (size_t i = 36; i < frame.size;) {
+        if (frame.size - i < 2) return false;
+        const unsigned id = frame.data[i++], count = frame.data[i++];
+        if (count > frame.size - i) return false;
+        if (id == 0) {
+            if (sawSSID || count > sizeof(out.ssid)) return false;
+            sawSSID = true;
+            out.ssidLength = uint8_t(count);
+            copy(out.ssid,frame.data + i,count);
+            uint8_t visible = 0;
+            for (unsigned n = 0; n < count; ++n) visible |= out.ssid[n];
+            if (!visible) out.ssidLength = 0;
+        }
+        i += count;
+    }
+    if (!sawSSID) return false;
+    copy(out.bssid,frame.data + 16,6);
+    out.frequency = frequency;
+    out.rssi = rssi;
+    out.tsf = uint64_t(read32(frame.data + 24)) | uint64_t(read32(frame.data + 28)) << 32;
+    out.beaconInterval = read16(frame.data + 32);
+    out.capability = read16(frame.data + 34);
+    out.ieLength = uint16_t(frame.size - 36);
+    copy(out.ies,frame.data + 36,out.ieLength);
+    return true;
+}
+}
+}

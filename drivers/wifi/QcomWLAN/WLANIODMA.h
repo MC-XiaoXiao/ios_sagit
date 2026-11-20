@@ -2,6 +2,7 @@
 #pragma once
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IODMACommand.h>
+#include <IOBufferAllocation.h>
 #include <IOKit/IOMapper.h>
 #include "WLANDMA.h"
 
@@ -33,10 +34,9 @@ public:
         mapper(deviceMapper),isolation(check),context(owner) {}
     bool ready() const { return mapper && isolation && mapper->getPageSize() == 4096; }
     Memory *allocate(uint32_t length,unsigned alignment) {
-        // MapperNone is a getPhysicalSegment flag, not an allocation/cache
-        // option. Keep CPU storage explicitly uncached on noncoherent SNOC.
-        return ready() ? IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
-            kIODirectionInOut | kIOMemoryHostPhysicallyContiguous | kIOMapInhibitCache,length,alignment) : nullptr;
+        // The device mapper creates one contiguous IOVA from wired pages.
+        // Write-combine storage is required for the noncoherent SNOC path.
+        return ready() ? IOKitMemory::allocateBuffer(IOKitMemory::bufferOptions(false),length,alignment) : nullptr;
     }
     Result prepare(Memory *memory) { return ioResult(memory->prepare(kIODirectionInOut)); }
     Result complete(Memory *memory) { return ioResult(memory->complete(kIODirectionInOut)); }

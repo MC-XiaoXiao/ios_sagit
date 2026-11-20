@@ -50,4 +50,20 @@ inline Result selectBoard(const void *buffer,size_t bytes,const char *identity,s
     out = candidate;
     return Result::Success;
 }
+// The sagit NON-HLOS image names BDFs by WLFW board ID. ff is bdwlan.bin.
+inline Result selectSNOCBoard(const void *buffer, size_t bytes, uint32_t id, BoardView &out) {
+    constexpr char prefix[] = "bus=snoc,qmi-board-id=";
+    constexpr char hex[] = "0123456789abcdef";
+    char name[sizeof(prefix) + 8];
+    size_t length = 0;
+    for (; length < sizeof(prefix)-1; ++length) name[length] = prefix[length];
+    unsigned shift = 28;
+    while (shift && !(id >> shift)) shift -= 4;
+    for (;;) {
+        name[length++] = hex[(id >> shift) & 15];
+        if (!shift) break;
+        shift -= 4;
+    }
+    return selectBoard(buffer, bytes, name, length, out);
+}
 }
