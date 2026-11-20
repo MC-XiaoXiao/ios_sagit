@@ -2153,6 +2153,8 @@ void Direct::call(LLVMValueRef i) {
             result = nir_bcsel(&b, nir_feq(&b, x, zero), x,
                 nir_bcsel(&b, nir_flt(&b, x, zero), nir_imm_floatN_t(&b, -1.0, bits(t)),
                     nir_bcsel(&b, nir_flt(&b, zero, x), nir_imm_floatN_t(&b, 1.0, bits(t)), zero)));
+        } else if (extra == "fmuladd") {
+            result = nir_ffma(&b, x, arg(i, 1), arg(i, 2));
         } else if (extra == "copysign") {
             uint32_t signBit = 1u << (bits(t) - 1);
             result = nir_ior(&b, nir_iand_imm(&b, x, signBit-1), nir_iand_imm(&b, arg(i, 1), signBit));

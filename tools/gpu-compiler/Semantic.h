@@ -624,6 +624,9 @@ inline std::string airIntegerMathExpression(const std::string &op,const std::vec
 // Additional math observed in iOS18 QuartzCore AIR. Both LLVM readers check
 // exact signatures before using this shared expression builder.
 inline unsigned airExtraMath(const std::string &name,const std::string &suffix,std::string &operation) {
+    if(name=="llvm.fmuladd."+suffix) {
+        operation="fmuladd";return 3;
+    }
     if(name=="llvm.copysign."+suffix) {
         operation="copysign";return 2;
     }
@@ -644,6 +647,8 @@ inline unsigned airExtraMath(const std::string &name,const std::string &suffix,s
 }
 inline std::string airExtraMathExpression(const std::string &op,const std::vector<std::string> &args,bool half,unsigned lanes,
         bool fast,std::string &header,std::set<std::string> &helpers) {
+    // LLVM permits a fused result. Keep the declared precision of all operands.
+    if(op=="fmuladd")return "fma("+args[0]+","+args[1]+","+args[2]+")";
     // Transcendentals use the existing f32 hardware path and round once at
     // a half result. Min/max retain half operands and nested Metal ordering.
     const bool extrema=op=="fmin3" || op=="fmax3" || op=="fmin2" || op=="fmax2";
