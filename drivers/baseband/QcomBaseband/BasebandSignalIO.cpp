@@ -189,9 +189,11 @@ Result NativeSignals::crashReason(uint64_t generation, char *text, size_t capaci
     QcomSMEMProtocol::Request request;
     request.item = QcomSMEMProtocol::ModemCrashReason;
     const auto status = c.smem->callPlatformFunction(QcomSMEMProtocol::Function, true, &request, c.owner, nullptr, nullptr);
+    c.owner->setProperty("BasebandCrashReasonIOReturn", uint32_t(status), 32);
+    c.owner->setProperty("BasebandCrashReasonStage", status == kIOReturnSuccess ? "mapping" : "lookup");
     if (status != kIOReturnSuccess) return converted(status);
     if ((request.flags & QcomSMEMProtocol::Cached) || !request.mapping || !request.length ||
-        !range(request.offset, request.length, QcomSMEMProtocol::Bytes)) return Result::Invalid;
+        (request.offset & 3) || !range(request.offset, request.length, QcomSMEMProtocol::Bytes)) return Result::Invalid;
     itemBytes = uint32_t(request.length);
     const auto *data = static_cast<const volatile char *>(request.mapping);
     const size_t limit = request.length < capacity - 1 ? size_t(request.length) : capacity - 1;
@@ -203,6 +205,7 @@ Result NativeSignals::crashReason(uint64_t generation, char *text, size_t capaci
         text[copied] = ch;
     }
     text[copied] = '\0';
+    c.owner->setProperty("BasebandCrashReasonStage", copied ? "read" : "empty");
     return copied ? Result::OK : Result::NotReady;
 }
 const char *NativeSignals::glinkStage() const { return context ? context->glinkStage : "unbound"; }

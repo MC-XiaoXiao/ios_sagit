@@ -47,6 +47,39 @@ template<class IO> class SMEMPool {
             out.cached > out.size || (out.cached & (out.line - 1))) return Result::Invalid;
         return Result::OK;
     }
+    bool legacyEntryValid(const Partition &part, uint16_t id, const uint8_t *entry, uint32_t alignment = 8) const {
+        const auto offset = read32(entry + 4), size = read32(entry + 8), aux = read32(entry + 12) & ~3u;
+        return read32(entry) == 1 && size && !((offset | size) & (alignment - 1)) &&
+            (id < 8 || offset >= LegacyHeader) && range(offset, size, part.uncached) && (!aux || aux == physical);
+    }
+    Result findLegacyCrashReason(const Partition &part, SMEMItem &out, const char **stage) {
+        if (stage) *stage = "legacy-target";
+        constexpr uint16_t id = QcomSMEMProtocol::ModemCrashReason;
+        uint8_t entry[16];
+        auto r = read(LegacyTOC + id * sizeof(entry), entry, sizeof(entry));
+        if (r != Result::OK) return r;
+        if (!read32(entry)) return Result::NotReady;
+        // Sagit's firmware TOC contains word-aligned allocations. The AP's
+        // eight-byte allocator alignment does not govern this read-only path.
+        constexpr uint32_t alignment = sizeof(uint32_t);
+        if (!legacyEntryValid(part, id, entry, alignment)) return Result::Invalid;
+        const auto offset = read32(entry + 4), size = read32(entry + 8);
+
+        // HOST_ANY selects this one slot on v11. Other entries may refer to
+        // fixed allocations or auxiliary regions. Only compare valid dynamic
+        // allocations in the same heap with the target's interval.
+        if (stage) *stage = "legacy-overlap";
+        for (uint16_t other = 8; other < Items; ++other) {
+            if (other == id) continue;
+            r = read(LegacyTOC + other * sizeof(entry), entry, sizeof(entry));
+            if (r != Result::OK) return r;
+            if (legacyEntryValid(part, other, entry, alignment) &&
+                overlaps(offset, size, read32(entry + 4), read32(entry + 8)))
+                return Result::Invalid;
+        }
+        out = {offset, size, false};
+        return Result::OK;
+    }
     Result find(const Partition &part, uint16_t item, SMEMItem &out) {
         out = {};
         unsigned found = 0;
@@ -64,10 +97,7 @@ template<class IO> class SMEMPool {
                 if (r != Result::OK) return r;
                 if (!read32(e)) continue;
                 const auto offset = read32(e + 4), size = read32(e + 8);
-                if (read32(e) != 1 || !size || ((offset | size) & 7) ||
-                    !range(offset, size, part.uncached) ||
-                    ((read32(e + 12) & ~3u) && (read32(e + 12) & ~3u) != physical) ||
-                    (i >= 8 && offset < LegacyHeader)) return Result::Invalid;
+                if (!legacyEntryValid(part, uint16_t(i), e)) return Result::Invalid;
                 for (unsigned j = 8; j < i; ++j)
                     if (i >= 8 && overlaps(offset, size, offsets[j], sizes[j])) return Result::Invalid;
                 offsets[i] = offset; sizes[i] = size;
@@ -144,15 +174,26 @@ template<class IO> class SMEMPool {
 public:
     SMEMPool(IO &backend, uint32_t length, uint32_t base = 0x86000000) : io(backend), bytes(length), physical(base) {}
     bool quarantined() const { return pinned; }
-    Result item(uint16_t host, uint16_t id, uint32_t allocateBytes, SMEMItem &out, bool &created) {
+    Result item(uint16_t host, uint16_t id, uint32_t allocateBytes, SMEMItem &out, bool &created,
+                const char **stage = nullptr) {
         out = {}; created = false;
+        if (stage) *stage = "admission";
         if (pinned) return Result::Quarantined;
         if (id >= Items || (allocateBytes && (id < 8 || allocateBytes > 65536))) return Result::Invalid;
+        if (stage) *stage = "lock";
         auto r = io.lock(); if (r != Result::OK) return r;
         io.acquire();
         Partition part{};
+        if (stage) *stage = "layout";
         r = table(host, part);
-        if (r == Result::OK) r = find(part, id, out);
+        if (r == Result::OK) {
+            if (part.legacy && host == SMEMWire::Global && id == QcomSMEMProtocol::ModemCrashReason && !allocateBytes) {
+                r = findLegacyCrashReason(part, out, stage);
+            } else {
+                if (stage) *stage = part.legacy ? "legacy-entry" : "partition-entry";
+                r = find(part, id, out);
+            }
+        }
         if (r == Result::OK && allocateBytes && (out.cached ||
             (part.legacy ? out.bytes != ((allocateBytes + 7) & ~7u) : out.bytes != allocateBytes))) r = Result::Invalid;
         if (r == Result::NotReady && allocateBytes && part.size) {
@@ -160,8 +201,12 @@ public:
         }
         // Even a read must not report success after losing/unlocking another
         // processor's hardware lock. The native backend never busts locks.
-        if (!io.unlock()) { pinned = true; r = Result::Quarantined; }
+        if (!io.unlock()) {
+            if (stage) *stage = "unlock";
+            pinned = true; r = Result::Quarantined;
+        }
         if (r != Result::OK) { out = {}; created = false; }
+        else if (stage) *stage = "mapped";
         return r;
     }
 };

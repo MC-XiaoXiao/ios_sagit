@@ -151,8 +151,11 @@ IOReturn QcomSMEM::action(OSObject *object, void *request, void *caller, void *,
         return copied ? kIOReturnSuccess : kIOReturnIOError;
     }
     Baseband::SMEMItem item{}; bool created = false;
+    const char *stage = nullptr;
     result = s.pool.item(uint16_t(r->host), uint16_t(r->item),
-        r->operation == QcomSMEMProtocol::Allocate ? r->bytes : 0, item, created);
+        r->operation == QcomSMEMProtocol::Allocate ? r->bytes : 0, item, created,
+        r->item == QcomSMEMProtocol::ModemCrashReason ? &stage : nullptr);
+    if (stage) client->setProperty("BasebandCrashReasonLookupStage", stage);
     if (result == Result::Quarantined) self->pin();
     if (result != Result::OK) return native(result);
     r->offset = item.offset; r->length = item.bytes;
