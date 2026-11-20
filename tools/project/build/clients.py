@@ -16,6 +16,14 @@ def build_power_client():
                        signing_identifier='org.darwin.development.powerctl')
 
 
+def build_wifi_client():
+    build_iokit_client('wifictl', ['wifictl/wifictl.cpp'],
+                       extra_exports=['IOConnectCallMethod', 'IORegistryEntryCreateCFProperty'],
+                       headers=['include/IOKitUser.h'], protocol=['WLANProtocol.h'], adhoc_sign=True,
+                       entitlements={'com.apple.security.exception.iokit-user-client-class': ['QcomWLANUserClient']},
+                       signing_identifier='org.darwin.development.wifictl')
+
+
 def build_battery_client():
     for loadable in (False, True):
         build_iokit_client('batteryctl', ['batteryctl/batteryctl.cpp'],

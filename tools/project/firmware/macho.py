@@ -46,6 +46,9 @@ NATIVE_TOOL_ENTITLEMENTS = {
 # The native iOS Sandbox consumes a class-name array. Bind each accepted array
 # to its diagnostic identity; other tools still accept Boolean values only.
 NATIVE_TOOL_ARRAY_ENTITLEMENTS = {
+    'org.darwin.development.wifictl': {
+        'com.apple.security.exception.iokit-user-client-class': (('QcomWLANUserClient',),),
+    },
     'org.darwin.development.powerctl': {
         'com.apple.security.exception.iokit-user-client-class': (('PowerUserClient',),),
     },

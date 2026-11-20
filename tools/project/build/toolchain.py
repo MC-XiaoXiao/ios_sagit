@@ -146,8 +146,7 @@ def main():
         _component_clients.build_iokit_client('hapticsctl', ['hapticsctl/hapticsctl.cpp'],
             headers=['include/IOKitUser.h'], protocol=['HapticsProtocol.h'], adhoc_sign=True)
     elif args.command == 'build-wifi-client':
-        _component_clients.build_iokit_client('wifictl', ['wifictl/wifictl.cpp'],
-            headers=['include/IOKitUser.h'], protocol=['WLANProtocol.h'], adhoc_sign=True)
+        _component_clients.build_wifi_client()
     elif args.command == 'prepare-wifi':
         if bool(args.firmware_archive)!=bool(args.firmware_profile):
             parser.error('Wi-Fi firmware preparation requires both --firmware-archive and --firmware-profile')
