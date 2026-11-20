@@ -152,10 +152,14 @@ IOReturn QcomSMEM::action(OSObject *object, void *request, void *caller, void *,
     }
     Baseband::SMEMItem item{}; bool created = false;
     const char *stage = nullptr;
+    const bool supplemental = QcomSMEMProtocol::supplementalCrashItem(r->item);
     result = s.pool.item(uint16_t(r->host), uint16_t(r->item),
         r->operation == QcomSMEMProtocol::Allocate ? r->bytes : 0, item, created,
-        r->item == QcomSMEMProtocol::ModemCrashReason ? &stage : nullptr);
-    if (stage) client->setProperty("BasebandCrashReasonLookupStage", stage);
+        supplemental || r->item == QcomSMEMProtocol::ModemCrashReason ? &stage : nullptr);
+    if (!supplemental && stage) client->setProperty("BasebandCrashReasonLookupStage", stage);
+    // Distinguish a validated empty TOC entry from an unavailable baseline.
+    if (supplemental && result == Result::NotReady && stage && !strcmp(stage, "legacy-target"))
+        return kIOReturnNotFound;
     if (result == Result::Quarantined) self->pin();
     if (result != Result::OK) return native(result);
     r->offset = item.offset; r->length = item.bytes;

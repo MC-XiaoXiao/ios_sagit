@@ -353,6 +353,15 @@ struct NativeController::Context {
         owner->setProperty("BasebandCrashReasonResult", uint32_t(r), 32);
         owner->setProperty("BasebandCrashReasonBytes", itemBytes, 32);
         if (r == Result::OK) reportedCrashReason = owner->setProperty("BasebandCrashReason", text);
+        else {
+            uint32_t item = 0;
+            const auto extra = signals.supplementalCrashReason(handoff.epoch, text, sizeof(text), item, itemBytes);
+            owner->setProperty("BasebandSupplementalCrashResult", uint32_t(extra), 32);
+            if (extra == Result::OK) {
+                owner->setProperty("BasebandSupplementalCrashItem", item, 32);
+                reportedCrashReason = owner->setProperty("BasebandSupplementalCrashText", text);
+            }
+        }
     }
     void recordBootFailure(Result r) {
         reportCrashReason();
@@ -422,6 +431,7 @@ struct NativeController::Context {
         auto r = signals.bind(owner, loop, handoff.epoch, actions.smp, actions.glink, actions.watchdog, actions.watchdogFilter);
         signalsBound = true; // Failed bind may already have published AP data.
         if (r == Result::OK) {
+            signals.captureSupplementalCrashBaseline(handoff.epoch);
             SMP2P::Observation before;
             const auto sampled = signalResult = signals.sample(handoff.epoch, before, false);
             if (sampled == Result::OK || sampled == Result::NotReady) ready.baseline(sampled == Result::OK, before);
@@ -758,6 +768,9 @@ Result NativeController::start() {
     c.owner->removeProperty("BasebandCrashReason");
     c.owner->removeProperty("BasebandCrashReasonResult");
     c.owner->removeProperty("BasebandCrashReasonBytes");
+    c.owner->removeProperty("BasebandSupplementalCrashResult");
+    c.owner->removeProperty("BasebandSupplementalCrashItem");
+    c.owner->removeProperty("BasebandSupplementalCrashText");
     const auto r = c.boot.start(c.handoff.epoch, c.mba, c.modem, c.handoff.layout);
     c.registers.report();
     if (r == Result::OK) c.linkDeadline = c.registers.raw.nowUS() + 5000000;

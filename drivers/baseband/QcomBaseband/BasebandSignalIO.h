@@ -27,6 +27,8 @@ public:
                 IOFilterInterruptEventSource::Filter watchdogFilter = nullptr);
     Result sample(uint64_t, SMP2P::Observation &, bool negotiate = true);
     Result crashReason(uint64_t, char *, size_t, uint32_t &);
+    void captureSupplementalCrashBaseline(uint64_t);
+    Result supplementalCrashReason(uint64_t, char *, size_t, uint32_t &item, uint32_t &itemBytes);
     const char *sampleStage() const;
     const char *glinkStage() const;
     Result stopRequest(uint64_t, bool);

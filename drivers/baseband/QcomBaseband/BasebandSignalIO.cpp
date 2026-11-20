@@ -18,6 +18,55 @@ Result converted(IOReturn r) {
     default: return Result::IO;
     }
 }
+
+constexpr uint32_t SupplementalCrashItems[] = {
+    QcomSMEMProtocol::ModemDiagnosticError, QcomSMEMProtocol::ModemLegacyCrashLog,
+};
+constexpr size_t SupplementalCrashItemCount = sizeof(SupplementalCrashItems) / sizeof(SupplementalCrashItems[0]);
+struct SupplementalCrashSample {
+    enum class State { Unknown, Absent, Present };
+    State state = State::Unknown;
+    uint32_t itemBytes = 0;
+    size_t copied = 0;
+    uint8_t text[256]{};
+};
+bool lineEnd(uint8_t ch) { return !ch || ch == '\n' || ch == '\r'; }
+struct CrashLine {
+    const uint8_t *bytes = nullptr;
+    size_t length = 0;
+};
+CrashLine crashLine(const SupplementalCrashSample &sample) {
+    if (sample.state != SupplementalCrashSample::State::Present) return {};
+    constexpr char banner[] = "ERR crash log report.";
+    size_t at = 0;
+    while (at < sample.copied && sample.text[at]) {
+        const size_t start = at;
+        bool visible = false;
+        for (; at < sample.copied && !lineEnd(sample.text[at]); ++at) {
+            const auto ch = sample.text[at];
+            if (ch < 0x20 || ch > 0x7e) return {};
+            visible |= ch != ' ';
+        }
+        if (at == sample.copied) return {};
+        const size_t length = at - start;
+        if (visible && (length < sizeof(banner) - 1 || memcmp(sample.text + start, banner, sizeof(banner) - 1)))
+            return {sample.text + start, length};
+        if (!sample.text[at]) break;
+        ++at;
+    }
+    return {};
+}
+bool newCrashLine(const SupplementalCrashSample &before, const SupplementalCrashSample &after,
+                  char *text, size_t capacity) {
+    if (before.state == SupplementalCrashSample::State::Unknown) return false;
+    const auto current = crashLine(after);
+    if (!current.length || current.length >= capacity) return false;
+    const auto earlier = crashLine(before);
+    if (earlier.length == current.length && !memcmp(earlier.bytes, current.bytes, current.length)) return false;
+    memcpy(text, current.bytes, current.length);
+    text[current.length] = '\0';
+    return true;
+}
 }
 struct NativeSignals::Context {
     IOService *owner = nullptr, *smem = nullptr;
@@ -25,11 +74,13 @@ struct NativeSignals::Context {
     IOMemoryMap *mailbox = nullptr;
     IOInterruptEventSource *events[3]{};
     bool added[3]{}, opened = false, ringsBound = false, negotiated = false;
+    bool crashBaselineCaptured = false;
     const char *sampleStage = "lookup", *glinkStage = "descriptors";
     uint32_t remoteFeatures = 0;
     uint64_t epoch;
     SMP2P::Monitor monitor;
     GLINK::ColdPeerGate peer;
+    SupplementalCrashSample crashBaseline[SupplementalCrashItemCount]{};
     struct Item {
         Context &context;
         volatile uint8_t *data = nullptr;
@@ -81,6 +132,36 @@ struct NativeSignals::Context {
         }
         out.offset = request.offset; out.bytes = request.length;
         out.data = static_cast<volatile uint8_t *>(request.mapping); return Result::OK;
+    }
+    SupplementalCrashSample supplementalCrashSample(uint32_t id) {
+        SupplementalCrashSample sample;
+        QcomSMEMProtocol::Request request;
+        request.item = id;
+        const auto status = smem->callPlatformFunction(QcomSMEMProtocol::Function, true, &request, owner, nullptr, nullptr);
+        if (status == kIOReturnNotFound) {
+            sample.state = SupplementalCrashSample::State::Absent;
+            return sample;
+        }
+        if (status != kIOReturnSuccess || (request.flags & QcomSMEMProtocol::Cached) || !request.mapping ||
+            !request.length || (request.offset & 3) ||
+            !range(request.offset, request.length, QcomSMEMProtocol::Bytes)) return sample;
+        const auto *data = static_cast<const volatile uint8_t *>(request.mapping);
+        const size_t limit = request.length < sizeof(sample.text) ? size_t(request.length) : sizeof(sample.text);
+        __asm__ volatile("dmb oshld" ::: "memory");
+        size_t copied = 0;
+        while (copied < limit) {
+            const auto ch = data[copied];
+            sample.text[copied++] = ch;
+            if (!ch) break;
+        }
+        // The remote writer does not serialize its string with the TOC lock.
+        __asm__ volatile("dmb oshld" ::: "memory");
+        for (size_t i = 0; i < copied; ++i)
+            if (data[i] != sample.text[i]) return {};
+        sample.state = SupplementalCrashSample::State::Present;
+        sample.itemBytes = uint32_t(request.length);
+        sample.copied = copied;
+        return sample;
     }
     static bool kick(void *c) { return static_cast<Context *>(c)->notify(15); }
 };
@@ -217,6 +298,32 @@ Result NativeSignals::crashReason(uint64_t generation, char *text, size_t capaci
     // queried independently for the same typed item if that lookup is empty.
     const auto r = readReason(QcomSMEMProtocol::GlobalHost, "global");
     return r == Result::NotReady ? readReason(QcomSMEMProtocol::ModemHost, "ap-mpss") : r;
+}
+void NativeSignals::captureSupplementalCrashBaseline(uint64_t generation) {
+    if (!context || context->epoch != generation || context->crashBaselineCaptured) return;
+    auto &c = *context;
+    for (size_t i = 0; i < SupplementalCrashItemCount; ++i)
+        c.crashBaseline[i] = c.supplementalCrashSample(SupplementalCrashItems[i]);
+    c.crashBaselineCaptured = true;
+}
+Result NativeSignals::supplementalCrashReason(uint64_t generation, char *text, size_t capacity,
+                                             uint32_t &item, uint32_t &itemBytes) {
+    item = itemBytes = 0;
+    if (!context || context->epoch != generation) return Result::Stale;
+    if (!text || capacity < 2) return Result::Invalid;
+    text[0] = '\0';
+    auto &c = *context;
+    if (!c.crashBaselineCaptured) return Result::NotReady;
+    for (size_t i = 0; i < SupplementalCrashItemCount; ++i) {
+        const auto &before = c.crashBaseline[i];
+        if (before.state == SupplementalCrashSample::State::Unknown) continue;
+        const auto after = c.supplementalCrashSample(SupplementalCrashItems[i]);
+        if (!newCrashLine(before, after, text, capacity)) continue;
+        item = SupplementalCrashItems[i];
+        itemBytes = after.itemBytes;
+        return Result::OK;
+    }
+    return Result::NotReady;
 }
 const char *NativeSignals::glinkStage() const { return context ? context->glinkStage : "unbound"; }
 Result NativeSignals::stopRequest(uint64_t generation, bool requested) {

@@ -6,7 +6,13 @@ namespace QcomSMEMProtocol {
 constexpr const char *Function = "QcomSMEMRequest";
 constexpr uint32_t GlobalHost = 0xfffe;
 constexpr uint32_t ModemHost = 1;
+// Legacy AMSS diagnostic items from the sagit downstream SMEM ABI.
+constexpr uint32_t ModemDiagnosticError = 6, ModemLegacyCrashLog = 408;
+constexpr uint32_t ModemDiagnosticErrorBytes = 200;
 constexpr uint32_t ModemCrashReason = 421;
+constexpr bool supplementalCrashItem(uint32_t item) {
+    return item == ModemDiagnosticError || item == ModemLegacyCrashLog;
+}
 // MSM8998 SMP2P describes the inbound item first (435) and outbound last (428).
 enum ModemItem : uint32_t { AppsToModem = 428, ModemToApps = 435, GLINKDescriptor = 478,
                             GLINKTransmit = 479, GLINKReceive = 480 };
@@ -45,7 +51,8 @@ inline bool permitted(const Request &r, bool modem) {
             ((r.host == 2 && r.item >= 478 && r.item <= 480) ||
              ((r.host == 2 || r.host == GlobalHost) && r.item == 429)));
     }
-    if (r.host == GlobalHost) return r.operation == Lookup && r.item == ModemCrashReason;
+    if (r.host == GlobalHost)
+        return r.operation == Lookup && (r.item == ModemCrashReason || supplementalCrashItem(r.item));
     if (r.operation == Snapshot || r.host != ModemHost) return false;
     if (r.operation == Allocate)
         return (r.item == AppsToModem && r.bytes == 340) ||

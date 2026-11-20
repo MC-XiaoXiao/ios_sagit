@@ -53,9 +53,8 @@ template<class IO> class SMEMPool {
         return read32(entry) == 1 && size && !((offset | size) & (alignment - 1)) &&
             (id < 8 || offset >= LegacyHeader) && range(offset, size, part.uncached) && (!aux || aux == physical);
     }
-    Result findLegacyCrashReason(const Partition &part, SMEMItem &out, const char **stage) {
+    Result findLegacyCrashReason(const Partition &part, uint16_t id, SMEMItem &out, const char **stage) {
         if (stage) *stage = "legacy-target";
-        constexpr uint16_t id = QcomSMEMProtocol::ModemCrashReason;
         uint8_t entry[16];
         auto r = read(LegacyTOC + id * sizeof(entry), entry, sizeof(entry));
         if (r != Result::OK) return r;
@@ -65,6 +64,15 @@ template<class IO> class SMEMPool {
         constexpr uint32_t alignment = sizeof(uint32_t);
         if (!legacyEntryValid(part, id, entry, alignment)) return Result::Invalid;
         const auto offset = read32(entry + 4), size = read32(entry + 8);
+        // The fixed v11 items after the TOC are reset detect, warm boot,
+        // the diagnostic message, the spinlocks and the memory barrier.
+        constexpr uint32_t diagnosticOffset = LegacyHeader + 8 + 4;
+        constexpr uint32_t fixedEnd = diagnosticOffset + QcomSMEMProtocol::ModemDiagnosticErrorBytes + 32 + 4;
+        if (id == QcomSMEMProtocol::ModemDiagnosticError &&
+            (offset != diagnosticOffset || size != QcomSMEMProtocol::ModemDiagnosticErrorBytes))
+            return Result::Invalid;
+        if (id == QcomSMEMProtocol::ModemLegacyCrashLog && offset < fixedEnd)
+            return Result::Invalid;
 
         // HOST_ANY selects this one slot on v11. Other entries may refer to
         // fixed allocations or auxiliary regions. Only compare valid dynamic
@@ -181,6 +189,8 @@ public:
         if (stage) *stage = "admission";
         if (pinned) return Result::Quarantined;
         if (id >= Items || (allocateBytes && (id < 8 || allocateBytes > 65536))) return Result::Invalid;
+        const bool supplemental = QcomSMEMProtocol::supplementalCrashItem(id);
+        if (supplemental && (host != SMEMWire::Global || allocateBytes)) return Result::Invalid;
         if (stage) *stage = "lock";
         auto r = io.lock(); if (r != Result::OK) return r;
         io.acquire();
@@ -190,8 +200,10 @@ public:
         const bool privateReason = crashReason && host == QcomSMEMProtocol::ModemHost;
         r = table(host, part, privateReason);
         if (r == Result::OK) {
-            if (part.legacy && host == SMEMWire::Global && crashReason) {
-                r = findLegacyCrashReason(part, out, stage);
+            if (supplemental && !part.legacy) {
+                r = Result::Unsupported;
+            } else if (part.legacy && host == SMEMWire::Global && (crashReason || supplemental)) {
+                r = findLegacyCrashReason(part, id, out, stage);
             } else {
                 if (stage) *stage = part.legacy ? "legacy-entry" : "partition-entry";
                 r = find(part, id, out);
