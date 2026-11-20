@@ -97,7 +97,7 @@ bool diagnostics() {
         "BasebandNativeQuarantined", "BasebandResourcesQuarantined",
         "BasebandQRTRRxControl", "BasebandQRTRRxData", "BasebandQRTRRxHello", "BasebandQRTRRxNewServer",
         "BasebandQRTRFirst", "BasebandQRTRFirstHello", "BasebandQRTRRx0", "BasebandQRTRRx1",
-        "BasebandQRTRRx2", "BasebandQRTRRx3", "BasebandQRTRLastServer",
+        "BasebandQRTRRx2", "BasebandQRTRRx3", "BasebandQRTRLastServer", "BasebandQRTRLastResume",
         "BasebandPDMapperReady", "BasebandPDMapperReadRequests", "BasebandPDMapperAnswers",
         "BasebandPDMapperService", "BasebandPDMapperDomains", "BasebandPDMapperError", "BasebandTFTPReady",
         "BasebandTFTPRequests", "BasebandTFTPCompleted", "BasebandTFTPRejected", "BasebandTFTPTimeouts",

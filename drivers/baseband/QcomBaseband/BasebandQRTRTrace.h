@@ -18,6 +18,8 @@ struct ReceiveTrace {
     static constexpr unsigned History = 4;
     PacketHeader first{}, firstHello{}, recent[History]{};
     Server lastServer{};
+    uint32_t resumeNode = 0, resumePort = 0;
+    uint64_t resumes = 0, acceptedResumes = 0;
     uint64_t control = 0, data = 0, hello = 0, newServer = 0, pdReads = 0, tftpRequests = 0;
     bool tftpReady = false, dirty = false;
 
@@ -49,6 +51,12 @@ struct ReceiveTrace {
             if (packet.type == Hello) {
                 if (!hello) firstHello = header;
                 ++hello;
+            }
+            if (packet.type == ResumeTX && packet.bytes == 20 && read32(packet.payload) == ResumeTX) {
+                ++resumes;
+                if (result == Result::OK) ++acceptedResumes;
+                resumeNode = read32(packet.payload + 4);
+                resumePort = read32(packet.payload + 8);
             }
             if (packet.type == NewServer) {
                 ++newServer;

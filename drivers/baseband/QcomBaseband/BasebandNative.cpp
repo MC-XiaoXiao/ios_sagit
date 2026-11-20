@@ -281,6 +281,12 @@ struct NativeController::Context {
         owner->setProperty("BasebandQRTRRxData", qrtrTrace.data, 64);
         owner->setProperty("BasebandQRTRRxHello", qrtrTrace.hello, 64);
         owner->setProperty("BasebandQRTRRxNewServer", qrtrTrace.newServer, 64);
+        if (qrtrTrace.resumes) {
+            char line[96];
+            snprintf(line, sizeof(line), "peer=%u:0x%x accepted=%llu received=%llu", qrtrTrace.resumeNode,
+                qrtrTrace.resumePort, (unsigned long long)qrtrTrace.acceptedResumes, (unsigned long long)qrtrTrace.resumes);
+            owner->setProperty("BasebandQRTRLastResume", line);
+        }
         owner->setProperty("BasebandPDMapperReadRequests", qrtrTrace.pdReads, 64);
         if (locator) {
             const auto &query = locator->lastQuery();
