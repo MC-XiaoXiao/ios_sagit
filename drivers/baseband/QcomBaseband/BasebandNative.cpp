@@ -278,6 +278,15 @@ struct NativeController::Context {
         owner->setProperty("BasebandQRTRRxHello", qrtrTrace.hello, 64);
         owner->setProperty("BasebandQRTRRxNewServer", qrtrTrace.newServer, 64);
         owner->setProperty("BasebandPDMapperReadRequests", qrtrTrace.pdReads, 64);
+        if (locator) {
+            const auto &query = locator->lastQuery();
+            owner->setProperty("BasebandPDMapperAnswers", query.completed, 64);
+            if (query.completed) {
+                owner->setProperty("BasebandPDMapperService", query.service);
+                owner->setProperty("BasebandPDMapperDomains", uint32_t(query.domains), 32);
+                owner->setProperty("BasebandPDMapperError", uint32_t(query.error), 32);
+            }
+        }
         owner->setProperty("BasebandTFTPRequests", qrtrTrace.tftpRequests, 64);
         owner->setProperty("BasebandTFTPReady", qrtrTrace.tftpReady);
         if (rfsa) {
@@ -566,7 +575,9 @@ struct NativeController::Context {
             if (rfsa->published() != published || rfsa->answeredRequests() != answered) qrtrTrace.dirty = true;
         }
         if (!locator) return Result::OK;
+        const auto completed = locator->lastQuery().completed;
         const auto r = locator->progress(handoff.epoch,now);
+        if (completed != locator->lastQuery().completed) qrtrTrace.dirty = true;
         if (!reportedLocator && locator->published()) {
             reportedLocator = true;
             owner->setProperty("BasebandPDMapperReady",true);

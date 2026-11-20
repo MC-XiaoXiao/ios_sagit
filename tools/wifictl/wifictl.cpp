@@ -97,7 +97,8 @@ bool diagnostics() {
         "BasebandQRTRRxControl", "BasebandQRTRRxData", "BasebandQRTRRxHello", "BasebandQRTRRxNewServer",
         "BasebandQRTRFirst", "BasebandQRTRFirstHello", "BasebandQRTRRx0", "BasebandQRTRRx1",
         "BasebandQRTRRx2", "BasebandQRTRRx3", "BasebandQRTRLastServer",
-        "BasebandPDMapperReady", "BasebandPDMapperReadRequests", "BasebandTFTPReady",
+        "BasebandPDMapperReady", "BasebandPDMapperReadRequests", "BasebandPDMapperAnswers",
+        "BasebandPDMapperService", "BasebandPDMapperDomains", "BasebandPDMapperError", "BasebandTFTPReady",
         "BasebandTFTPRequests", "BasebandWLANImageRequested", "BasebandRFSABufferResult",
         "BasebandRFSAReady", "BasebandRFSAAnswered"};
     const char *const interface[] = {"IOInterfaceName", "BSD Name", "IO80211InterfaceRole", "IOInterfaceFlags"};
