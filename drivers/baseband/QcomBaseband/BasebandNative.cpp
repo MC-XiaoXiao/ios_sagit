@@ -335,13 +335,16 @@ struct NativeController::Context {
             const auto &s = modemDiag->stats();
             owner->setProperty("BasebandDiagControlPublished",s.controlPublished);
             owner->setProperty("BasebandDiagDataPublished",s.dataPublished);
+            owner->setProperty("BasebandDiagDCIPublished",s.dciPublished);
             owner->setProperty("BasebandDiagControlPackets",s.controlPackets,32);
             owner->setProperty("BasebandDiagDataPackets",s.dataPackets,32);
+            owner->setProperty("BasebandDiagDCIPackets",s.dciPackets,32);
             owner->setProperty("BasebandDiagMalformedControl",s.malformedControlPackets,32);
             owner->setProperty("BasebandDiagFeatureReplies",s.featureReplies,32);
             owner->setProperty("BasebandDiagHandshakes",s.completedHandshakes,32);
             owner->setProperty("BasebandDiagResumes",s.resumeReplies,32);
             owner->setProperty("BasebandDiagDataBytes",s.discardedBytes,64);
+            owner->setProperty("BasebandDiagDCIBytes",s.discardedDCIBytes,64);
             if (s.firstControlCommandValid) owner->setProperty("BasebandDiagFirstControl",s.firstControlCommand,32);
             else owner->removeProperty("BasebandDiagFirstControl");
             if (s.peerFeatureValid) owner->setProperty("BasebandDiagPeerFeatures",s.peerFeatureMask,32);
@@ -750,7 +753,7 @@ struct NativeController::Context {
             if (wlanOnly) {
                 modemDiag = new ModemDiag::Sink<Link>(*link,&controlPeer);
                 if (!modemDiag) return Result::NoMemory;
-                r = modemDiag->start(handoff.epoch,QRTRNode,0x3005,0x3006,now);
+                r = modemDiag->start(handoff.epoch,QRTRNode,0x3005,0x3006,0x3007,now);
                 if (r != Result::OK) return r;
             }
             if (filesystem) {

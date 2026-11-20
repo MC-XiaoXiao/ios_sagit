@@ -124,7 +124,8 @@ bool diagnostics() {
         "BasebandDiagControlPublished", "BasebandDiagDataPublished", "BasebandDiagControlPackets",
         "BasebandDiagDataPackets", "BasebandDiagMalformedControl", "BasebandDiagFeatureReplies",
         "BasebandDiagHandshakes", "BasebandDiagResumes", "BasebandDiagDataBytes",
-        "BasebandDiagFirstControl", "BasebandDiagPeerFeatures", "BasebandDiagHostFeatures"};
+        "BasebandDiagFirstControl", "BasebandDiagPeerFeatures", "BasebandDiagHostFeatures",
+        "BasebandDiagDCIPublished", "BasebandDiagDCIPackets", "BasebandDiagDCIBytes"};
     const char *const interface[] = {"IOInterfaceName", "BSD Name", "IO80211InterfaceRole", "IOInterfaceFlags"};
     const bool haveWLAN = diagnostics("QcomWLAN", wlan);
     const bool haveBaseband = diagnostics("QcomBaseband", baseband);
