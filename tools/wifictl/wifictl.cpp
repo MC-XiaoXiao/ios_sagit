@@ -2,10 +2,15 @@
 #include <IOKitUser.h>
 #include <IOKit/IOReturn.h>
 #include <WLANProtocol.h>
+#include <errno.h>
+#include <net/if.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/ioctl.h>
+#include <sys/socket.h>
 #include <sys/sysctl.h>
 #include <unistd.h>
+#include <uuid/uuid.h>
 
 namespace {
 constexpr uint16_t PrivacyCapability = 1U << 4;
@@ -147,6 +152,147 @@ void writeSSID(const uint8_t *ssid, unsigned length) {
 
 void writeBSSID(const uint8_t *bssid) {
     for (unsigned i = 0; i < 6; ++i) printf("%s%02x", i ? ":" : "", unsigned(bssid[i]));
+}
+
+// 22H374 IO80211.framework's BSD ioctl envelope and scan request/result.
+struct AppleRequest {
+    char name[IFNAMSIZ];
+    uint32_t selector;
+    int32_t value;
+    uint32_t length;
+    uint32_t padding;
+    uint64_t data;
+};
+constexpr unsigned long AppleGet = _IOWR('i', 201, AppleRequest);
+constexpr unsigned long AppleSet = _IOW('i', 200, AppleRequest);
+static_assert(sizeof(AppleRequest) == 40 && offsetof(AppleRequest, data) == 32);
+static_assert(AppleGet == 0xc02869c9 && AppleSet == 0x802869c8);
+
+struct InterfaceType {
+    char name[IFNAMSIZ];
+    uint32_t type, family, subfamily, reserved;
+};
+constexpr unsigned long GetInterfaceType = _IOWR('i', 159, InterfaceType);
+static_assert(GetInterfaceType == 0xc020699f);
+constexpr uint32_t EthernetType = 6, WiFiSubfamily = 3;
+constexpr unsigned DriverVersion = 43, SupportedChannels = 27, NativeScan = 10, NativeScanResult = 11;
+constexpr size_t ScanRequestBytes = 0x1598, ScanRequestUUIDOffset = 0x154c;
+constexpr size_t ScanResultBytes = 0x8d8, ScanResultUUIDOffset = 0x88c, ScanUUIDBytes = 64;
+
+bool nativeInterfaceName(char (&name)[IFNAMSIZ]) {
+    mach_port_t iterator = MACH_PORT_NULL;
+    if (const auto status = services("WLANEthernetInterface", iterator)) {
+        fprintf(stderr, "native interface lookup failed: 0x%x\n", status);
+        return false;
+    }
+    const auto interface = IOIteratorNext(iterator);
+    const auto extra = IOIteratorNext(iterator);
+    IOObjectRelease(iterator);
+    if (!interface || extra) {
+        if (interface) IOObjectRelease(interface);
+        if (extra) IOObjectRelease(extra);
+        fputs("expected one published WLANEthernetInterface\n", stderr);
+        return false;
+    }
+    const auto property = IORegistryEntryCreateCFProperty(interface, CFSTR("IOInterfaceName"), kCFAllocatorDefault, 0);
+    IOObjectRelease(interface);
+    const bool named = property && CFGetTypeID(property) == CFStringGetTypeID() &&
+        CFStringGetCString(static_cast<CFStringRef>(property), name, sizeof(name), kCFStringEncodingASCII) && name[0];
+    if (property) CFRelease(property);
+    if (!named) fputs("native interface has no BSD name\n", stderr);
+    return named;
+}
+
+int apple80211(int socket, const char (&name)[IFNAMSIZ], unsigned long command, unsigned selector,
+               void *data, uint32_t &length) {
+    AppleRequest request{};
+    memcpy(request.name, name, IFNAMSIZ);
+    request.selector = selector;
+    request.length = length;
+    request.data = reinterpret_cast<uintptr_t>(data);
+    if (ioctl(socket, command, &request) < 0) return errno;
+    length = request.length;
+    return 0;
+}
+
+int readNativeScan(int socket, const char (&name)[IFNAMSIZ], const char (&uuid)[ScanUUIDBytes]) {
+    unsigned count = 0, polls = 0;
+    constexpr uint8_t zeroBSSID[6]{};
+    for (;;) {
+        uint8_t result[ScanResultBytes]{};
+        memcpy(result + ScanResultUUIDOffset, uuid, sizeof(uuid));
+        uint32_t length = sizeof(result);
+        const int status = apple80211(socket, name, AppleGet, NativeScanResult, result, length);
+        if (status == EIO) {
+            printf("native passive scan returned %u BSS\n", count);
+            return 0;
+        }
+        if (status == ENOENT && !count) {
+            if (++polls == MaxScanPolls) return ETIMEDOUT;
+            usleep(PollInterval);
+            continue;
+        }
+        if (status) return status;
+        if (count == WLAN::ScanResultLimit || length != sizeof(result) || WLAN::read32(result) != 1 ||
+            WLAN::read32(result + 4) != 1 || !WLAN::read32(result + 8) ||
+            memcmp(result + ScanResultUUIDOffset, uuid, sizeof(uuid)) ||
+            (result[0x1c] & 1) || !memcmp(result + 0x1c, zeroBSSID, sizeof(zeroBSSID)) ||
+            result[0x60] > WLAN::SSIDLimit || WLAN::read16(result + 0x8a) > WLAN::ScanIELimit)
+            return EPROTO;
+        ++count;
+        writeBSSID(result + 0x1c);
+        printf(" channel=%u %d dBm %s ", WLAN::read32(result + 8), int(int16_t(WLAN::read16(result + 0x16))),
+               (WLAN::read16(result + 0x1a) & PrivacyCapability) ? "protected" : "open");
+        writeSSID(result + 0x61, result[0x60]);
+        putchar('\n');
+    }
+}
+
+int requestNativeScan(int socket, const char (&name)[IFNAMSIZ]) {
+    InterfaceType interface{};
+    memcpy(interface.name, name, IFNAMSIZ);
+    if (ioctl(socket, GetInterfaceType, &interface) < 0) return errno;
+    if (interface.type != EthernetType || interface.subfamily != WiFiSubfamily) return ENODEV;
+
+    char version[256]{};
+    uint32_t length = sizeof(version);
+    if (const auto status = apple80211(socket, name, AppleGet, DriverVersion, version, length)) return status;
+    if (!length || length > sizeof(version)) return EPROTO;
+    const unsigned versionLength = length;
+    uint8_t channels[8 + WLAN::ScanChannelLimit * 12]{};
+    length = sizeof(channels);
+    if (const auto status = apple80211(socket, name, AppleGet, SupportedChannels, channels, length)) return status;
+    const uint32_t channelCount = WLAN::read32(channels + 4);
+    if (WLAN::read32(channels) != 1 || !channelCount || channelCount > WLAN::ScanChannelLimit ||
+        length != 8 + channelCount * 12) return EPROTO;
+
+    char uuid[ScanUUIDBytes]{};
+    uuid_t identifier;
+    uuid_generate_random(identifier);
+    uuid_unparse_lower(identifier, uuid);
+    uint8_t request[ScanRequestBytes]{};
+    WLAN::write32(request, 1);
+    memcpy(request + ScanRequestUUIDOffset, uuid, sizeof(uuid));
+    length = sizeof(request);
+    printf("native interface=%s driver=%.*s channels=%u\n", name, int(versionLength), version, channelCount);
+    // WLANEthernetInterface implements SET 10 as a passive scan on its allowed channels.
+    if (const auto status = apple80211(socket, name, AppleSet, NativeScan, request, length)) return status;
+    return readNativeScan(socket, name, uuid);
+}
+
+int nativeScan() {
+    char name[IFNAMSIZ]{};
+    if (!nativeInterfaceName(name)) return 1;
+    const int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (fd < 0) {
+        perror("native-scan socket");
+        return 1;
+    }
+    const int status = requestNativeScan(fd, name);
+    close(fd);
+    if (!status) return 0;
+    fprintf(stderr, "native-scan %s failed: %s\n", name, strerror(status));
+    return 1;
 }
 
 int nibble(char ch) {
@@ -295,7 +441,7 @@ kern_return_t joinNetwork(mach_port_t connection, const WLAN::ScanRequest &filte
 int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1],"--schema")) {
         puts("protocol=1; info: version,CE-count,DMA-bits,MMIO-base,MMIO-size,missing-mask; status: state,resources,generation,last-result,missing-mask,native-interface; power <0|1>: privileged transport request");
-        puts("scan [SSID], join SSID [BSSID] (open networks), link, leave");
+        puts("scan [SSID], native-scan (passive Apple80211 scan), join SSID [BSSID] (open networks), link, leave");
         puts("diagnostics: read Wi-Fi and modem bring-up properties from IORegistry");
         puts("boot-args: read the running kernel's boot arguments");
         return 0;
@@ -314,6 +460,7 @@ int main(int argc, char **argv) {
         return puts(arguments) < 0 ? 1 : 0;
     }
     if (argc == 2 && !strcmp(argv[1], "diagnostics")) return diagnostics() ? 0 : 1;
+    if (argc == 2 && !strcmp(argv[1], "native-scan")) return nativeScan();
     const bool info = argc == 2 && !strcmp(argv[1],"info");
     const bool status = argc == 2 && !strcmp(argv[1],"status");
     const bool power = argc == 3 && !strcmp(argv[1],"power") && (!strcmp(argv[2],"0") || !strcmp(argv[2],"1"));
@@ -322,7 +469,7 @@ int main(int argc, char **argv) {
     const bool link = argc == 2 && !strcmp(argv[1], "link");
     const bool leave = argc == 2 && !strcmp(argv[1], "leave");
     if (!info && !status && !power && !scan && !join && !link && !leave) {
-        fputs("usage: wifictl info | status | diagnostics | boot-args | power <0|1> | scan [SSID] | join SSID [BSSID] | link | leave | --schema\n", stderr);
+        fputs("usage: wifictl info | status | diagnostics | boot-args | power <0|1> | scan [SSID] | native-scan | join SSID [BSSID] | link | leave | --schema\n", stderr);
         return 2;
     }
     WLAN::ScanRequest filter{};
