@@ -2,6 +2,7 @@
 #include "WLANApple80211.h"
 #include "QcomWLAN.h"
 #include <libkern/libkern.h>
+#include <mach/kmod.h>
 #include <net/net_kev.h>
 #include <net/ethernet.h>
 #include <net/if.h>
@@ -11,6 +12,7 @@
 extern "C" {
 #include <sys/kern_event.h>
 int memset_s(void *, size_t, int, size_t);
+extern kmod_info_t KMOD_INFO_NAME;
 }
 #include <sys/sockio.h>
 #include <sys/systm.h>
@@ -54,8 +56,20 @@ enum : uint32_t {
     GetSSID = 1, GetChannel = 4, GetBSSID = 9, Scan = 10, ScanResult = 11,
     CardCapabilities = 12, GetState = 13, GetOperationMode = 15,
     Power = 19, Associate = 20, AssociateResult = 21, Disassociate = 22,
-    SupportedChannels = 27, CurrentNetwork = 103, HardwareChannels = 254
+    SupportedChannels = 27, DriverVersion = 43, CurrentNetwork = 103, HardwareChannels = 254
 };
+
+// 22H374 IO80211DriverKit copies the version text without its private
+// version-data header or NUL and reports the number of bytes copied.
+constexpr size_t driverVersionBytes(const char *version, size_t versionCapacity, size_t requestCapacity) {
+    size_t bytes = 0;
+    while (bytes < versionCapacity && bytes < requestCapacity && version[bytes]) ++bytes;
+    return bytes;
+}
+static_assert(driverVersionBytes("1.0.0", 6, 256) == 5);
+static_assert(driverVersionBytes("1.0.0", 6, 3) == 3);
+static_assert(driverVersionBytes("1.0.0", 6, 0) == 0);
+static_assert(driverVersionBytes("1.0.0", 4, 256) == 4);
 
 struct AppleChannel { uint32_t version, channel, flags; };
 
@@ -481,6 +495,15 @@ int WLANApple80211::join(user_addr_t address, size_t length) {
 
 int WLANApple80211::wirelessIoctl(unsigned long command, void *data) {
     auto &request = *static_cast<AppleRequest *>(data);
+    if (command == AppleGet && request.type == DriverVersion) {
+        const auto &version = KMOD_INFO_NAME.version;
+        const auto bytes = driverVersionBytes(version, sizeof(version), request.length);
+        if (!bytes) {
+            request.length = 0;
+            return 0;
+        }
+        return reply(request, version, bytes);
+    }
     if (command == AppleSet && request.type == Associate) return join(request.data, request.length);
     if (command == AppleSet && request.type == Scan) {
         if (request.length != ScanRequestBytes) return EINVAL;
