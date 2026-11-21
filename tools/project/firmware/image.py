@@ -21,7 +21,7 @@ import uuid
 
 from project.firmware import load_firmware_report
 from project.build import services
-from project.firmware import apfs, preboot, serial_shell, launchd, wallpaper
+from project.firmware import apfs, keyboard, preboot, serial_shell, launchd, wallpaper
 from project.firmware.patches import watchdog, system_ui
 
 WRITER = ROOT / 'build/cache/apfs/apfs-image'
@@ -30,7 +30,7 @@ BLOCK = 4096
 PATCHES = {'serial-console', 'watchdog-no-pmu', 'dyld-paths', 'keybag-no-sep',
            'poster-store', 'onboarding-template', 'wallpaper', 'event-timing',
            'initial-persona', 'setup-complete', 'migration-services', 'fairplay-readiness',
-           'linear-surfaces'}
+           'linear-surfaces', 'keyboard-resources'}
 
 
 def sha(path: Path) -> str:
@@ -85,7 +85,8 @@ def implementation() -> dict:
     paths += list((ROOT / 'tools/patches').glob('go-apfs-*.patch'))
     paths += list((ROOT / 'tools/displayctl').glob('*.S'))
     paths += list((ROOT / 'tools/overlays/event-timing').rglob('*.plist'))
-    paths += [ROOT / 'tools/project/firmware/file_overlay.py', ROOT / 'tools/project/firmware/data_policy.py']
+    paths += [ROOT / 'tools/project/firmware/file_overlay.py', ROOT / 'tools/project/firmware/data_policy.py',
+              ROOT / 'tools/project/firmware/keyboard.py']
     return {str(path.relative_to(ROOT)): sha(path) for path in sorted(paths)}
 
 
@@ -244,6 +245,9 @@ def prepare(args) -> dict:
             *[{'path': 'System/Library/PrivateFrameworks/ProgressUI.framework/' + name + '@2x~ipad.png'}
               for name in ('apple-logo', 'apple-logo-black')],
         ]
+        if 'keyboard-resources' in profile['patches']:
+            paths.append({'path': keyboard.TABLET_LAYOUT.as_posix()})
+            paths.extend({'path': (keyboard.BUNDLE / name).as_posix()} for name in keyboard.TABLES)
         write_json(stage / 'extract.json', paths)
         extracted = stage / 'original-files'
         run(WRITER, 'extract-files', '--source', original['components']['OS']['image'],
@@ -293,6 +297,10 @@ def prepare(args) -> dict:
             merge_overlay(stage / 'wallpaper', overlay)
         if 'event-timing' in profile['patches']:
             merge_overlay(ROOT / 'tools/overlays/event-timing', overlay)
+        if 'keyboard-resources' in profile['patches']:
+            output = stage / 'keyboard-resources'
+            keyboard.prepare(extracted, output)
+            merge_overlay(output, overlay)
         if 'dyld-paths' in profile['patches']:
             for name, target in {
                 'System/Cryptexes/OS': '/private/preboot/Cryptexes',
