@@ -37,6 +37,8 @@ DEVICE = {
     'cow': ('device.cow', []),
     'storage': ('device.storage', []), 'console': ('device.console', []),
     'usb-console': ('device.usb_console', []),
+    'ssh': ('device.ssh', []),
+    'screenshot': ('device.display_capture', []),
     'bridge': ('device.bridge', []), 'boot': ('device.boot', []),
 }
 

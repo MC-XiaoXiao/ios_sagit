@@ -21,7 +21,7 @@ import uuid
 
 from project.firmware import load_firmware_report
 from project.build import services
-from project.firmware import apfs, keyboard, preboot, serial_shell, launchd, wallpaper
+from project.firmware import apfs, keyboard, preboot, serial_shell, launchd, usb_ssh, wallpaper
 from project.firmware.patches import watchdog, system_ui
 
 WRITER = ROOT / 'build/cache/apfs/apfs-image'
@@ -211,12 +211,19 @@ def portable_report(report: dict, directory: Path) -> dict:
 
 def prepare(args) -> dict:
     profile = read_profile(args.profile)
+    if args.usb_ssh_key:
+        if 'serial-console' not in profile['patches']:
+            raise ValueError('USB SSH requires the development Bash overlay')
+        profile['usb_ssh_public_key'] = usb_ssh.public_key(args.usb_ssh_key)
     if manifest := profile.get('file_overlay_manifest'):
         from project.firmware.file_overlay import describe
         profile['file_overlay'] = describe(ROOT / manifest, ROOT / profile['artifact_workspace'])
     workspace = args.workspace
     original = firmware_inputs(args, profile)
-    recipe = {'schema': 1, 'profile': profile, 'implementation': implementation(),
+    inputs = implementation()
+    if 'usb_ssh_public_key' in profile:
+        inputs['tools/project/firmware/usb_ssh.py'] = sha(Path(usb_ssh.__file__))
+    recipe = {'schema': 1, 'profile': profile, 'implementation': inputs,
               'ipsw_sha256': original['ipsw_sha256']}
     recipe_hash = hashlib.sha256(json.dumps(recipe, sort_keys=True).encode()).hexdigest()
     bundle_path = workspace / 'bundle.json'
@@ -268,6 +275,11 @@ def prepare(args) -> dict:
         if 'serial-console' in profile['patches']:
             serial_shell.prepare(stage / 'bash')
             merge_overlay(stage / 'bash/overlay', overlay)
+        if 'usb_ssh_public_key' in profile:
+            with tempfile.TemporaryDirectory(prefix='dropbear-', dir=stage) as directory:
+                output = Path(directory) / 'overlay'
+                usb_ssh.prepare(Path(directory) / 'work', output, profile['usb_ssh_public_key'])
+                merge_overlay(output, overlay)
         if {'migration-services', 'fairplay-readiness'} & set(profile['patches']):
             policies = services
             if 'migration-services' in profile['patches']:
@@ -565,6 +577,7 @@ def main() -> None:
         inputs.add_argument('--firmware-report', type=Path, help='reuse checked, original decrypted inputs')
         command.add_argument('--profile', type=Path, required=True)
         command.add_argument('--workspace', type=Path, required=True)
+        command.add_argument('--usb-ssh-key', type=Path, help='enable USB SSH with this OpenSSH Ed25519 public key')
         if name == 'release':
             command.add_argument('--runtime', type=Path, required=True, help='explicit checked bridge build directory (build.json, payload.S and payload artifacts)')
             command.add_argument('--edk2', type=Path, required=True, help='plain sagit EDK2 boot image')

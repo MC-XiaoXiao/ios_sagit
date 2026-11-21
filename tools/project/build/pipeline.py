@@ -27,6 +27,7 @@ def complete(selected: dict, jobs: int, options: list[str]) -> None:
     parser = argparse.ArgumentParser(description=__doc__, epilog='Input: original IPSW and board description. Output: paired APFS and boot images in the selected output directory. This source pipeline still needs hardware validation.')
     parser.add_argument('--ipsw', type=Path, required=True)
     parser.add_argument('--edk2', type=Path, help='reuse an explicitly supplied board EDK2 boot image')
+    parser.add_argument('--usb-ssh-key', type=Path, help='enable USB SSH with an OpenSSH Ed25519 public key')
     parser.add_argument('--bridge-options', nargs=argparse.REMAINDER, default=[])
     args = parser.parse_args(options)
     if selected['profile'] != 'desktop':
@@ -78,7 +79,10 @@ def complete(selected: dict, jobs: int, options: list[str]) -> None:
             from project.build.clients import build_wifi_client
             build_wifi_client()
     with stage(selected, 'image'):
-        firmware_command(selected, 'build', ['--ipsw', str(args.ipsw.resolve())])
+        options = ['--ipsw', str(args.ipsw.resolve())]
+        if args.usb_ssh_key:
+            options += ['--usb-ssh-key', str(args.usb_ssh_key.resolve())]
+        firmware_command(selected, 'build', options)
     with stage(selected, 'bridge'):
         collection = drivers.driver_configuration()['collections'][context.COLLECTION]
         firmware_command(selected, 'bridge', ['--kernel', collection['output'], '--',
