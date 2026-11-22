@@ -1072,6 +1072,7 @@ public:
             // Family fence/error bookkeeping. Retry uses the same tokens.
             bool indexed=false,framebuffer=false,cpuReadHazard=false,planValid=true;
             IOReturn dependencyStatus=kIOReturnSuccess;
+            GPU::Result scratchStatus=GPU::Result::Success;
             const bool pipelined=fGPU->nativePipelinedAdmission();
             const bool inplace=fGPU->nativeFramebufferInplace(device()->owningTask());
             GPU::Native::AdmissionMemory request{};
@@ -1112,10 +1113,12 @@ public:
                             GPU::Native::commandOffset(h->responsibleTaskCount),sizeof(GPU::RenderPass::Description))):nullptr;
                     framebuffer|=pass!=nullptr;
                     if(pass && (!GPU::RenderPass::valid(*pass) || pass->registry!=GPUPrograms::Registry))planValid=false;
-                    GPU::PrivateMemory::Request privateRequest;uint32_t uniformStages=0;UInt64 fullSnapshotBytes=0;
+                    GPU::PrivateMemory::Request privateRequest;uint32_t uniformStages=0,scratchBase=0;
+                    bool visibilityQueries=false;
                     if(batch) {for(UInt32 i=0;i<h->count;++i)if(commands[i].opcode==GPU::ShaderDraw) {
                         const auto *draw=static_cast<const GPU::Shader::Draw *>(copy->getBytesNoCopy(commands[i].offset,sizeof(GPU::Shader::Draw)));
                         indexed|=draw->indexSize!=0;
+                        visibilityQueries|=draw->visibilityMode && !pass && fGPU->nativeVisibilityQueries();
                         if(pass && !GPU::RenderPass::drawMatches(*pass,*draw))planValid=false;
                         auto *program=draw->fragment<GPU::JIT::FirstID?GPUPrograms::lookup(draw->fragment):lookupProgram(draw->fragment);
                         if(program)framebuffer|=GPU::Shader::rasterProgram(*program,draw->rasterSamples).framebufferMask!=0;
@@ -1127,11 +1130,10 @@ public:
                             if(pass) {
                                 GPU::RenderPass::TileLayout tile;
                                 if(!GPU::RenderPass::tileLayout(*pass,tile))planValid=false;
-                                else request.snapshotBytes=GPU::RenderPass::scratchBytes(*pass,tile);
+                                else scratchBase=GPU::RenderPass::scratchBytes(*pass,tile);
                             }
                             else if(!program || !Adreno::framebufferStoragePlan(*draw,GPU::Shader::rasterProgram(*program,draw->rasterSamples),inplace,false,storage,fGPU->nativeFramebufferCompact()))planValid=false;
-                            else {if(storage.bytes>request.snapshotBytes)request.snapshotBytes=storage.bytes;
-                                if(storage.snapshots.bytes>fullSnapshotBytes)fullSnapshotBytes=storage.snapshots.bytes;}
+                            else if(storage.bytes>scratchBase)scratchBase=storage.bytes;
                             if(draw->indexSize) {
                                 UInt32 offset=0;
                                 if(!GPU::Native::appendIndexSnapshot(draw->indices.bytes,request.indexBytes,offset) ||
@@ -1152,27 +1154,21 @@ public:
                         }
                     }}
                     if(batch)request.privateBytes=privateRequest.bytes();
-                    if(batch && pipelined) {
-                        if(uniformStages) {
-                            GPU::UniformBuffers::JobLayout storage;
-                            if(fullSnapshotBytes>request.snapshotBytes)request.snapshotBytes=fullSnapshotBytes;
-                            if(request.snapshotBytes<=GPU::MaxBufferBytes && GPU::UniformBuffers::layout(uint32_t(request.snapshotBytes),uniformStages,storage))
-                                request.snapshotBytes=storage.total; // No optional bank: affected bindings keep their guarded SSBO alternative.
-                        }
-                        if(request.privateBytes) {
-                            GPU::PrivateMemory::JobLayout privateStorage;
-                            if(request.snapshotBytes>GPU::MaxBufferBytes || !GPU::PrivateMemory::layout(uint32_t(request.snapshotBytes),privateRequest,privateStorage))planValid=false;
-                            else if(framebuffer || pass)request.snapshotBytes=privateStorage.total;
-                        }
+                    if(batch && pipelined && planValid) {
+                        Adreno::JobScratchLayout scratch;
+                        scratchStatus=Adreno::appendJobScratchBanks(scratchBase,uniformStages,privateRequest,visibilityQueries,scratch);
+                        if(framebuffer)request.snapshotBytes=scratch.bytes;
                         request.indexBytes=GPU::Native::indexSnapshotAllocation(request.indexBytes);
-                        if(!framebuffer && !pass)request.snapshotBytes=0; // Ordinary 4KiB completion scratch is not in the framebuffer pool.
-                        if(framebuffer || pass || (GPU::Native::shaderBatchVersion(h->version) && h->count>1))
+                        if(framebuffer || (GPU::Native::shaderBatchVersion(h->version) && h->count>1))
                             request.indirectBytes=uint64_t(Adreno::MaxIndirectBuffers)*Adreno::IBDwords*4;
                     }
                     copy->release();
                 } else if(bytes){queue->release();return kIOReturnNoMemory;}
             }
             if(!planValid){queue->release();return kIOReturnBadArgument;}
+            if(scratchStatus!=GPU::Result::Success) {
+                queue->release();return scratchStatus==GPU::Result::NoResources?kIOReturnNoResources:kIOReturnBadArgument;
+            }
             if(dependencyStatus){queue->release();return dependencyStatus;} // no Family token consumed
             if(fGPU->nativeAdmissionBlocked(indexed,framebuffer,request,cpuReadHazard)) {
                 queue->release();return IOReturn(GPU::Native::AdmissionDeferredStatus);
@@ -2075,9 +2071,8 @@ IOReturn QcomGPU::submitNative(QcomGPUCommandQueue *queue, IOGPUDevice *device,
         }
     }
     indexBytes=indexPlan.bytes;
-    GPU::PrivateMemory::Request privateRequest;GPU::PrivateMemory::JobLayout privateStorage;
-    uint32_t uniformStages=0;GPU::UniformBuffers::JobLayout uniformStorage;
-    bool visibilityQueries=false;GPU::Visibility::Layout visibilityStorage;
+    GPU::PrivateMemory::Request privateRequest;Adreno::JobScratchLayout scratch;
+    uint32_t uniformStages=0;bool visibilityQueries=false;
     for(UInt32 i=0;result==kIOReturnSuccess && i<header.count;++i) {
         if(GPU::Native::computeOpcode(commands[i].opcode)) {
             const auto &d=*reinterpret_cast<const GPU::Shader::Dispatch *>(bytes+commands[i].offset);
@@ -2093,23 +2088,11 @@ IOReturn QcomGPU::submitNative(QcomGPUCommandQueue *queue, IOGPUDevice *device,
                 !nativeUniformStages(lookupProgram(d.fragment),uniformStages))result=kIOReturnBadArgument;
         }
     }
-    if(result==kIOReturnSuccess && uniformStages) {
-        // A compact framebuffer fallback may use its entire snapshot span.
-        // Put UBO banks beyond either layout, never inside that fallback.
-        if(fullScratchBytes>scratchBytes)scratchBytes=fullScratchBytes;
-        if(GPU::UniformBuffers::layout(scratchBytes,uniformStages,uniformStorage))
-            scratchBytes=fullScratchBytes=uniformStorage.total;
-        // Bank capacity is optional. A fully aligned direct range still works;
-        // a range needing staging automatically keeps its guarded SSBO path.
-    }
-    if(result==kIOReturnSuccess && privateRequest.bytes()) {
-        if(!GPU::PrivateMemory::layout(scratchBytes,privateRequest,privateStorage))result=kIOReturnBadArgument;
-        else {fullScratchBytes+=privateStorage.total-scratchBytes;scratchBytes=privateStorage.total;}
-    }
-    if(result==kIOReturnSuccess && visibilityQueries) {
-        const auto existing=scratchBytes>fullScratchBytes?scratchBytes:fullScratchBytes;
-        if(!GPU::Visibility::layout(existing,visibilityStorage))result=kIOReturnNoResources;
-        else scratchBytes=fullScratchBytes=visibilityStorage.total;
+    const auto scratchBase=scratchBytes;
+    if(result==kIOReturnSuccess) {
+        const auto status=Adreno::appendJobScratchBanks(scratchBase,uniformStages,privateRequest,visibilityQueries,scratch);
+        if(status!=GPU::Result::Success)result=status==GPU::Result::NoResources?kIOReturnNoResources:kIOReturnBadArgument;
+        scratchBytes=scratch.bytes;
     }
     if(result==kIOReturnSuccess && indexBytes) {
         indexBytes=GPU::Native::indexSnapshotAllocation(indexBytes);
@@ -2129,12 +2112,18 @@ IOReturn QcomGPU::submitNative(QcomGPUCommandQueue *queue, IOGPUDevice *device,
         trace.sample(GPU::Diagnostics::IndexAcquire,indexBegin,indexEnd);
     }
     if(result==kIOReturnSuccess && scratchBytes) {
-        if(!GPU::Native::admissionFits(fPrivateMemoryBytes,privateStorage.bytes,GPU::PrivateMemory::LiveLimit) ||
+        if(!GPU::Native::admissionFits(fPrivateMemoryBytes,scratch.privateMemory.bytes,GPU::PrivateMemory::LiveLimit) ||
             (framebuffer && !GPU::Native::admissionFits(fFramebufferSnapshotBytes,scratchBytes,GPU::Native::FramebufferSnapshotLimit)))result=kIOReturnNoResources;
         else if(!(job.scratch=acquireScratch(scratchBytes)))result=kIOReturnNoMemory;
         else {
-            job.privateBytes=privateStorage.bytes;fPrivateMemoryBytes+=job.privateBytes;
-            if(framebuffer){job.framebufferBytes=job.scratch->length;job.framebufferFullBytes=fullScratchBytes;fFramebufferSnapshotBytes+=job.framebufferBytes;}
+            job.privateBytes=scratch.privateMemory.bytes;fPrivateMemoryBytes+=job.privateBytes;
+            if(framebuffer) {
+                job.framebufferBytes=job.scratch->length;
+                // Both bases are page-aligned. Compare the same bank overhead
+                // on a full framebuffer snapshot without allocating it.
+                job.framebufferFullBytes=uint64_t(fullScratchBytes)+(scratchBytes-scratchBase);
+                fFramebufferSnapshotBytes+=job.framebufferBytes;
+            }
             if(!job.scratch->synchronize())result=kIOReturnIOError;
         }
     }
@@ -2169,15 +2158,15 @@ IOReturn QcomGPU::submitNative(QcomGPUCommandQueue *queue, IOGPUDevice *device,
     auto &pipeline=*new(const_cast<void *>(snapshot.encoding->getBytesNoCopy())) Adreno::PipelineEncoder(
         encoder,ibAddress,job.scratch?job.scratch->address:0,
         job.scratch?UInt32(job.scratch->length):GPU::PageBytes,fDirectShaderUploads);
-    if(result==kIOReturnSuccess && privateStorage.bytes)for(unsigned stage=0;stage<3;++stage) {
-        const auto &bank=privateStorage.stages[stage];
+    if(result==kIOReturnSuccess && scratch.privateMemory.bytes)for(unsigned stage=0;stage<3;++stage) {
+        const auto &bank=scratch.privateMemory.stages[stage];
         if(bank.bytes)pipeline.setPrivateMemory(stage,job.scratch->address+bank.offset,bank.bytes);
     }
-    if(result==kIOReturnSuccess && uniformStorage.bytes)for(unsigned stage=0;stage<3;++stage) {
-        const auto &bank=uniformStorage.stages[stage];
+    if(result==kIOReturnSuccess && scratch.uniform.bytes)for(unsigned stage=0;stage<3;++stage) {
+        const auto &bank=scratch.uniform.stages[stage];
         if(bank.bytes)pipeline.setUniformMemory(stage,job.scratch->address+bank.offset,bank.bytes);
     }
-    if(result==kIOReturnSuccess && visibilityQueries)pipeline.setVisibilityMemory(job.scratch->address+visibilityStorage.offset);
+    if(result==kIOReturnSuccess && visibilityQueries)pipeline.setVisibilityMemory(job.scratch->address+scratch.visibility.offset);
     bool uniformBuffers=false;
     for(auto *object:fNativeClientRegistry)if(auto *client=OSDynamicCast(QcomGPUDeviceUserClient,object))
         if(client->device()==device){uniformBuffers=client->uniformBuffers();break;}

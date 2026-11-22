@@ -98,6 +98,29 @@ inline bool framebufferStoragePlan(const GPU::Shader::Draw &d,const GPU::Shader:
     out.bytes=(out.inplace || out.readOnly) && compact?GPU::PageBytes:out.snapshots.bytes;
     return true;
 }
+struct JobScratchLayout {
+    GPU::UniformBuffers::JobLayout uniform;
+    GPU::PrivateMemory::JobLayout privateMemory;
+    GPU::Visibility::Layout visibility;
+    uint32_t bytes=0;
+};
+inline GPU::Result appendJobScratchBanks(uint32_t base,uint32_t uniformStages,
+    const GPU::PrivateMemory::Request &privateRequest,bool visibility,JobScratchLayout &out) {
+    out={};out.bytes=base;
+    // The base covers every draw's selected layout, including any real copy
+    // fallback in a mixed batch. The full-size comparison need not be mapped.
+    // If the optional UBO bank cannot fit, use direct loads or guarded SSBOs.
+    if(uniformStages && GPU::UniformBuffers::layout(out.bytes,uniformStages,out.uniform))out.bytes=out.uniform.total;
+    if(privateRequest.bytes()) {
+        if(!GPU::PrivateMemory::layout(out.bytes,privateRequest,out.privateMemory))return GPU::Result::Invalid;
+        out.bytes=out.privateMemory.total;
+    }
+    if(visibility) {
+        if(!GPU::Visibility::layout(out.bytes,out.visibility))return GPU::Result::NoResources;
+        out.bytes=out.visibility.total;
+    }
+    return GPU::Result::Success;
+}
 enum : unsigned {Framebuffer2DRegionCount=5};
 inline bool framebuffer2DRegions(uint64_t source,uint64_t destination,uint32_t bytes,Framebuffer2DRegion (&out)[Framebuffer2DRegionCount]) {
     for(auto &region:out)region={};
