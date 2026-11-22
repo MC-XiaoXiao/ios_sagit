@@ -3542,6 +3542,12 @@ static void reportUnsupportedMetalCall(id object,SEL selector) {
     return {MTLTextureSwizzle(GPU::Shader::swizzleChannel(_swizzle,0)),MTLTextureSwizzle(GPU::Shader::swizzleChannel(_swizzle,1)),
         MTLTextureSwizzle(GPU::Shader::swizzleChannel(_swizzle,2)),MTLTextureSwizzle(GPU::Shader::swizzleChannel(_swizzle,3))};
 }
+- (uint32_t)swizzleKey {
+    const auto channels=self.swizzle;
+    // Metal's SPI stores the four public channel codes as R/G/B/A bytes.
+    return uint32_t(channels.red) | uint32_t(channels.green)<<8 |
+        uint32_t(channels.blue)<<16 | uint32_t(channels.alpha)<<24;
+}
 - (BOOL)validRegion:(MTLRegion)r level:(NSUInteger)level slice:(NSUInteger)slice pitch:(NSUInteger)pitch {
     auto plane=[self nativeTextureAtLevel:level slice:slice];
     GPU::Shader::TextureCopyRegion copy;

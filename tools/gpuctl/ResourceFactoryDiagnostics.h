@@ -4,6 +4,7 @@
 @interface NSObject (QcomResourceFactoryDiagnostics)
 - (id<MTLBuffer>)newBufferWithIOSurface:(IOSurfaceRef)surface;
 - (IOSurfaceRef)iosurface;
+- (uint32_t)swizzleKey;
 - (id<MTLTexture>)newTextureWithBytesNoCopy:(void *)bytes length:(NSUInteger)length
     descriptor:(MTLTextureDescriptor *)descriptor deallocator:(void (^)(void *, NSUInteger))deallocator;
 - (id<MTLBuffer>)newBufferWithLength:(NSUInteger)length options:(MTLResourceOptions)options atOffset:(NSUInteger)offset;
@@ -121,11 +122,23 @@ static bool placementHeap(id<MTLDevice> device,MTLTextureDescriptor *descriptor)
     return buffer.heap==heap && buffer.heapOffset==256 && texture.heap==heap && texture.heapOffset==2048;
 }
 
+static bool textureSwizzleKey(id<MTLDevice> device,MTLTextureDescriptor *descriptor) {
+    MTLTextureDescriptor *swizzled=[descriptor copy];
+    swizzled.swizzle=MTLTextureSwizzleChannelsMake(MTLTextureSwizzleBlue,MTLTextureSwizzleZero,
+        MTLTextureSwizzleOne,MTLTextureSwizzleRed);
+    const auto check=[&](MTLTextureDescriptor *d,uint32_t expected) {
+        auto texture=[device newTextureWithDescriptor:d];
+        return texture && [(id)d swizzleKey]==expected && [(id)texture swizzleKey]==expected;
+    };
+    return check(descriptor,0x05040302u) && check(swizzled,0x02010004u);
+}
+
 static int run(id<MTLDevice> device) {
     auto descriptor=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:11 height:7 mipmapped:NO];
     descriptor.storageMode=MTLStorageModeShared;
     descriptor.usage=MTLTextureUsageShaderRead|MTLTextureUsagePixelFormatView;
     if([device minimumLinearTextureAlignmentForPixelFormat:descriptor.pixelFormat]!=64)return 1;
+    if(!textureSwizzleKey(device,descriptor)){fputs("Texture swizzle key mismatch\n",stderr);return 1;}
     if(!clientTexture(device,descriptor)){fputs("Client-backed texture import failed\n",stderr);return 1;}
     if(!surfaceBuffer(device,descriptor)){fputs("IOSurface buffer import failed\n",stderr);return 1;}
     if(!placementHeap(device,descriptor)){fputs("Placement heap compatibility failed\n",stderr);return 1;}
