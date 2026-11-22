@@ -7629,6 +7629,11 @@ bool snapshotICB(NSArray *resources,NSRange range,const uint32_t *indirect,std::
     }
     _lineHalfWidth=uint32_t(std::lround(width*2.0f));
 }
+- (void)setVertexAmplificationCount:(NSUInteger)count viewMappings:(const MTLVertexAmplificationViewMapping *)mappings {
+    checkEncoder(_ended);
+    if(count!=1 || (mappings && (mappings->viewportArrayIndexOffset || mappings->renderTargetArrayIndexOffset)))
+        [_buffer fail:failure(@"A540 uses one viewport and render attachment slice")];
+}
 - (void)setDepthStencilState:(id<MTLDepthStencilState>)state {
     checkEncoder(_ended);
     if (!state) { auto defaults=GPU::Shader::defaultDepthStencilState();
