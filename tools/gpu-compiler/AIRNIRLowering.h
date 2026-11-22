@@ -1579,6 +1579,7 @@ void Direct::interface(LLVMValueRef metadata) {
             AIRTextureBinding binding;
             binding.slot = textureSlots.physical(number(field(md, "air.location_index")));
             if (!airTextureMetadata(text(field(md, "air.arg_type_name")), binding) ||
+                (binding.shape==AIRTextureMultisampleShape && stage!=2) ||
                 (stage && (binding.unsignedInteger || (binding.access != 1 && binding.access != 4))))
                 fail("NIR frontend texture metadata");
             textures[a] = binding;
@@ -1979,7 +1980,7 @@ void Direct::call(LLVMValueRef i) {
         if (binding.shape != tc.shape)
             fail("NIR texture shape mismatch");
         bool read = tc.op == AIRTextureCall::Read, write = tc.op == AIRTextureCall::Write,
-             sampleOp = tc.op >= AIRTextureCall::Sample;
+             sampleOp = tc.filtering();
         auto texelMatches = [&](LLVMTypeRef type) {
             return lanes(type) == 4 &&
                    (tc.unsignedInteger ? integer(scalar(type), 32) : floating(type) && half(type) == tc.half);
@@ -2000,7 +2001,9 @@ void Direct::call(LLVMValueRef i) {
             auto info = imageInfo(binding), level = tc.lod == UINT32_MAX ? u(0) : arg(i, tc.lod);
             nir_def *result;
             auto array = !stage && (binding.shape & 1) ? imageInfo(binding, true) : nullptr;
-            if(tc.op==AIRTextureCall::Depth) {
+            if(tc.op==AIRTextureCall::Samples) {
+                result=nir_ishl(&b,u(1),nir_iand_imm(&b,nir_ushr_imm(&b,c(info,3),28),3));
+            } else if(tc.op==AIRTextureCall::Depth) {
                 auto v=stage?c(info,2):nir_iand_imm(&b,c(imageInfo(binding,true),0),65535);
                 auto levels=nir_iand_imm(&b,nir_ushr_imm(&b,c(info,3),8),255);
                 result=nir_bcsel(&b,nir_ult(&b,level,levels),nir_umax(&b,nir_ushr(&b,v,level),u(1)),u(0));
@@ -2072,6 +2075,24 @@ void Direct::call(LLVMValueRef i) {
                 set(i, tc.unsignedInteger ? value : nir_f2fN(&b, value, tc.half ? 16 : 32));
             }
         };
+        if(binding.shape==AIRTextureMultisampleShape) {
+            const auto coordinate=LLVMTypeOf(operand(tc.coord));
+            if(!read || stage!=2 || lanes(coordinate)!=2 || !integer(scalar(coordinate),32) ||
+                !isInt(tc.sampleIndex,32))fail("NIR multisample color read operands");
+            const auto info=imageInfo(binding),coord=arg(i,tc.coord),sample=arg(i,tc.sampleIndex);
+            const auto count=nir_ishl(&b,u(1),nir_iand_imm(&b,nir_ushr_imm(&b,c(info,3),28),3));
+            const auto valid=nir_iand(&b,nir_ult(&b,sample,count),
+                nir_iand(&b,nir_ult(&b,c(coord,0),c(info,0)),nir_ult(&b,c(coord,1),c(info,1))));
+            auto value=nir_local_variable_create(b.impl,glsl_vec4_type(),"msaa_fetch");
+            nir_push_if(&b,valid);
+            nir_store_var(&b,value,tex(nir_texop_txf_ms,128+binding.shape*8+binding.slot,coord,sample,
+                nullptr,nullptr,binding.shape),15);
+            nir_push_else(&b,nullptr);
+            nir_store_var(&b,value,swizzleImage(imageZero(nir_iand_imm(&b,c(info,3),255),false),
+                nir_iand_imm(&b,nir_ushr_imm(&b,c(info,3),16),4095),false),15);
+            nir_pop_if(&b,nullptr);
+            result(nir_load_var(&b,value));return;
+        }
         if (read || write) {
             auto coordinate = LLVMTypeOf(operand(tc.coord));
             if (lanes(coordinate)!=(buffer?1u:binding.shape==8?3u:2u) || !integer(scalar(coordinate),tc.indexBits) ||

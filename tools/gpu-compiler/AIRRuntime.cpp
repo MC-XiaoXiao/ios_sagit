@@ -552,7 +552,7 @@ class Lower {
             if(handle.kind!=Value::Texture || !imageBindings.count(handle.root))fail("texture operation requires a bound texture");
             const auto binding=imageBindings.at(handle.root);
             if(binding.shape!=t.shape)fail("texture intrinsic dimension disagrees with metadata");
-            bool read=t.op==AIRTextureCall::Read,write=t.op==AIRTextureCall::Write,sample=t.op>=AIRTextureCall::Sample;
+            bool read=t.op==AIRTextureCall::Read,write=t.op==AIRTextureCall::Write,sample=t.filtering();
             if((read || write || sample) && (binding.half!=t.half || binding.unsignedInteger!=t.unsignedInteger))fail("texture intrinsic precision disagrees with metadata");
             auto texelTypeMatches=[&](LLVMTypeRef valueType) {return lanes(valueType)==4 && (t.unsignedInteger?integer(scalar(valueType),32):(floating(valueType) && half(valueType)==t.half));};
             auto result=[&](const std::string &call) {
@@ -594,8 +594,9 @@ class Lower {
             if(!immediate(t.access,32,access))fail("texture access operand disagrees with metadata");
             if(read || write) {
                 auto coord=LLVMTypeOf(arg(t.coord));
-                const bool buffer=binding.shape==AIRTextureBufferShape;
+                const bool buffer=binding.shape==AIRTextureBufferShape,ms=binding.shape==AIRTextureMultisampleShape;
                 if(lanes(coord)!=(buffer?1u:2u) || !integer(scalar(coord),t.indexBits) ||
+                    (ms && (stage!=2 || !read || !isInt(t.sampleIndex,32))) ||
                     (t.lod!=UINT32_MAX && !isInt(t.lod,t.indexBits)) ||
                     (write?(stage || !(binding.access&2)):(binding.access!=4 && !(binding.access&1))))fail("unsupported texture coordinates/access/stage");
                 if(t.currentRead && get(arg(1)).kind!=Value::ReadSampler)fail("read requires air.get_read_sampler");
@@ -606,7 +607,8 @@ class Lower {
                 call+="uvec2("+airIntegerMask(expr(arg(t.coord)),t.indexBits,buffer?1:2)+(buffer?",0u":"")+"),";
                 if(t.face!=UINT32_MAX)call+=airIntegerMask(expr(arg(t.face)),t.indexBits,1)+",";
                 if(t.layer!=UINT32_MAX)call+=airIntegerMask(expr(arg(t.layer)),t.indexBits,1)+",";
-                call+=(t.lod==UINT32_MAX?"0u":airIntegerMask(expr(arg(t.lod)),t.indexBits,1))+")";
+                const auto last=ms?t.sampleIndex:t.lod;
+                call+=(last==UINT32_MAX?"0u":airIntegerMask(expr(arg(last)),t.indexBits,1))+")";
                 if(write)body+=call+";\n";else result(call);return;
             }
             bool gradient=t.op==AIRTextureCall::Gradient,cube=binding.shape&2;
@@ -1067,7 +1069,9 @@ public:
                 auto slot=number(field(md,"air.location_index"));auto kind=has(md,"air.visible_function_table")?std::string("uint"):text(field(md,"air.arg_type_name"));
                 if(stage)slot=textureSlots.physical(unsigned(slot));
                 AIRTextureBinding binding;binding.slot=unsigned(slot);
-                if(slot>=QGPU_STAGE_TEXTURE_COUNT || !airTextureMetadata(kind,binding) || (stage && (binding.unsignedInteger || (binding.access!=4 && binding.access!=1))) ||
+                if(slot>=QGPU_STAGE_TEXTURE_COUNT || !airTextureMetadata(kind,binding) ||
+                    (binding.shape==AIRTextureMultisampleShape && stage!=2) ||
+                    (stage && (binding.unsignedInteger || (binding.access!=4 && binding.access!=1))) ||
                     LLVMGetTypeKind(t)!=LLVMPointerTypeKind || LLVMGetPointerAddressSpace(t)!=1)fail("unsupported texture metadata");
                 for(const auto &bound:imageBindings)if(bound.second.slot==slot)fail("duplicate texture slot");
                 if(binding.shape==8)fail("3D textures require the NIR frontend");

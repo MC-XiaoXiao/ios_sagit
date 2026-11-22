@@ -192,7 +192,7 @@ inline std::string sampleImplicit(const std::string &uniform,unsigned sampler,co
     (void)array;
     return "_q_sample_implicit_flags("+uniform+","+std::to_string(Shader::samplerMirrorFlags(*literal))+"u,"+raw+","+bias+")";
 }
-constexpr unsigned AIRTextureBufferShape=16;
+constexpr unsigned AIRTextureMultisampleShape=4, AIRTextureBufferShape=16;
 struct AIRTextureBinding { unsigned slot=0,access=0,shape=0;bool half=false,unsignedInteger=false; };
 inline uint32_t airImageUintFlags(const AIRTextureBinding &binding) {
     if(!binding.unsignedInteger)return 0;
@@ -203,6 +203,9 @@ inline bool airTextureMetadata(std::string name,AIRTextureBinding &out) {
     // AIR's type spelling is semantic metadata, never a GPU address/handle.
     for(size_t i=0;i<name.size();) {
         if(name[i]==' ' || name[i]=='\t')name.erase(i,1);else ++i;
+    }
+    if(name=="texture2d_ms<float>" || name=="texture2d_ms<float,read>" || name=="texture2d_ms<float,access::read>") {
+        out.shape=AIRTextureMultisampleShape;out.access=1;return true;
     }
     constexpr auto stem="texture_buffer<uint";
     if(name=="texture_buffer<uint>") {
@@ -232,11 +235,12 @@ inline bool airTextureMetadata(std::string name,AIRTextureBinding &out) {
 // Current reads add get_read_sampler and a planar offset; legacy reads omit
 // both. Every position is validated by each LLVM API adapter before lowering.
 struct AIRTextureCall {
-    enum Operation { Read,Write,Width,Height,MipLevels,ArraySize,Depth,Sample,Gradient } op=Read;
+    enum Operation { Read,Write,Width,Height,MipLevels,ArraySize,Depth,Sample,Gradient,Samples } op=Read;
     unsigned shape=0,coord=UINT32_MAX,face=UINT32_MAX,layer=UINT32_MAX,value=UINT32_MAX,
         lod=UINT32_MAX,access=UINT32_MAX,offset=UINT32_MAX,offsetFlag=UINT32_MAX,
-        levelFlag=UINT32_MAX,minLod=UINT32_MAX,dx=UINT32_MAX,dy=UINT32_MAX,indexBits=32;
+        levelFlag=UINT32_MAX,minLod=UINT32_MAX,dx=UINT32_MAX,dy=UINT32_MAX,sampleIndex=UINT32_MAX,indexBits=32;
     bool currentRead=false,half=false,unsignedInteger=false;
+    bool filtering() const {return op==Sample || op==Gradient;}
     bool validOffsetWidth(unsigned bits) const {
         if(!currentRead || indexBits==32)return bits==32;
         // Existing 2D float/half AIR also accepts a wide zero offset.
@@ -244,6 +248,13 @@ struct AIRTextureCall {
     }
 };
 inline bool airTextureOperation(const std::string &name,AIRTextureCall &out) {
+    // AppleMetalGLRenderer's point and linear resolve entries read each
+    // stored sample explicitly. The sample index is not a mip level.
+    if(name=="air.read_texture_2d_ms.v4f32" || name=="air.get_num_samples_texture_2d_ms") {
+        out.shape=AIRTextureMultisampleShape;
+        out.op=name=="air.read_texture_2d_ms.v4f32"?AIRTextureCall::Read:AIRTextureCall::Samples;
+        return true;
+    }
     if(name=="air.get_width_texture_buffer_1d") {
         out.op=AIRTextureCall::Width;out.shape=AIRTextureBufferShape;return true;
     }
@@ -277,6 +288,10 @@ inline bool airTextureOperation(const std::string &name,AIRTextureCall &out) {
     return false;
 }
 inline bool airTextureLayout(AIRTextureCall &out,unsigned count) {
+    if(out.shape==AIRTextureMultisampleShape) {
+        if(out.op==AIRTextureCall::Samples)return count==1;
+        out.coord=1;out.sampleIndex=2;out.access=3;return count==4;
+    }
     if(out.shape==AIRTextureBufferShape) {
         if(out.op==AIRTextureCall::Width)return count==1;
         out.coord=1;
@@ -565,6 +580,7 @@ inline std::string airTextureFunction(const AIRTextureBinding &binding,unsigned 
 inline std::string airTextureQuery(const AIRTextureBinding &binding,unsigned stage,AIRTextureCall::Operation op,const std::string &lod) {
     auto s=std::to_string(binding.slot)+"u";bool array=binding.shape&1,cube=binding.shape&2;
     auto p=stage?graphicsTexturePrefix(binding.shape,stage):cube?cubeImagePrefix(array):"_q";
+    if(op==AIRTextureCall::Samples)return "(1u<<(("+p+"_info["+s+"].w>>28u)&3u))";
     if(op==AIRTextureCall::Width || op==AIRTextureCall::Height)
         return p+(stage?"_size(":array?"_array_image_size(":"_image_size(")+s+","+lod+")."+(op==AIRTextureCall::Width?"x":"y");
     if(op==AIRTextureCall::MipLevels) {
