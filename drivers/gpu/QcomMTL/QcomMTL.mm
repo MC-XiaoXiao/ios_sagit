@@ -2338,6 +2338,13 @@ QCOM_FALSE_QUERY(supportsPrimitiveMotionBlur)
     if (!mapping) return nil;
     return loadLibrary(self, [NSData dataWithBytes:bytes length:length], error);
 }
+- (id<MTLLibrary>)newLibraryWithFile:(NSString *)path error:(NSError **)error {
+    if (!path.length) {
+        if (error) *error = shaderFailure(@"A Metal library file path is required", MTLLibraryErrorFileNotFound);
+        return nil;
+    }
+    return [self newLibraryWithURL:[NSURL fileURLWithPath:path] error:error];
+}
 - (id<MTLLibrary>)newLibraryWithURL:(NSURL *)url error:(NSError **)error {
     NSNumber *size = nil;
     NSError *readError = nil;
