@@ -30,6 +30,10 @@
 - (uint32_t)getFragmentShaderTelemetryID;
 @end
 
+@protocol QcomIOS13Visibility
+- (BOOL)qcomVisibilityQueriesEnabled;
+@end
+
 @protocol QcomIOS13Blit <MTLBlitCommandEncoder>
 - (void)copyFromTexture:(id<MTLTexture>)source sourceSlice:(NSUInteger)sourceSlice sourceLevel:(NSUInteger)sourceLevel
     sourceOrigin:(MTLOrigin)sourceOrigin sourceSize:(MTLSize)size toTexture:(id<MTLTexture>)destination
@@ -248,6 +252,9 @@ static int metalIOS13EncoderTest(id<MTLDevice> device) {
     prime.stencilAttachment.loadAction=MTLLoadActionClear;prime.stencilAttachment.clearStencil=83;
     prime.stencilAttachment.storeAction=MTLStoreActionStore;
     auto initialize=[draw renderCommandEncoderWithDescriptor:prime];if(!initialize)return 1;[initialize endEncoding];
+    auto visibility=[device newBufferWithLength:64 options:MTLResourceStorageModeShared];
+    if(!visibility.contents)return 1;
+    memset(visibility.contents,0xb7,visibility.length);
     for(unsigned phase=0;phase<3;++phase) {
         auto pass=[MTLRenderPassDescriptor renderPassDescriptor];
         pass.colorAttachments[0].texture=color;pass.colorAttachments[0].loadAction=MTLLoadActionClear;
@@ -255,7 +262,9 @@ static int metalIOS13EncoderTest(id<MTLDevice> device) {
         pass.depthAttachment.loadAction=pass.stencilAttachment.loadAction=MTLLoadActionClear;
         pass.depthAttachment.clearDepth=1;pass.stencilAttachment.clearStencil=37;
         pass.depthAttachment.storeAction=pass.stencilAttachment.storeAction=MTLStoreActionUnknown;
+        pass.visibilityResultBuffer=visibility;
         auto encoder=[draw renderCommandEncoderWithDescriptor:pass];if(!encoder)return 1;
+        [encoder setVisibilityResultMode:MTLVisibilityResultModeDisabled offset:16];
         [encoder setRenderPipelineState:pipeline];[encoder setDepthStencilState:state];
         [encoder useHeap:heap stages:MTLRenderStageVertex];
         [encoder useResource:vertices usage:MTLResourceUsageRead stages:MTLRenderStageVertex];
@@ -290,6 +299,26 @@ static int metalIOS13EncoderTest(id<MTLDevice> device) {
         static_cast<const uint8_t *>(readStencil.contents)[center]!=83 || pixel[0]!=64 || pixel[1]!=128 || pixel[2]!=191 || pixel[3]!=255) {
         fprintf(stderr,"Late store/depth bias/plane copy GPU mismatch: depth=%g/%g/%g stencil=%u rgba=%u,%u,%u,%u\n",
             firstDepth,biased,lastDepth,static_cast<const uint8_t *>(readStencil.contents)[center],pixel[0],pixel[1],pixel[2],pixel[3]);return 1;
+    }
+    if(![(id<QcomIOS13Visibility>)device qcomVisibilityQueriesEnabled]) {
+        for(const auto mode:{MTLVisibilityResultModeBoolean,MTLVisibilityResultModeCounting}) {
+            auto rejected=[queue commandBuffer];
+            auto pass=[MTLRenderPassDescriptor renderPassDescriptor];
+            pass.visibilityResultBuffer=visibility;
+            pass.colorAttachments[0].texture=color;
+            pass.colorAttachments[0].storeAction=MTLStoreActionStore;
+            auto encoder=[rejected renderCommandEncoderWithDescriptor:pass];
+            if(!encoder)return 1;
+            [encoder setVisibilityResultMode:mode offset:16];
+            [encoder endEncoding];
+            [rejected commit];[rejected waitUntilCompleted];
+            if(rejected.status!=MTLCommandBufferStatusError ||
+                ![rejected.error.localizedDescription containsString:@"Active visibility queries are unsupported"])return 1;
+        }
+    }
+    const auto *visibilityBytes=static_cast<const uint8_t *>(visibility.contents);
+    for(NSUInteger i=0;i<visibility.length;++i)if(visibilityBytes[i]!=0xb7) {
+        fprintf(stderr,"Disabled visibility wrote byte %lu\n",(unsigned long)i);return 1;
     }
     puts("iOS 13 Metal encoders: queue finish, native fence, resource lifetime, late stores, depth bias, planar copy, identity vertex amplification, sparse capability ABI and concurrent fallback passed");
     return 0;

@@ -7577,7 +7577,8 @@ bool snapshotICB(NSArray *resources,NSRange range,const uint32_t *indirect,std::
     if(!d || d.rasterizationRateMap || d.renderTargetArrayLength>1)return reject(@"descriptor");
     if(d.visibilityResultBuffer) {
         auto *result=[d.visibilityResultBuffer isKindOfClass:[QcomMTLBuffer class]]?(QcomMTLBuffer *)d.visibilityResultBuffer:nil;
-        if(!buffer->_queue->_owner->_visibilityQueries || !result || result.device!=self.device || result.length<GPU::Visibility::ResultBytes)
+        if(!result || [result isKindOfClass:[QcomMTLIndirectCommandBuffer class]] || result.device!=self.device ||
+            !result->_resource.id || result.length<GPU::Visibility::ResultBytes)
             return reject(@"visibility-result-buffer");
         _visibility.set(result,buffer.retainedReferences);
     }
@@ -7911,6 +7912,9 @@ bool snapshotICB(NSArray *resources,NSRange range,const uint32_t *indirect,std::
     checkEncoder(_ended);
     if(mode>MTLVisibilityResultModeCounting) {[_buffer fail:failure(@"Invalid visibility mode")];return;}
     if(mode==MTLVisibilityResultModeDisabled){_visibilityMode=mode;return;}
+    if(!_buffer->_queue->_owner->_visibilityQueries) {
+        [_buffer fail:failure(@"Active visibility queries are unsupported on this A540 configuration")];return;
+    }
     auto *result=_visibility.get();
     if(!result || (offset&7) || !validRange(result.length,offset,GPU::Visibility::ResultBytes) ||
         result->_nativeOffset+offset>UINT32_MAX-GPU::Visibility::ResultBytes || !_visibilityOffsets.insert(offset).second) {
