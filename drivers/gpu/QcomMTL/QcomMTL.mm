@@ -434,6 +434,9 @@ public:
 - (id<MTLTexture>)textureWithDescriptor:(MTLTextureDescriptor *)descriptor offset:(NSUInteger)offset placement:(BOOL)placement;
 @end
 
+typedef NSError * (^QcomMTLICBAction)(NSArray *resources,const uint32_t *range,
+    QcomMTLCommandBuffer *__autoreleasing *recording);
+
 @interface QcomMTLOperation : NSObject {
 @public
     NSUInteger _nativeRow,_nativeByte;
@@ -456,6 +459,7 @@ public:
 @property (nonatomic) BOOL discardedClear; // CPU resource validation/lifetime only
 @property (nonatomic) BOOL residencyOnly;
 @property (nonatomic) BOOL indirectDraw;
+@property (nonatomic,copy) QcomMTLICBAction icbAction;
 @property (nonatomic, copy) NSData *renderPass;
 @property (nonatomic) NSUInteger renderPassDraws;
 @property (nonatomic, copy) NSData *shaderPayload;
@@ -724,6 +728,8 @@ public:
 - (kern_return_t)waitLocalEvent:(QcomMTLOperation *)operation paused:(BOOL *)paused;
 - (NSArray *)copyResourcesAndResolveFences;
 - (void)recordBarrierWithResources:(NSArray *)resources;
+- (void)recordICBAction:(QcomMTLICBAction)action resources:(NSArray *)resources
+    argumentBuffer:(QcomMTLBuffer *)argument offset:(NSUInteger)offset;
 - (void)declareResources:(NSArray *)resources;
 - (void)markScheduled;
 - (void)markNativeAdmitted;
@@ -875,6 +881,7 @@ static bool visibleTableMatches(QcomMTLBuffer *,QcomMTLFunction *);
 @interface QcomMTLComputePipeline : QcomMTLObject <MTLComputePipelineState> {
 @public QcomMTLFunction *_function; NSUInteger _maxThreads; BOOL _threadgroupMultiple;
     uint64_t _traceIdentity;
+    BOOL _supportsICB;
 }
 @property (atomic, strong) NSString *label;
 @property (atomic) NSUInteger resourceIndex;
@@ -937,6 +944,7 @@ static bool visibleTableMatches(QcomMTLBuffer *,QcomMTLFunction *);
 @property (atomic, copy) NSString *label;
 - (NSArray *)copyLiveBindings;
 - (instancetype)initWithBuffer:(QcomMTLCommandBuffer *)buffer;
+- (QcomMTLComputeEncoder *)snapshotIndirectEncoderInheritingBuffers:(BOOL)buffers pipeline:(BOOL)pipeline;
 - (void)encodeDispatch:(MTLSize)groups local:(MTLSize)local grid:(MTLSize)grid;
 @end
 
@@ -975,6 +983,7 @@ static bool visibleTableMatches(QcomMTLBuffer *,QcomMTLFunction *);
 }
 @property (atomic, copy) NSString *label;
 - (NSArray *)copyLiveBindings;
+- (QcomMTLRenderEncoder *)snapshotIndirectEncoderInheritingBuffers:(BOOL)buffers pipeline:(BOOL)pipeline;
 - (instancetype)initWithBuffer:(QcomMTLCommandBuffer *)buffer descriptor:(MTLRenderPassDescriptor *)descriptor rejection:(NSString *__autoreleasing *)rejection;
 - (instancetype)initWithParallelPass:(QcomMTLRenderEncoder *)pass;
 - (QcomMTLRenderEncoder *)newParallelChild;
@@ -996,6 +1005,8 @@ static bool visibleTableMatches(QcomMTLBuffer *,QcomMTLFunction *);
 @property (atomic, copy) NSString *label;
 - (instancetype)initWithPass:(QcomMTLRenderEncoder *)pass;
 @end
+
+#include "MetalIndirectCommands.h"
 
 namespace {
 static BOOL recordPlaneTransfer(QcomMTLCommandBuffer *buffer,const GPU::Plane::CopyPlan &plan,
@@ -2064,6 +2075,10 @@ QCOM_FALSE_QUERY(supportsPrimitiveMotionBlur)
     return buffer;
 }
 - (id<MTLCommandQueue>)newCommandQueue { return [self newCommandQueueWithMaxCommandBufferCount:16]; }
+- (id<MTLIndirectCommandBuffer>)newIndirectCommandBufferWithDescriptor:(MTLIndirectCommandBufferDescriptor *)descriptor
+    maxCommandCount:(NSUInteger)count options:(MTLResourceOptions)options {
+    return [[QcomMTLIndirectCommandBuffer alloc] initWithDevice:self descriptor:descriptor count:count options:options];
+}
 - (id<MTLCommandQueue>)newCommandQueueWithMaxCommandBufferCount:(NSUInteger)count {
     if (!count || count > 256) return nil;
     return [[QcomMTLCommandQueue alloc] initWithDevice:self capacity:count];
@@ -2325,7 +2340,6 @@ QCOM_FALSE_QUERY(supportsPrimitiveMotionBlur)
     // actual state using Apple's implementation, not its object presence.
     auto stageInput=descriptor.stageInputDescriptor;
     if((stageInput && ![stageInput isEqual:[MTLStageInputOutputDescriptor stageInputOutputDescriptor]]) ||
-        descriptor.supportIndirectCommandBuffers ||
         descriptor.preloadedLibraries.count || descriptor.maxCallStackDepth>64 ||
         descriptor.shaderValidation==MTLShaderValidationEnabled || descriptor.maxTotalThreadsPerThreadgroup>GPU::Shader::MaxComputeThreads) {
         if(error)*error=shaderFailure(@"Unsupported A540 compute pipeline descriptor features",MTLLibraryErrorUnsupported);return nil;
@@ -2338,6 +2352,7 @@ QCOM_FALSE_QUERY(supportsPrimitiveMotionBlur)
     QcomMTLComputePipeline *pipeline=[[QcomMTLComputePipeline alloc] initWithFunction:native];
     if(!pipeline) {if(error)*error=shaderFailure(@"Could not allocate a compute pipeline",MTLLibraryErrorInternal);return nil;}
     pipeline->_maxThreads=MIN(limit,native->_maxThreads);pipeline->_threadgroupMultiple=descriptor.threadGroupSizeIsMultipleOfThreadExecutionWidth;
+    pipeline->_supportsICB=descriptor.supportIndirectCommandBuffers;
     pipeline.label=descriptor.label;
     if(!pipelineArchiveLookup(descriptor.binaryArchives,self,pipeline,options,error))return nil;return pipeline;
 }
@@ -4011,7 +4026,7 @@ static bool visibleTableMatches(QcomMTLBuffer *buffer,QcomMTLFunction *function)
     return @{@"per_fiber":@(plan.perFiber),@"per_sp":@(plan.perSP),@"backing_bytes":@(plan.bytes),
         @"sp_cores":@(GPU::PrivateMemory::SPCores),@"fibers_per_sp":@(GPU::PrivateMemory::FibersPerSP)};
 }
-- (BOOL)supportIndirectCommandBuffers { return NO; }
+- (BOOL)supportIndirectCommandBuffers {return _supportsICB;}
 - (MTLShaderValidation)shaderValidation { return MTLShaderValidationDisabled; }
 - (MTLResourceID)gpuResourceID { return {_function->_program->id}; }
 - (uint64_t)uniqueIdentifier {return metalTraceObjectID(_traceIdentity);}
@@ -4032,7 +4047,8 @@ static bool visibleTableMatches(QcomMTLBuffer *buffer,QcomMTLFunction *function)
     MTLLinkedFunctions *linked=[MTLLinkedFunctions new];linked.functions=[(_function->_linkedTargets?:@[]) arrayByAddingObjectsFromArray:functions?:@[]];
     auto function=linkedAIRFunction((QcomMTLDevice *)self.device,_function,linked,error);
     auto pipeline=function?[[QcomMTLComputePipeline alloc] initWithFunction:function]:nil;
-    if(pipeline){pipeline->_maxThreads=_maxThreads;pipeline->_threadgroupMultiple=_threadgroupMultiple;}return pipeline;
+    if(pipeline){pipeline->_maxThreads=_maxThreads;pipeline->_threadgroupMultiple=_threadgroupMultiple;pipeline->_supportsICB=_supportsICB;}
+    return pipeline;
 }
 @end
 
@@ -4079,8 +4095,7 @@ static bool visibleTableMatches(QcomMTLBuffer *buffer,QcomMTLFunction *function)
         (d.rasterSampleCount!=1 && d.rasterSampleCount!=2 && d.rasterSampleCount!=4) || !d.rasterizationEnabled || d.alphaToOneEnabled ||
         (d.depthAttachmentPixelFormat!=MTLPixelFormatInvalid && !depthFormat(d.depthAttachmentPixelFormat)) ||
         (d.stencilAttachmentPixelFormat!=MTLPixelFormatInvalid && !stencilFormat(d.stencilAttachmentPixelFormat)) ||
-        d.tessellationPartitionMode != MTLTessellationPartitionModePow2 ||
-        d.supportIndirectCommandBuffers) return nil;
+        d.tessellationPartitionMode != MTLTessellationPartitionModePow2) return nil;
     if(d.maxVertexAmplificationCount>1 ||
         (d.inputPrimitiveTopology!=MTLPrimitiveTopologyClassUnspecified && d.inputPrimitiveTopology!=MTLPrimitiveTopologyClassTriangle) ||
         d.vertexPreloadedLibraries.count || d.fragmentPreloadedLibraries.count ||
@@ -4215,7 +4230,7 @@ static bool visibleTableMatches(QcomMTLBuffer *buffer,QcomMTLFunction *function)
     }
     if(!pipeline && error)*error=shaderFailure(@"Could not link additional visible functions");return pipeline;
 }
-- (BOOL)supportIndirectCommandBuffers { return NO; }
+- (BOOL)supportIndirectCommandBuffers {return _descriptor.supportIndirectCommandBuffers;}
 - (MTLResourceID)gpuResourceID { return {_tile?_tile->_program->id:(uint64_t(_vertex->_program->id)<<32)|_fragment->_program->id}; }
 - (uint64_t)uniqueIdentifier {return metalTraceObjectID(_traceIdentity);}
 - (uint32_t)getVertexShaderTelemetryID {return _vertex?_vertex->_program->id:0;}
@@ -5133,6 +5148,23 @@ static bool makeBlitDispatch(const GPU::Blit::ComputePlan &plan,GPU::Shader::Dis
     }
     auto operation=[QcomMTLOperation new];operation.barrier=YES;operation.resources=resources;[self record:operation];
 }
+- (void)recordICBAction:(QcomMTLICBAction)action resources:(NSArray *)resources
+    argumentBuffer:(QcomMTLBuffer *)argument offset:(NSUInteger)offset {
+    auto operation=[QcomMTLOperation new];operation.icbAction=action;operation.resources=resources;
+    if(argument) {
+        constexpr NSUInteger bytes=sizeof(MTLIndirectCommandBufferExecutionRange);
+        if(argument.device!=self.device || (offset&3) || !validRange(argument.length,offset,bytes) ||
+            argument->_nativeOffset+offset>UINT32_MAX-bytes) {
+            [self fail:failure(@"Invalid indirect command execution range buffer",MTLCommandBufferErrorInvalidResource)];return;
+        }
+        auto scratch=[self indirectDrawScratch];
+        if(!scratch){[self fail:failure(@"Indirect command range staging failed",MTLCommandBufferErrorOutOfMemory)];return;}
+        operation.source=argument;operation.sourceOffset=argument->_nativeOffset+offset;
+        operation.destination=scratch;operation.destinationOffset=scratch->_nativeOffset;
+        operation.bytes=bytes;operation.rows=1;operation.sourceStride=operation.destinationStride=bytes;
+    }
+    [self record:operation];
+}
 - (void)declareResources:(NSArray *)resources {
     if(!resources.count)return;
     auto operation=[QcomMTLOperation new];operation.residencyOnly=YES;operation.resources=resources;
@@ -5536,6 +5568,44 @@ static bool makeBlitDispatch(const GPU::Blit::ComputePlan &plan,GPU::Shader::Dis
                     _queue->_executing=nil;publishCPU();[_queue->_owner->_transportLock unlock];
                     @try {status=[_queue executeEvent:operation];}
                     @finally {[_queue->_owner->_transportLock lock];_queue->_executing=self;publishCPU();}
+                } else if(operation.icbAction) {
+                    // ICB tables are CPU records. The point at which the
+                    // table is read or changed is still command-stream ordered.
+                    if(operation.source && !operation->_indirectDrawToken) {
+                        status=[_queue execute:operation];
+                        if(!status)operation->_indirectDrawToken=_queue->_completions.issued();
+                    } else if(!self.nativeAdmitted) {
+                        GPU::Command marker{GPU::Barrier,0,0,0,0,0};
+                        status=[_queue submitCommands:&marker count:1];
+                    }
+                    if(!status) {
+                        status=[_queue waitNative:operation->_indirectDrawToken?:_queue->_completions.issued() buffer:self allQueues:NO];
+                        if(status==kIOReturnNotReady && !_queue->_completionError){paused=YES;status=0;break;}
+                    }
+                    if(!status) {
+                        NSArray *resources=operation->_borrowed?live:operation.resources;
+                        uint32_t indirectRange[2]{};
+                        if(operation.source)memcpy(indirectRange,operation.destination.contents,sizeof(indirectRange));
+                        // Inline snapshots and texture-feedback staging may
+                        // allocate native objects while replaying a record.
+                        // Keep the serial execution lock but release transport.
+                        QcomMTLCommandBuffer *recording=nil;
+                        NSError *error=nil;
+                        _queue->_executing=nil;publishCPU();[_queue->_owner->_transportLock unlock];
+                        @try {error=operation.icbAction(resources,operation.source?indirectRange:nullptr,&recording);}
+                        @finally {[_queue->_owner->_transportLock lock];_queue->_executing=self;publishCPU();}
+                        error=error?:recording.error;
+                        [_condition lock];
+                        if(error) {
+                            if(!_error)_error=error;
+                            status=kIOReturnBadArgument;
+                        } else if(recording) {
+                            [_ownedResources addObjectsFromArray:recording->_ownedResources];
+                            const NSRange inserted=NSMakeRange(_nextOperation+1,recording->_operations.count);
+                            [_operations insertObjects:recording->_operations atIndexes:[NSIndexSet indexSetWithIndexesInRange:inserted]];
+                        }
+                        [_condition unlock];
+                    }
                 } else if(operation.indirectDraw) {
                     // Preserve the copy cursor and token across admission
                     // deferral. No later operation can overwrite this
@@ -5602,7 +5672,7 @@ static bool makeBlitDispatch(const GPU::Blit::ComputePlan &plan,GPU::Shader::Dis
                     const bool mixed=_queue->_owner->_mixedBatchShaders && batchableShader(operation);
                     for(NSUInteger next=_nextOperation+1;planned && (mixed || operation.shaderOpcode==GPU::ShaderDraw) && _queue->_owner->_batchShaders && next<_operations.count && batch.count<_queue->_owner->_batchCommandLimit;++next) {
                         auto candidate=_operations[next];
-                        if(candidate.discardedClear || candidate.residencyOnly || candidate.indirectDraw || candidate.renderPass || candidate.event || candidate.fence ||
+                        if(candidate.discardedClear || candidate.residencyOnly || candidate.indirectDraw || candidate.icbAction || candidate.renderPass || candidate.event || candidate.fence ||
                             candidate.barrier || candidate.responsibleTaskIDs) {timing.record.detail+=uint64_t(1)<<32;break;}
                         if(mixed?!batchableShader(candidate):candidate.shaderOpcode!=operation.shaderOpcode) {timing.record.detail+=uint64_t(1)<<32;break;}
                         BOOL nextValid=NO;NSArray *nextLive=[candidate copyLiveResourcesWithValidity:&nextValid];
@@ -5930,6 +6000,22 @@ void useHeaps(QcomMTLCommandBuffer *buffer,const id<MTLHeap> heaps[],NSUInteger 
 bool resolvesStoreAction(MTLStoreAction action) {
     return action==MTLStoreActionMultisampleResolve || action==MTLStoreActionStoreAndMultisampleResolve;
 }
+QcomMTLIndirectCommandBuffer *nativeICB(id<MTLIndirectCommandBuffer> value,id<MTLDevice> device) {
+    return [value isKindOfClass:[QcomMTLIndirectCommandBuffer class]] && value.device==device?
+        (QcomMTLIndirectCommandBuffer *)value:nil;
+}
+QcomMTLBuffer *nativeICBRangeBuffer(id<MTLBuffer> value) {
+    return [value isKindOfClass:[QcomMTLBuffer class]] && ![value isKindOfClass:[QcomMTLIndirectCommandBuffer class]]?
+        (QcomMTLBuffer *)value:nil;
+}
+NSError *icbError(NSString *description) {return failure(description,MTLCommandBufferErrorInvalidResource);}
+bool snapshotICB(NSArray *resources,NSRange range,const uint32_t *indirect,std::vector<MetalICB::Command> &commands) {
+    auto buffer=(QcomMTLIndirectCommandBuffer *)resources.firstObject;
+    if(indirect)range=NSMakeRange(indirect[0],indirect[1]);
+    if(!buffer || ![buffer nativeNonVolatile] || !validRange(buffer.size,range.location,range.length))return false;
+    [buffer snapshotCommands:range into:&commands];
+    return true;
+}
 }
 
 @implementation QcomMTLResourceStateEncoder
@@ -5985,6 +6071,68 @@ bool resolvesStoreAction(MTLStoreAction action) {
 }
 - (id<MTLDevice>)device { return _buffer.device; }
 - (MTLDispatchType)dispatchType { return MTLDispatchTypeSerial; }
+- (QcomMTLComputeEncoder *)snapshotIndirectEncoderInheritingBuffers:(BOOL)buffers pipeline:(BOOL)pipeline {
+    auto recording=[[QcomMTLCommandBuffer alloc] initParallelRecordingFor:_buffer];
+    if(!recording)return nil;
+    auto child=[[QcomMTLComputeEncoder alloc] initWithBuffer:recording];
+    if(!child)return nil;
+    if(pipeline)child->_pipeline=_pipeline;
+    if(buffers)for(unsigned i=0;i<QGPU_METAL_BUFFER_BINDING_COUNT;++i) {
+        child->_buffers[i]=_buffers[i];child->_offsets[i]=_offsets[i];
+    }
+    for(unsigned i=0;i<QGPU_COMPUTE_IMAGE_COUNT;++i) {
+        child->_textures[i]=_textures[i];child->_samplers[i]=_samplers[i];child->_samplerStates[i]=_samplerStates[i];
+    }
+    memcpy(child->_threadgroupLengths,_threadgroupLengths,sizeof(_threadgroupLengths));
+    return child;
+}
+- (void)recordIndirectCommands:(id<MTLIndirectCommandBuffer>)value range:(NSRange)range
+    argumentBuffer:(QcomMTLBuffer *)arguments offset:(NSUInteger)offset {
+    checkEncoder(_ended);
+    auto icb=nativeICB(value,self.device);
+    if(!icb || !(icb->_icbDescriptor.commandTypes&MetalICB::Compute) || _tileDimensions ||
+        !validRange(icb.size,range.location,range.length)) {
+        [_buffer fail:icbError(@"Invalid indirect compute command buffer or range")];return;
+    }
+    if(!arguments && !range.length)return;
+    const BOOL inheritPipeline=icb->_icbDescriptor.inheritPipelineState,inheritBuffers=icb->_icbDescriptor.inheritBuffers;
+    auto child=[self snapshotIndirectEncoderInheritingBuffers:inheritBuffers pipeline:inheritPipeline];
+    if(!child){[_buffer fail:failure(@"Indirect compute encoder allocation failed",MTLCommandBufferErrorOutOfMemory)];return;}
+    [_buffer recordICBAction:^NSError *(NSArray *resources,const uint32_t *words,QcomMTLCommandBuffer **recording) {
+        std::vector<MetalICB::Command> commands;
+        if(!snapshotICB(resources,range,words,commands))return icbError(@"Invalid indirect compute execution range");
+        uint32_t baseLengths[GPU::Shader::MaxBindings];memcpy(baseLengths,child->_threadgroupLengths,sizeof(baseLengths));
+        for(const auto &command:commands) {
+            id<MTLComputePipelineState> pipeline=inheritPipeline?child->_pipeline.get():command.pipeline.get();
+            if(!pipeline || !pipeline.supportIndirectCommandBuffers)return icbError(@"Missing indirect compute pipeline");
+            if(!inheritPipeline)[child setComputePipelineState:pipeline];
+            if(!inheritBuffers) {
+                for(auto &binding:child->_buffers)binding.set(nil,false);
+                for(const auto &entry:command.buffers[0]) {
+                    auto buffer=entry.second.buffer.get();
+                    if(!buffer)return icbError(@"An indirect kernel buffer expired");
+                    [child setBuffer:buffer offset:entry.second.offset atIndex:entry.first];
+                }
+            }
+            memcpy(child->_threadgroupLengths,baseLengths,sizeof(baseLengths));
+            for(const auto &[index,length]:command.localMemory)[child setThreadgroupMemoryLength:length atIndex:index];
+            if(command.barrier)[child->_buffer recordBarrierWithResources:nil];
+            [child dispatchThreadgroups:command.threads threadsPerThreadgroup:command.local];
+            if(child->_buffer.error)return child->_buffer.error;
+        }
+        *recording=child->_buffer;return nil;
+    } resources:@[icb] argumentBuffer:arguments offset:offset];
+}
+- (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)icb withRange:(NSRange)range {
+    [self recordIndirectCommands:icb range:range argumentBuffer:nil offset:0];
+}
+- (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)icb indirectBuffer:(id<MTLBuffer>)rangeBuffer
+    indirectBufferOffset:(NSUInteger)offset {
+    checkEncoder(_ended);
+    auto arguments=nativeICBRangeBuffer(rangeBuffer);
+    if(!arguments){[_buffer fail:icbError(@"Missing indirect compute execution range buffer")];return;}
+    [self recordIndirectCommands:icb range:NSMakeRange(0,0) argumentBuffer:arguments offset:offset];
+}
 - (void)endEncoding { checkEncoder(_ended);[_scope finish];finishEncoder(_buffer, _ended);[self clearBindings]; }
 - (void)updateFence:(id<MTLFence>)fence { checkEncoder(_ended);[_scope fence:fence signal:YES]; }
 - (void)waitForFence:(id<MTLFence>)fence { checkEncoder(_ended);[_scope fence:fence signal:NO]; }
@@ -7142,6 +7290,97 @@ bool resolvesStoreAction(MTLStoreAction action) {
 - (void)setTriangleFillMode:(MTLTriangleFillMode)mode {
     checkEncoder(_ended); if (mode != MTLTriangleFillModeFill) [_buffer fail:failure(@"Wireframe is outside this render profile")];
 }
+- (QcomMTLRenderEncoder *)snapshotIndirectEncoderInheritingBuffers:(BOOL)buffers pipeline:(BOOL)pipeline {
+    auto child=[QcomMTLRenderEncoder new];
+    if(!child)return nil;
+    child->_buffer=[[QcomMTLCommandBuffer alloc] initParallelRecordingFor:_buffer];
+    if(!child->_buffer)return nil;
+    if(pipeline)child->_pipeline=_pipeline;
+    if(buffers)for(unsigned i=0;i<QGPU_METAL_BUFFER_BINDING_COUNT;++i) {
+        child->_buffers[i]=_buffers[i];child->_offsets[i]=_offsets[i];
+        child->_fragmentBuffers[i]=_fragmentBuffers[i];child->_fragmentOffsets[i]=_fragmentOffsets[i];
+    }
+    for(unsigned i=0;i<QGPU_COLOR_TARGET_COUNT;++i)child->_targets[i]=_targets[i];
+    child->_depth=_depth;child->_stencil=_stencil;
+    for(unsigned stage=0;stage<2;++stage) {
+        for(unsigned i=0;i<QGPU_METAL_TEXTURE_BINDING_COUNT;++i)child->_sampledTextures[stage][i]=_sampledTextures[stage][i];
+        for(unsigned i=0;i<QGPU_STAGE_SAMPLER_COUNT;++i)child->_samplers[stage][i]=_samplers[stage][i];
+    }
+    memcpy(child->_samplerStates,_samplerStates,sizeof(_samplerStates));
+    memcpy(child->_attachments,_attachments,sizeof(_attachments));
+    memcpy(child->_depthBiasBits,_depthBiasBits,sizeof(_depthBiasBits));
+    child->_samples=_samples;child->_scissor=_scissor;child->_state=_state;child->_viewport=_viewport;
+    child->_emptyViewport=_emptyViewport;child->_lineHalfWidth=_lineHalfWidth;child->_depthStencil=_depthStencil;
+    child->_depthClamp=_depthClamp;
+    child->_visibility=_visibility;child->_visibilityMode=_visibilityMode;child->_visibilityOffset=_visibilityOffset;
+    child->_width=_width;child->_height=_height;
+    return child;
+}
+- (void)recordIndirectCommands:(id<MTLIndirectCommandBuffer>)value range:(NSRange)range
+    argumentBuffer:(QcomMTLBuffer *)arguments offset:(NSUInteger)offset {
+    checkEncoder(_ended);
+    auto icb=nativeICB(value,self.device);
+    if(!icb || !(icb->_icbDescriptor.commandTypes&MetalICB::Render) ||
+        !validRange(icb.size,range.location,range.length)) {
+        [_buffer fail:icbError(@"Invalid indirect render command buffer or range")];return;
+    }
+    if(!arguments && !range.length)return;
+    const BOOL inheritPipeline=icb->_icbDescriptor.inheritPipelineState,inheritBuffers=icb->_icbDescriptor.inheritBuffers;
+    auto child=[self snapshotIndirectEncoderInheritingBuffers:inheritBuffers pipeline:inheritPipeline];
+    if(!child){[_buffer fail:failure(@"Indirect render encoder allocation failed",MTLCommandBufferErrorOutOfMemory)];return;}
+    _gmemCandidate=NO;
+    [_buffer->_condition lock];
+    for(const auto &target:_targets) {
+        auto texture=target.get();
+        if(texture && texture->_isDrawable)_buffer->_writesDrawable=YES;
+    }
+    [_buffer->_condition unlock];
+    [_buffer recordICBAction:^NSError *(NSArray *resources,const uint32_t *words,QcomMTLCommandBuffer **recording) {
+        std::vector<MetalICB::Command> commands;
+        if(!snapshotICB(resources,range,words,commands))return icbError(@"Invalid indirect render execution range");
+        for(const auto &command:commands) {
+            id<MTLRenderPipelineState> pipeline=inheritPipeline?child->_pipeline.get():command.pipeline.get();
+            if(!pipeline || !pipeline.supportIndirectCommandBuffers)return icbError(@"Missing indirect render pipeline");
+            if(!inheritPipeline)[child setRenderPipelineState:pipeline];
+            if(!inheritBuffers) {
+                for(auto &binding:child->_buffers)binding.set(nil,false);
+                for(auto &binding:child->_fragmentBuffers)binding.set(nil,false);
+                for(const auto &entry:command.buffers[0]) {
+                    auto buffer=entry.second.buffer.get();
+                    if(!buffer)return icbError(@"An indirect vertex buffer expired");
+                    [child setVertexBuffer:buffer offset:entry.second.offset atIndex:entry.first];
+                }
+                for(const auto &entry:command.buffers[1]) {
+                    auto buffer=entry.second.buffer.get();
+                    if(!buffer)return icbError(@"An indirect fragment buffer expired");
+                    [child setFragmentBuffer:buffer offset:entry.second.offset atIndex:entry.first];
+                }
+            }
+            if(command.kind==MetalICB::Kind::Draw) {
+                [child drawPrimitives:command.primitive vertexStart:command.start vertexCount:command.count
+                    instanceCount:command.instances baseInstance:command.baseInstance];
+            } else {
+                auto indices=command.indices.buffer.get();
+                if(!indices)return icbError(@"An indirect index buffer expired");
+                [child drawIndexedPrimitives:command.primitive indexCount:command.count indexType:command.indexType
+                    indexBuffer:indices indexBufferOffset:command.indices.offset instanceCount:command.instances
+                    baseVertex:command.baseVertex baseInstance:command.baseInstance];
+            }
+            if(child->_buffer.error)return child->_buffer.error;
+        }
+        *recording=child->_buffer;return nil;
+    } resources:@[icb] argumentBuffer:arguments offset:offset];
+}
+- (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)icb withRange:(NSRange)range {
+    [self recordIndirectCommands:icb range:range argumentBuffer:nil offset:0];
+}
+- (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)icb indirectBuffer:(id<MTLBuffer>)rangeBuffer
+    indirectBufferOffset:(NSUInteger)offset {
+    checkEncoder(_ended);
+    auto arguments=nativeICBRangeBuffer(rangeBuffer);
+    if(!arguments){[_buffer fail:icbError(@"Missing indirect render execution range buffer")];return;}
+    [self recordIndirectCommands:icb range:NSMakeRange(0,0) argumentBuffer:arguments offset:offset];
+}
 - (void)encodeDraw:(MTLPrimitiveType)primitive start:(NSUInteger)start count:(NSUInteger)count
     instances:(NSUInteger)instances baseInstance:(NSUInteger)baseInstance
     indices:(QcomMTLBuffer *)indices indexSize:(NSUInteger)indexSize offset:(NSUInteger)indexOffset baseVertex:(NSInteger)baseVertex {
@@ -7448,6 +7687,49 @@ bool resolvesStoreAction(MTLStoreAction action) {
     if ((self = [super init])) {_buffer = buffer;_scope=[[QcomMTLEncoderScope alloc] initWithBuffer:buffer];} return self;
 }
 - (id<MTLDevice>)device { return _buffer.device; }
+- (void)resetCommandsInBuffer:(id<MTLIndirectCommandBuffer>)value withRange:(NSRange)range {
+    checkEncoder(_ended);
+    auto buffer=nativeICB(value,self.device);
+    if(!buffer || !validRange(buffer.size,range.location,range.length)) {
+        [_buffer fail:icbError(@"Invalid indirect command reset range")];return;
+    }
+    if(!range.length)return;
+    [_buffer recordICBAction:^NSError *(NSArray *resources,const uint32_t *,QcomMTLCommandBuffer **) {
+        auto icb=(QcomMTLIndirectCommandBuffer *)resources.firstObject;
+        if(![icb nativeNonVolatile])return icbError(@"Indirect command reset buffer is unavailable");
+        [icb resetWithRange:range];return nil;
+    } resources:@[buffer] argumentBuffer:nil offset:0];
+}
+- (void)copyIndirectCommandBuffer:(id<MTLIndirectCommandBuffer>)sourceValue sourceRange:(NSRange)range
+    destination:(id<MTLIndirectCommandBuffer>)destinationValue destinationIndex:(NSUInteger)index {
+    checkEncoder(_ended);
+    auto source=nativeICB(sourceValue,self.device),destination=nativeICB(destinationValue,self.device);
+    if(!source || !destination || !validRange(source.size,range.location,range.length) ||
+        !validRange(destination.size,index,range.length)) {
+        [_buffer fail:icbError(@"Invalid indirect command copy range")];return;
+    }
+    auto from=source->_icbDescriptor,to=destination->_icbDescriptor;
+    if(from.commandTypes!=to.commandTypes || from.inheritPipelineState!=to.inheritPipelineState ||
+        from.inheritBuffers!=to.inheritBuffers || from.maxVertexBufferBindCount!=to.maxVertexBufferBindCount ||
+        from.maxFragmentBufferBindCount!=to.maxFragmentBufferBindCount || from.maxKernelBufferBindCount!=to.maxKernelBufferBindCount ||
+        from.maxKernelThreadgroupMemoryBindCount!=to.maxKernelThreadgroupMemoryBindCount) {
+        [_buffer fail:icbError(@"Incompatible indirect command buffer descriptors")];return;
+    }
+    if(!range.length)return;
+    [_buffer recordICBAction:^NSError *(NSArray *resources,const uint32_t *,QcomMTLCommandBuffer **) {
+        auto input=(QcomMTLIndirectCommandBuffer *)resources[0],output=(QcomMTLIndirectCommandBuffer *)resources[1];
+        if(![input nativeNonVolatile] || ![output nativeNonVolatile])return icbError(@"Indirect command copy buffer is unavailable");
+        [input copyCommands:range to:output atIndex:index];return nil;
+    } resources:@[source,destination] argumentBuffer:nil offset:0];
+}
+- (void)optimizeIndirectCommandBuffer:(id<MTLIndirectCommandBuffer>)value withRange:(NSRange)range {
+    checkEncoder(_ended);
+    auto buffer=nativeICB(value,self.device);
+    if(!buffer || !validRange(buffer.size,range.location,range.length)) {
+        [_buffer fail:icbError(@"Invalid indirect command optimization range")];return;
+    }
+    if(range.length)[_buffer declareResources:@[buffer]];
+}
 - (void)synchronizeResource:(id<MTLResource>)resource {
     checkEncoder(_ended);
     if(!nativeMetalResource(resource,self.device)) {
