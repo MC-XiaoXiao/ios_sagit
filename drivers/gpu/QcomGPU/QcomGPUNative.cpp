@@ -884,7 +884,8 @@ public:
             if(fGPU->nativePurgeableStorage())caps.flags|=GPU::MetalCapabilities::PurgeableStorage;
             if(fGPU->nativeVisibilityQueries())caps.flags|=GPU::MetalCapabilities::VisibilityQueries;
             if(nativeIndirectPreparation())caps.flags|=GPU::MetalCapabilities::IndirectDispatch;
-            caps.flags|=GPU::MetalCapabilities::GMEM|GPU::MetalCapabilities::TiledMemoryless|GPU::MetalCapabilities::ASTCLDR;
+            caps.flags|=GPU::MetalCapabilities::GMEM|GPU::MetalCapabilities::TiledMemoryless|
+                GPU::MetalCapabilities::ASTCLDR|GPU::MetalCapabilities::DepthClamp;
             const struct Feature {const char *key;uint32_t bit;} features[]={
                 {"IOGPUNativeMixedShaderBatchVersion",GPU::MetalCapabilities::MixedBatch},
                 {"IOGPUNativePipelineVersion",GPU::MetalCapabilities::Pipeline},

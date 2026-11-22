@@ -17,6 +17,12 @@
 #include "AdrenoTextureFormat.h"
 
 namespace Adreno {
+// A5xx depth-clamp controls from Dmitry Baryshkov's MIT-licensed Mesa
+// commit d340c7d825b719a1797ca024ad06632f3b3566d2. See NOTICE.Mesa.txt.
+constexpr uint32_t GRASDepthClampControl=(1u<<1)|(1u<<2)|(1u<<5);
+constexpr uint32_t RBDepthClampEnable=1u<<5;
+constexpr uint32_t GRASViewportZClampMin=0xe070, RBViewportZClampMin=0xe200;
+
 static_assert(ConstantWindowScratch+QGPU_MAX_CONSTANT_WINDOWS*QGPU_CONSTANT_WINDOW_BYTES<=GPU::IndirectDispatch::ScratchOffset &&
     GPU::IndirectDispatch::ScratchOffset+sizeof(GPU::IndirectDispatch::Record)<=GMEMOrigin,
     "indirect dispatch scratch must avoid constant windows and GMEM origin");
@@ -851,9 +857,9 @@ class PipelineEncoder {
     }
     void depthStencil(const GPU::Shader::Draw &d,uint64_t depth,uint64_t stencil,const GPU::Shader::Program &fs) {
         const auto &state=d.depthStencil;
-        uint32_t control=0;
+        uint32_t control=(d.rasterOptions&GPU::Shader::RasterDepthClamp)?RBDepthClampEnable:0;
         if (depth) {
-            control=A5XX_RB_DEPTH_CNTL_ZFUNC(state.compare)|A5XX_RB_DEPTH_CNTL_Z_TEST_ENABLE|A5XX_RB_DEPTH_CNTL_Z_READ_ENABLE;
+            control|=A5XX_RB_DEPTH_CNTL_ZFUNC(state.compare)|A5XX_RB_DEPTH_CNTL_Z_TEST_ENABLE|A5XX_RB_DEPTH_CNTL_Z_READ_ENABLE;
             if (state.write) control|=A5XX_RB_DEPTH_CNTL_Z_WRITE_ENABLE;
         }
         r(REG_A5XX_RB_DEPTH_CNTL,control);r(REG_A5XX_GRAS_LRZ_CNTL,0);r(REG_A5XX_RB_ALPHA_CONTROL,0);
@@ -1656,9 +1662,18 @@ private:
         // FRONT_CW describes window winding; the negative Y viewport scale
         // already implements Metal's top-left framebuffer convention.
         // LINEHALFWIDTH is U6.2 at bits3..10: 0.5px gives Metal's 1px lines.
-        r(REG_A5XX_GRAS_CL_CNTL,A5XX_GRAS_CL_CNTL_ZERO_GB_SCALE_Z);
+        const bool clampDepth=d.rasterOptions&GPU::Shader::RasterDepthClamp;
+        r(REG_A5XX_GRAS_CL_CNTL,A5XX_GRAS_CL_CNTL_ZERO_GB_SCALE_Z|(clampDepth?GRASDepthClampControl:0));
         const uint32_t viewport[]={state.viewport[0],state.viewport[1],state.viewport[2],state.viewport[3],state.depthRange[0],state.depthRange[1]};
         rr(REG_A5XX_GRAS_CL_VPORT_XOFFSET_0,viewport);
+        if(clampDepth) {
+            // The viewport scale sets the direction. The clamp registers take
+            // ascending bounds, which compare as unsigned float bits in [0,1].
+            const uint32_t nearDepth=state.depthRange[0],farDepth=d.depthClampFar;
+            const uint32_t range[]={nearDepth<farDepth?nearDepth:farDepth,nearDepth<farDepth?farDepth:nearDepth};
+            rr(GRASViewportZClampMin,range);
+            rr(RBViewportZClampMin,range);
+        }
         const uint32_t window[]={0,(width-1)|((height-1)<<16)};
         if(!gmem)rr(REG_A5XX_GRAS_SC_WINDOW_SCISSOR_TL,window);
         uint32_t tl = d.scissor[0]|(d.scissor[1]<<16), br = (d.scissor[0]+d.scissor[2]-1)|((d.scissor[1]+d.scissor[3]-1)<<16);
@@ -1739,7 +1754,7 @@ private:
             const uint32_t offset[]={d.depthBiasSlope,d.depthBiasConstant,d.depthBiasClamp};
             rr(REG_A5XX_GRAS_SU_POLY_OFFSET_SCALE,offset);
         }
-        const uint32_t halfWidth=d.lineHalfWidth;
+        const uint32_t halfWidth=d.rasterOptions&GPU::Shader::RasterLineHalfWidthMask;
         r(REG_A5XX_GRAS_SU_CNTL,(d.primitive==1 ? (halfWidth?halfWidth:2)<<A5XX_GRAS_SU_CNTL_LINEHALFWIDTH__SHIFT : 0) |
             (offsetDepth ? A5XX_GRAS_SU_CNTL_POLY_OFFSET : 0) |
             (d.state.cull == GPU::Shader::CullFront ? A5XX_GRAS_SU_CNTL_CULL_FRONT : 0) |

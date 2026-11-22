@@ -10,7 +10,7 @@ enum : uint32_t {
     FenceDependencies=8192,LocalEventDependencies=16384, // not cross-process shared-event hardware support
     PurgeableStorage=32768, // availability only; diagnostic connection opt-in required
     VisibilityQueries=65536, // experimental actual A5xx samples-passed path
-    IndirectDispatch=131072
+    IndirectDispatch=131072,DepthClamp=262144
 };
 // One native-connection snapshot, independent of IORegistry property filtering.
 // All versions and limits describe this connection's actual kernel backend.

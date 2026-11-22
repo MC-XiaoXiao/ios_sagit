@@ -2948,6 +2948,107 @@ define <4 x float> @rg32_oob_air(ptr addrspace(1) %src) {
     puts("RG32 raw paired clear, MRT slot1 write and framebuffer fetch verified");return 0;
 }
 
+static int depthClampTest(id<MTLDevice> device) {
+    NSString *source=@"#include <metal_stdlib>\nusing namespace metal;\n"
+        "vertex float4 clamp_vertex(device const float4 *v [[buffer(0)]],constant float &z [[buffer(1)]],uint i [[vertex_id]]) {return v[i]+float4(0,0,z,0);}\n"
+        "fragment float4 clamp_fragment(constant float4 &color [[buffer(0)]]) {return color;}\n";
+    NSError *error=nil;
+    auto library=[device newLibraryWithSource:source options:nil error:&error];
+    auto pd=[MTLRenderPipelineDescriptor new];
+    pd.vertexFunction=[library newFunctionWithName:@"clamp_vertex"];
+    pd.fragmentFunction=[library newFunctionWithName:@"clamp_fragment"];
+    pd.colorAttachments[0].pixelFormat=MTLPixelFormatRGBA8Unorm;
+    pd.depthAttachmentPixelFormat=MTLPixelFormatDepth32Float;
+    auto pipeline=library?[device newRenderPipelineStateWithDescriptor:pd error:&error]:nil;
+    if(!pipeline) {
+        fprintf(stderr,"Depth clamp pipeline: %s\n",error.localizedDescription.UTF8String);
+        return 1;
+    }
+    constexpr unsigned width=32,height=16;
+    const float positions[]={-1,-1,0,1,3,-1,0,1,-1,3,0,1};
+    auto vertices=[device newBufferWithBytes:positions length:sizeof(positions) options:MTLResourceStorageModeShared];
+    auto queue=[device newCommandQueue];
+    auto textureDescriptor=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:width height:height mipmapped:NO];
+    textureDescriptor.storageMode=MTLStorageModeShared;textureDescriptor.usage=MTLTextureUsageRenderTarget;
+    auto color=[device newTextureWithDescriptor:textureDescriptor];
+    textureDescriptor.pixelFormat=MTLPixelFormatDepth32Float;textureDescriptor.storageMode=MTLStorageModePrivate;
+    auto depth=[device newTextureWithDescriptor:textureDescriptor];
+    constexpr unsigned depthPitch=width*sizeof(float);
+    auto depthReadback=[device newBufferWithLength:depthPitch*height options:MTLResourceStorageModeShared];
+    auto ds=[MTLDepthStencilDescriptor new];ds.depthCompareFunction=MTLCompareFunctionAlways;ds.depthWriteEnabled=YES;
+    auto depthWrite=[device newDepthStencilStateWithDescriptor:ds];
+    ds.depthCompareFunction=MTLCompareFunctionEqual;ds.depthWriteEnabled=NO;
+    auto depthEqual=[device newDepthStencilStateWithDescriptor:ds];
+    if(!vertices || !queue || !color || !depth || !depthReadback.contents || !depthWrite || !depthEqual)return 1;
+
+    auto pass=[MTLRenderPassDescriptor renderPassDescriptor];
+    pass.colorAttachments[0].texture=color;pass.colorAttachments[0].storeAction=MTLStoreActionStore;
+    pass.colorAttachments[0].clearColor=MTLClearColorMake(0,0,1,1);
+    pass.depthAttachment.texture=depth;pass.depthAttachment.storeAction=MTLStoreActionStore;pass.depthAttachment.clearDepth=0.5;
+    const float red[]={1,0,0,1},green[]={0,1,0,1},white[]={1,1,1,1};
+    auto draw=[&](id<MTLRenderCommandEncoder> render,unsigned stripe,float z,const float (&rgba)[4]) {
+        [render setScissorRect:MTLScissorRect{stripe*8,0,8,height}];
+        [render setVertexBytes:&z length:sizeof(z) atIndex:1];
+        [render setFragmentBytes:rgba length:sizeof(rgba) atIndex:0];
+        [render drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    };
+    for(bool reversed:{false,true})for(bool probe:{false,true}) {
+        pass.colorAttachments[0].loadAction=pass.depthAttachment.loadAction=probe?MTLLoadActionLoad:MTLLoadActionClear;
+        auto commands=[queue commandBuffer];
+        auto render=[commands renderCommandEncoderWithDescriptor:pass];
+        if(!render)return 1;
+        [render setViewport:MTLViewport{0,0,width,height,reversed?0.75:0.25,reversed?0.25:0.75}];
+        [render setRenderPipelineState:pipeline];[render setVertexBuffer:vertices offset:0 atIndex:0];
+        [render setDepthStencilState:probe?depthEqual:depthWrite];
+        if(probe) {
+            // The stored depths must equal their viewport endpoints exactly.
+            draw(render,0,0,white);draw(render,1,1,white);
+        } else {
+            [render setDepthClipMode:MTLDepthClipModeClamp];
+            draw(render,0,-0.5f,red);draw(render,1,1.5f,green);
+            [render setDepthClipMode:MTLDepthClipModeClip];
+            draw(render,2,-0.5f,red);draw(render,3,1.5f,green);
+        }
+        [render endEncoding];
+        if(!completed(commands))return 1;
+        if(!probe) {
+            auto copy=[queue commandBuffer];
+            auto blit=[copy blitCommandEncoder];
+            [blit copyFromTexture:depth sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOrigin{0,0,0}
+                sourceSize:MTLSize{width,height,1} toBuffer:depthReadback destinationOffset:0
+                destinationBytesPerRow:depthPitch destinationBytesPerImage:depthPitch*height];
+            [blit endEncoding];
+            if(!completed(copy))return 1;
+            const auto *stored=static_cast<const float *>(depthReadback.contents);
+            printf("DEPTH_CLAMP_D32 reversed=%d near=%a far=%a clip_near=%a clip_far=%a\n",
+                reversed,stored[0],stored[8],stored[16],stored[24]);
+            const float expectedDepth[]={reversed?0.75f:0.25f,reversed?0.25f:0.75f,0.5f,0.5f};
+            for(unsigned y=0;y<height;++y)for(unsigned x=0;x<width;++x) {
+                if(stored[y*width+x]!=expectedDepth[x/8]) {
+                    fprintf(stderr,"Depth clamp D32 mismatch reversed=%d x=%u y=%u actual=%a expected=%a\n",
+                        reversed,x,y,stored[y*width+x],expectedDepth[x/8]);
+                    return 1;
+                }
+            }
+        }
+        uint8_t pixels[width*height*4];
+        [color getBytes:pixels bytesPerRow:width*4 fromRegion:MTLRegionMake2D(0,0,width,height) mipmapLevel:0];
+        constexpr uint8_t expected[2][3][4]={
+            {{255,0,0,255},{0,255,0,255},{0,0,255,255}},
+            {{255,255,255,255},{255,255,255,255},{0,0,255,255}}
+        };
+        for(unsigned y=0;y<height;++y)for(unsigned x=0;x<width;++x) {
+            const auto *rgba=pixels+(y*width+x)*4;
+            if(memcmp(rgba,expected[probe][x<16?x/8:2],4)) {
+                fprintf(stderr,"Depth clamp readback reversed=%d probe=%d x=%u y=%u rgba=%u,%u,%u,%u\n",
+                    reversed,probe,x,y,rgba[0],rgba[1],rgba[2],rgba[3]);return 1;
+            }
+        }
+    }
+    puts("DEPTH_CLAMP_TEST forward=pass reversed=pass exact_endpoints=pass clip_reset=pass");
+    return 0;
+}
+
 static int parallelRenderTest(id<MTLDevice> device) {
     NSString *source=@"#include <metal_stdlib>\nusing namespace metal;\n"
         "vertex float4 parallel_vertex(device const float4 *v [[buffer(0)]],uint i [[vertex_id]]) {return v[i];}\n"
@@ -3040,6 +3141,7 @@ int main(int argc, char **argv) {
     if (system) { --argc; ++argv; }
     const bool resourceFactories=argc==2 && !strcmp(argv[1],"resource-factory-test");
     bool cornerLayout=argc==3 && !strcmp(argv[1],"ca-corner-probe");
+    const bool depthClamp=argc==2 && !strcmp(argv[1],"depth-clamp-test");
     const bool parallelRender=argc==2 && !strcmp(argv[1],"parallel-render-test");
     bool patternSized=argc==4 && !strcmp(argv[1],"render-state-test");
     bool sized=patternSized || ((argc==4 || argc==5) && !strcmp(argv[1],"ca-render-probe"));NSUInteger width=64,height=64;
@@ -3051,8 +3153,8 @@ int main(int argc, char **argv) {
         }
         if(argc==5 && strcmp(argv[4],"iosurface"))return 64;
     }
-    if ((argc != 2 && !sized && !cornerLayout) || (!resourceFactories && !parallelRender && strcmp(argv[1], "render-feedback-test") && strcmp(argv[1], "ios13-encoder-test") && strcmp(argv[1], "indirect-draw-test") && strcmp(argv[1], "gmem-test") && strcmp(argv[1], "gmem-policy-test") && strcmp(argv[1], "clear-target-test") && strcmp(argv[1], "clear-tail-target-test") && strcmp(argv[1], "clear-test") && strcmp(argv[1], "word-window-test") && strcmp(argv[1], "readonly-feedback-test") && strcmp(argv[1], "astc-test") && strcmp(argv[1], "etc-test") && strcmp(argv[1], "fluidity-assets") && strcmp(argv[1], "fluidity-test") && strcmp(argv[1], "rg32-test") && strcmp(argv[1], "uint-texture-test") && strcmp(argv[1], "air-nir-output-test") && strcmp(argv[1], "render-clear-test") && strcmp(argv[1], "empty-discard-test") && strcmp(argv[1], "info") && strcmp(argv[1], "cleanup-test") && strcmp(argv[1], "mixed-test") && strcmp(argv[1], "constant-window-test") && strcmp(argv[1], "shader-probe") && strcmp(argv[1], "shader-empty-probe") && strcmp(argv[1], "shader-store-probe") && strcmp(argv[1], "render-probe") && strcmp(argv[1], "ca-render-probe") && strcmp(argv[1], "ca-corner-probe") && strcmp(argv[1], "blit-test") && strcmp(argv[1], "fence-test") && strcmp(argv[1], "fence-dependency-test") && strcmp(argv[1], "local-event-dependency-test") && strcmp(argv[1], "graphics-private-memory-test") && strcmp(argv[1], "memory-pressure-test") && strcmp(argv[1], "purgeable-storage-test") && strcmp(argv[1], "visibility-test") && strcmp(argv[1], "plane-storage-test") && strcmp(argv[1], "depth16-storage-test") && strcmp(argv[1], "color-tiling-test") && strcmp(argv[1], "priority-contention-test") && strcmp(argv[1], "priority-checkpoint-test") && strcmp(argv[1], "priority-submit-qos-test") && strcmp(argv[1], "priority-completion-test") && strcmp(argv[1], "priority-checkpoint-completion-test") && strcmp(argv[1], "priority-global-waiters-test") && strcmp(argv[1], "priority-checkpoint-global-waiters-test") && strcmp(argv[1], "priority-deadline-test") && strcmp(argv[1], "priority-state-delayed-test") && strcmp(argv[1], "priority-state-delayed-negative-test") && strcmp(argv[1], "priority-state-replay-test") && strcmp(argv[1], "priority-state-replay-negative-test") && strcmp(argv[1], "priority-replay-test") && strcmp(argv[1], "priority-replay-negative-test") && strcmp(argv[1], "plane-clear-test") && strcmp(argv[1], "uniform-buffers-test") && strcmp(argv[1], "aux-constants-test") && strcmp(argv[1], "private-memory-test") && strcmp(argv[1], "pipeline-test") && strcmp(argv[1], "air-test") && strcmp(argv[1], "jit-test") && strcmp(argv[1], "render-state-test") && strcmp(argv[1], "indexed-test") && strcmp(argv[1], "varying-test") && strcmp(argv[1], "depth-stencil-test") && strcmp(argv[1], "vertex-test") && strcmp(argv[1], "vertex-air-test") && strcmp(argv[1], "surface-test") && strcmp(argv[1], "direct-drawable-test") && strcmp(argv[1], "presentation-test") && strcmp(argv[1], "inline-test"))) {
-        fprintf(stderr, "usage: metalctl [--system] info|ios13-encoder-test|indirect-draw-test|resource-factory-test|parallel-render-test|render-feedback-test|gmem-test|gmem-policy-test|clear-test|clear-target-test|clear-tail-target-test|word-window-test|readonly-feedback-test|astc-test|etc-test|fluidity-assets|fluidity-test|rg32-test|uint-texture-test|air-nir-output-test|render-clear-test|empty-discard-test|cleanup-test|mixed-test|constant-window-test|shader-probe|shader-empty-probe|shader-store-probe|render-probe|ca-render-probe|ca-corner-probe|blit-test|fence-test|fence-dependency-test|local-event-dependency-test|graphics-private-memory-test|memory-pressure-test|purgeable-storage-test|visibility-test|plane-storage-test|depth16-storage-test|color-tiling-test|priority-contention-test|priority-checkpoint-test|priority-submit-qos-test|priority-completion-test|priority-checkpoint-completion-test|priority-global-waiters-test|priority-checkpoint-global-waiters-test|priority-deadline-test|priority-state-delayed-test|priority-state-delayed-negative-test|priority-state-replay-test|priority-state-replay-negative-test|priority-replay-test|priority-replay-negative-test|plane-clear-test|uniform-buffers-test|aux-constants-test|private-memory-test|pipeline-test|air-test|jit-test|render-state-test|indexed-test|varying-test|depth-stencil-test|vertex-test|vertex-air-test|surface-test|direct-drawable-test|presentation-test|inline-test\n       metalctl [--system] ca-corner-probe [x,y,width,height,radius[,scale[,clipRadius[,borderWidth]]]]\n       metalctl [--system] ca-render-probe [width height [iosurface]]\n       metalctl [--system] render-state-test [width height]\n"); return 64;
+    if ((argc != 2 && !sized && !cornerLayout) || (!resourceFactories && !parallelRender && !depthClamp && strcmp(argv[1], "render-feedback-test") && strcmp(argv[1], "ios13-encoder-test") && strcmp(argv[1], "indirect-draw-test") && strcmp(argv[1], "gmem-test") && strcmp(argv[1], "gmem-policy-test") && strcmp(argv[1], "clear-target-test") && strcmp(argv[1], "clear-tail-target-test") && strcmp(argv[1], "clear-test") && strcmp(argv[1], "word-window-test") && strcmp(argv[1], "readonly-feedback-test") && strcmp(argv[1], "astc-test") && strcmp(argv[1], "etc-test") && strcmp(argv[1], "fluidity-assets") && strcmp(argv[1], "fluidity-test") && strcmp(argv[1], "rg32-test") && strcmp(argv[1], "uint-texture-test") && strcmp(argv[1], "air-nir-output-test") && strcmp(argv[1], "render-clear-test") && strcmp(argv[1], "empty-discard-test") && strcmp(argv[1], "info") && strcmp(argv[1], "cleanup-test") && strcmp(argv[1], "mixed-test") && strcmp(argv[1], "constant-window-test") && strcmp(argv[1], "shader-probe") && strcmp(argv[1], "shader-empty-probe") && strcmp(argv[1], "shader-store-probe") && strcmp(argv[1], "render-probe") && strcmp(argv[1], "ca-render-probe") && strcmp(argv[1], "ca-corner-probe") && strcmp(argv[1], "blit-test") && strcmp(argv[1], "fence-test") && strcmp(argv[1], "fence-dependency-test") && strcmp(argv[1], "local-event-dependency-test") && strcmp(argv[1], "graphics-private-memory-test") && strcmp(argv[1], "memory-pressure-test") && strcmp(argv[1], "purgeable-storage-test") && strcmp(argv[1], "visibility-test") && strcmp(argv[1], "plane-storage-test") && strcmp(argv[1], "depth16-storage-test") && strcmp(argv[1], "color-tiling-test") && strcmp(argv[1], "priority-contention-test") && strcmp(argv[1], "priority-checkpoint-test") && strcmp(argv[1], "priority-submit-qos-test") && strcmp(argv[1], "priority-completion-test") && strcmp(argv[1], "priority-checkpoint-completion-test") && strcmp(argv[1], "priority-global-waiters-test") && strcmp(argv[1], "priority-checkpoint-global-waiters-test") && strcmp(argv[1], "priority-deadline-test") && strcmp(argv[1], "priority-state-delayed-test") && strcmp(argv[1], "priority-state-delayed-negative-test") && strcmp(argv[1], "priority-state-replay-test") && strcmp(argv[1], "priority-state-replay-negative-test") && strcmp(argv[1], "priority-replay-test") && strcmp(argv[1], "priority-replay-negative-test") && strcmp(argv[1], "plane-clear-test") && strcmp(argv[1], "uniform-buffers-test") && strcmp(argv[1], "aux-constants-test") && strcmp(argv[1], "private-memory-test") && strcmp(argv[1], "pipeline-test") && strcmp(argv[1], "air-test") && strcmp(argv[1], "jit-test") && strcmp(argv[1], "render-state-test") && strcmp(argv[1], "indexed-test") && strcmp(argv[1], "varying-test") && strcmp(argv[1], "depth-stencil-test") && strcmp(argv[1], "vertex-test") && strcmp(argv[1], "vertex-air-test") && strcmp(argv[1], "surface-test") && strcmp(argv[1], "direct-drawable-test") && strcmp(argv[1], "presentation-test") && strcmp(argv[1], "inline-test"))) {
+        fprintf(stderr, "usage: metalctl [--system] info|ios13-encoder-test|indirect-draw-test|resource-factory-test|parallel-render-test|depth-clamp-test|render-feedback-test|gmem-test|gmem-policy-test|clear-test|clear-target-test|clear-tail-target-test|word-window-test|readonly-feedback-test|astc-test|etc-test|fluidity-assets|fluidity-test|rg32-test|uint-texture-test|air-nir-output-test|render-clear-test|empty-discard-test|cleanup-test|mixed-test|constant-window-test|shader-probe|shader-empty-probe|shader-store-probe|render-probe|ca-render-probe|ca-corner-probe|blit-test|fence-test|fence-dependency-test|local-event-dependency-test|graphics-private-memory-test|memory-pressure-test|purgeable-storage-test|visibility-test|plane-storage-test|depth16-storage-test|color-tiling-test|priority-contention-test|priority-checkpoint-test|priority-submit-qos-test|priority-completion-test|priority-checkpoint-completion-test|priority-global-waiters-test|priority-checkpoint-global-waiters-test|priority-deadline-test|priority-state-delayed-test|priority-state-delayed-negative-test|priority-state-replay-test|priority-state-replay-negative-test|priority-replay-test|priority-replay-negative-test|plane-clear-test|uniform-buffers-test|aux-constants-test|private-memory-test|pipeline-test|air-test|jit-test|render-state-test|indexed-test|varying-test|depth-stencil-test|vertex-test|vertex-air-test|surface-test|direct-drawable-test|presentation-test|inline-test\n       metalctl [--system] ca-corner-probe [x,y,width,height,radius[,scale[,clipRadius[,borderWidth]]]]\n       metalctl [--system] ca-render-probe [width height [iosurface]]\n       metalctl [--system] render-state-test [width height]\n"); return 64;
     }
     @autoreleasepool {
         NSError *error = nil;
@@ -3088,6 +3190,7 @@ int main(int argc, char **argv) {
                 printf("METAL_DIAGNOSTICS enabled=%u\n",[(id<QcomMetalDiagnosticConfiguration>)device qcomMetalDiagnosticsEnabled]?1:0);
             return 0;
         }
+        if(depthClamp)return depthClampTest(device);
         if(parallelRender)return parallelRenderTest(device);
         if (!strcmp(argv[1], "render-feedback-test")) return renderFeedbackTest(device);
         if (!strcmp(argv[1], "ios13-encoder-test")) return metalIOS13EncoderTest(device);

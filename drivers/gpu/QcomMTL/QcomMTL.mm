@@ -294,7 +294,7 @@ __attribute__((visibility("default")))
     NSLock *_inlinePoolLock;
     BOOL _inlinePoolStopped;
     uint32_t _inlinePressureLevel;
-    BOOL _nativePurgeableStorage,_purgeableStorageAvailable,_visibilityQueries,_indirectDispatch;
+    BOOL _nativePurgeableStorage,_purgeableStorageAvailable,_visibilityQueries,_indirectDispatch,_depthClamp;
     dispatch_queue_t _memoryPressureQueue;
     dispatch_source_t _memoryPressureSource;
     uint64_t _memoryPressureSerial; // pressure queue only; invalidates pending continuations
@@ -958,7 +958,7 @@ static bool visibleTableMatches(QcomMTLBuffer *,QcomMTLFunction *);
     uint32_t _samples;
     MetalLifetime::Reference<QcomMTLBuffer *> _buffers[QGPU_METAL_BUFFER_BINDING_COUNT]; NSUInteger _offsets[QGPU_METAL_BUFFER_BINDING_COUNT];
     MetalLifetime::Reference<QcomMTLBuffer *> _fragmentBuffers[QGPU_METAL_BUFFER_BINDING_COUNT]; NSUInteger _fragmentOffsets[QGPU_METAL_BUFFER_BINDING_COUNT];
-    MTLScissorRect _scissor; BOOL _ended;
+    MTLScissorRect _scissor; BOOL _ended, _depthClamp;
     GPU::Shader::RenderState _state; BOOL _emptyViewport;
     MTLViewport _viewport;
     GPU::Shader::DepthStencilState _depthStencil;
@@ -1877,6 +1877,7 @@ QcomMTLLibrary *compileLibrary(QcomMTLDevice *device, NSData *data, BOOL msl, NS
     _purgeableStorageAvailable=caps.flags&GPU::MetalCapabilities::PurgeableStorage;
     _visibilityQueries=caps.flags&GPU::MetalCapabilities::VisibilityQueries;
     _indirectDispatch=caps.flags&GPU::MetalCapabilities::IndirectDispatch;
+    _depthClamp=caps.flags&GPU::MetalCapabilities::DepthClamp;
     _metalDiagnosticsEnabled=caps.flags&GPU::MetalCapabilities::Diagnostics;
     // A540 sysmem draws are slower than the vector compute clear. Keep the
     // draw path available to the diagnostic comparison only.
@@ -7097,7 +7098,9 @@ bool resolvesStoreAction(MTLStoreAction action) {
 }
 - (void)setDepthClipMode:(MTLDepthClipMode)mode {
     checkEncoder(_ended);
-    if(mode!=MTLDepthClipModeClip)[_buffer fail:failure(@"A540 depth clamping is unsupported")];
+    if(mode==MTLDepthClipModeClip)_depthClamp=NO;
+    else if(mode==MTLDepthClipModeClamp && _buffer->_queue->_owner->_depthClamp)_depthClamp=YES;
+    else [_buffer fail:failure(@"Depth clip mode is unsupported by this backend")];
 }
 - (void)setDepthClipModeSPI:(MTLDepthClipMode)mode {[self setDepthClipMode:mode];}
 - (void)setLineWidth:(float)width {
@@ -7186,7 +7189,12 @@ bool resolvesStoreAction(MTLStoreAction action) {
     for(unsigned i=1;i<QGPU_COLOR_TARGET_COUNT;++i)if(_targets[i].get()){draw.colorTargets[i-1]=_attachments[i];draw.colorStates[i-1]=_pipeline.get()->_colorStates[i];}
     draw.depthStencil=_depthStencil;
     draw.depthBiasConstant=_depthBiasBits[0];draw.depthBiasSlope=_depthBiasBits[1];draw.depthBiasClamp=_depthBiasBits[2];
-    draw.lineHalfWidth=_lineHalfWidth;
+    draw.rasterOptions=_lineHalfWidth;
+    if(_depthClamp) {
+        draw.rasterOptions|=GPU::Shader::RasterDepthClamp;
+        const float farDepth=_viewport.zfar<=0 ? 0.0f : float(_viewport.zfar);
+        memcpy(&draw.depthClampFar,&farDepth,sizeof(farDepth));
+    }
     memcpy(draw.attributes,_pipeline.get()->_vertexInput.attributes,sizeof(draw.attributes));
     memcpy(draw.layouts,_pipeline.get()->_vertexInput.layouts,sizeof(draw.layouts));
     draw.state = _pipeline.get()->_state;draw.rasterSamples=_samples>1?_samples:0;draw.alphaToCoverage=_pipeline.get()->_alphaToCoverage;

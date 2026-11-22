@@ -1,6 +1,9 @@
 A5xx state setup in AdrenoPipeline.h follows Mesa Freedreno fd5_emit.c,
 fd5_program.c, fd5_compute.c, fd5_texture.c and fd5_gmem.c, pinned by Source.json.
 Copyright (c) 2016 Rob Clark <robclark@freedesktop.org>
+A5xx depth-clamp register fields and sequence follow Dmitry Baryshkov
+<dmitry.baryshkov@oss.qualcomm.com>, Mesa d340c7d825b719a1797ca024ad06632f3b3566d2,
+MIT, https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/44098.
 Linear mip layouts in GPUShaderProtocol.h follow fdl5_layout/fdl_pitch:
 Copyright (c) 2018 Rob Clark <robclark@freedesktop.org>
 Copyright (c) 2018-2019 Google, Inc.

@@ -232,6 +232,7 @@ struct DispatchIndirect {
     Dispatch dispatch;
     Binding arguments; // exactly three GPU-produced uint32_t workgroup counts
 };
+enum : uint32_t { RasterLineHalfWidthMask=127, RasterDepthClamp=1u<<8 };
 struct Draw {
     uint64_t registry;
     uint32_t version, vertex, fragment, primitive, start, count;
@@ -256,7 +257,9 @@ struct Draw {
     ColorState colorStates[QGPU_COLOR_TARGET_COUNT-1];
     uint32_t rasterSamples=0,alphaToCoverage=0;
     Binding visibility{};
-    uint32_t visibilityMode=0,lineHalfWidth=0; // In units of a quarter pixel; zero selects the default.
+    uint32_t visibilityMode=0,rasterOptions=0; // Line half-width in quarter pixels, zero selects the default.
+    // Uses the original trailing padding. Read only when RasterDepthClamp is set.
+    uint32_t depthClampFar=0; // float32 viewport far endpoint, preserving reversed ranges and cancellation.
 };
 inline const Texture &colorTarget(const Draw &d,unsigned slot) {return slot?d.colorTargets[slot-1]:d.target;}
 inline ColorState colorState(const Draw &d,unsigned slot) {return slot?d.colorStates[slot-1]:copyColorState(d.state);}
@@ -264,7 +267,9 @@ inline uint32_t colorTargetMask(const Draw &d) {
     uint32_t mask=0;for(unsigned i=0;i<QGPU_COLOR_TARGET_COUNT;++i)if(colorTarget(d,i).resource)mask|=1u<<i;return mask;
 }
 inline bool validDraw(const Draw &d) {
-    if(d.lineHalfWidth>127 || !Visibility::valid(d.visibilityMode,d.visibility.resource,d.visibility.offset,d.visibility.bytes,d.visibility.reserved))return false;
+    if((d.rasterOptions&~(RasterLineHalfWidthMask|RasterDepthClamp)) ||
+        ((d.rasterOptions&RasterDepthClamp) && d.depthClampFar>0x3f800000) ||
+        !Visibility::valid(d.visibilityMode,d.visibility.resource,d.visibility.offset,d.visibility.bytes,d.visibility.reserved))return false;
     const uint32_t depthBias[]={d.depthBiasConstant,d.depthBiasSlope,d.depthBiasClamp};
     for(uint32_t value:depthBias)if((value&0x7f800000)==0x7f800000)return false;
     if ((d.primitive!=1 && d.primitive!=3 && d.primitive!=4) || !validSamples(d.rasterSamples) || d.alphaToCoverage>1 || !d.count || d.count > MaxDrawVertices || !d.instances || d.instances > MaxDrawInstances ||
@@ -1143,4 +1148,5 @@ public:
 };
 static_assert(sizeof(Binding) == 16 && sizeof(Texture) == 56, "shader resource ABI");
 static_assert(sizeof(Texture)==56 && sizeof(Sampler)==28 && sizeof(ColorState)==32 && sizeof(RenderState) == 80 && sizeof(DepthStencilState)==72 && sizeof(Dispatch) == 896 && sizeof(Draw) == 3048, "shader submission ABI");
+static_assert(__builtin_offsetof(Draw,rasterOptions)==3040 && __builtin_offsetof(Draw,depthClampFar)==3044,"raster options use the fixed draw tail");
 } }
