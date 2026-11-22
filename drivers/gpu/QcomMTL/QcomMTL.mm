@@ -916,6 +916,9 @@ struct QcomMTLArgumentDispatch {
     NSString *_declaredName;NSDictionary *_constantInfo;unsigned _reflectedStage;
     NSData *_air;std::vector<GPU::Compiler::FunctionConstantValue> _airConstants;
     BOOL _usesStageInput;
+    // Metadata remains queryable even when this GPU has no native code yet.
+    QcomMTLFunction *(^_materialize)(NSError **);
+    NSString *_archiveEntryName;
     NSArray<QcomMTLFunction *> *_linkedTargets;
     MTLFunctionOptions _options;
     NSData *_binaryKey;
@@ -956,6 +959,8 @@ struct QcomMTLArgumentDispatch {
 - (id<MTLFunction>)functionWithName:(NSString *)name values:(MTLFunctionConstantValues *)values specialized:(BOOL)specialized error:(NSError **)error;
 - (id<MTLFunction>)functionWithName:(NSString *)name values:(MTLFunctionConstantValues *)values specialized:(BOOL)specialized
     archives:(NSArray *)archives failOnMiss:(BOOL)fail error:(NSError **)error;
+- (id<MTLFunction>)functionWithName:(NSString *)name values:(MTLFunctionConstantValues *)values specialized:(BOOL)specialized
+    archives:(NSArray *)archives failOnMiss:(BOOL)fail requireNative:(BOOL)requireNative error:(NSError **)error;
 - (QcomMTLLibrary *)withMaxThreads:(NSUInteger)limit;
 - (BOOL)reflectRawArgumentBuffers:(NSData *)data identity:(NSData *)identity error:(NSError **)error;
 @end
@@ -1006,8 +1011,8 @@ static bool visibleTableMatches(QcomMTLBuffer *,QcomMTLFunction *);
 }
 @property (atomic, strong) NSString *label;
 @property (atomic) NSUInteger resourceIndex;
-- (instancetype)initWithDevice:(QcomMTLDevice *)device descriptor:(MTLRenderPipelineDescriptor *)descriptor;
-- (instancetype)initWithDevice:(QcomMTLDevice *)device tileDescriptor:(MTLTileRenderPipelineDescriptor *)descriptor;
+- (instancetype)initWithDevice:(QcomMTLDevice *)device descriptor:(MTLRenderPipelineDescriptor *)descriptor error:(NSError **)error;
+- (instancetype)initWithDevice:(QcomMTLDevice *)device tileDescriptor:(MTLTileRenderPipelineDescriptor *)descriptor error:(NSError **)error;
 @end
 
 @interface QcomMTLBinaryArchive : QcomMTLObject <MTLBinaryArchive> {
@@ -2453,11 +2458,14 @@ QCOM_FALSE_QUERY(supportsPrimitiveMotionBlur)
         if(error)*error=shaderFailure(@"A native render pipeline descriptor is required");return nil;
     }
     descriptor=[descriptor copy];
-    QcomMTLRenderPipeline *pipeline=[[QcomMTLRenderPipeline alloc] initWithDevice:self descriptor:descriptor];
-    if(!pipeline){*error=shaderFailure([NSString stringWithFormat:@"Unsupported render pipeline: vertex=%@ fragment=%@ color=%lu samples=%lu depth=%lu stencil=%lu",
+    QcomMTLRenderPipeline *pipeline=[[QcomMTLRenderPipeline alloc] initWithDevice:self descriptor:descriptor error:error];
+    if(!pipeline) {
+        if(!*error)*error=shaderFailure([NSString stringWithFormat:@"Unsupported render pipeline: vertex=%@ fragment=%@ color=%lu samples=%lu depth=%lu stencil=%lu",
         descriptor.vertexFunction.name,descriptor.fragmentFunction.name,(unsigned long)descriptor.colorAttachments[0].pixelFormat,
         (unsigned long)descriptor.rasterSampleCount,(unsigned long)descriptor.depthAttachmentPixelFormat,
-        (unsigned long)descriptor.stencilAttachmentPixelFormat]);return nil;}
+        (unsigned long)descriptor.stencilAttachmentPixelFormat]);
+        return nil;
+    }
     if(!pipelineArchiveLookup(descriptor.binaryArchives,self,pipeline,options,error))return nil;return pipeline;
 }
 - (void)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)descriptor
@@ -2485,8 +2493,8 @@ QCOM_FALSE_QUERY(supportsPrimitiveMotionBlur)
         if(error)*error=shaderFailure(@"A native tile pipeline descriptor is required");return nil;
     }
     descriptor=[descriptor copy];
-    auto pipeline=[[QcomMTLRenderPipeline alloc] initWithDevice:self tileDescriptor:descriptor];
-    if(!pipeline && error)*error=shaderFailure(@"Unsupported tile pipeline descriptor or imageblock layout",MTLLibraryErrorUnsupported);
+    auto pipeline=[[QcomMTLRenderPipeline alloc] initWithDevice:self tileDescriptor:descriptor error:error];
+    if(!pipeline && error && !*error)*error=shaderFailure(@"Unsupported tile pipeline descriptor or imageblock layout",MTLLibraryErrorUnsupported);
     return pipeline;
 }
 - (void)newRenderPipelineStateWithTileDescriptor:(MTLTileRenderPipelineDescriptor *)descriptor options:(MTLPipelineOption)options
@@ -2554,7 +2562,7 @@ QCOM_FALSE_QUERY(supportsPrimitiveMotionBlur)
         native=specialized;regionBinding=entries[0].stageRegionBinding;
     } else native=linkedAIRFunction(self,native,descriptor.linkedFunctions,error);
     if(!native || !native->_program || native->_owner!=self || native->_program->stage!=GPU::Shader::Compute || (native->_program->flags&QGPU_TILE_SHADER)) {
-        if(error)*error=shaderFailure(@"Expected a registered A540 kernel function from this device");return nil;
+        if(error && !*error)*error=shaderFailure(@"Expected a registered A540 kernel function from this device");return nil;
     }
     if((stageLayout && regionBinding==UINT32_MAX) ||
         descriptor.preloadedLibraries.count || descriptor.maxCallStackDepth>64 ||
@@ -4333,13 +4341,21 @@ static MTLArgument *reflectArgumentBuffer(const GPU::Compiler::ArgumentBufferLay
 }
 - (id<MTLFunction>)functionWithName:(NSString *)name values:(MTLFunctionConstantValues *)values specialized:(BOOL)specialized
     archives:(NSArray *)archives failOnMiss:(BOOL)fail error:(NSError **)error {
+    return [self functionWithName:name values:values specialized:specialized archives:archives failOnMiss:fail
+        requireNative:NO error:error];
+}
+- (id<MTLFunction>)functionWithName:(NSString *)name values:(MTLFunctionConstantValues *)values specialized:(BOOL)specialized
+    archives:(NSArray *)archives failOnMiss:(BOOL)fail requireNative:(BOOL)requireNative error:(NSError **)error {
     NSError *__autoreleasing diagnosticError=nil;if(!error)error=&diagnosticError;*error=nil;
     MetalTimingScope timing(_owner,GPU::MetalTiming::Function,uint64_t(name.hash));
     MetalFailureScope failureScope(_owner,GPU::Diagnostics::Function,error);
     if(!validBinaryArchives(archives,_owner,error))return nil;
     if (![_names containsObject:name]) {if(error)*error=shaderFailure(@"Function is not in this Metal library");return nil;}
     std::vector<GPU::Compiler::FunctionConstantValue> supplied;
-    if(specialized && _archive && !snapshotConstants(values,supplied,error))return nil;
+    if(specialized && _archive) {
+        values=[values copy];
+        if(!snapshotConstants(values,supplied,error))return nil;
+    }
     [_entryLock lock];NSString *key=name;NSData *binaryKey=nil;
     std::shared_ptr<const std::vector<GPU::Compiler::ArgumentBufferLayout>> argumentLayouts;
     if(_archive) {
@@ -4484,6 +4500,24 @@ static MTLArgument *reflectArgumentBuffer(const GPU::Compiler::ArgumentBufferLay
             }
         }
         if(fail){[_entryLock unlock];if(error)*error=archiveFailure(@"No matching A540 function binary for these AIR constants");return nil;}
+        auto finishWithoutProgram=[&](NSError *compilationError)->QcomMTLFunction * {
+            if(requireNative) {
+                [_entryLock unlock];*error=compilationError;return nil;
+            }
+            auto function=[[QcomMTLFunction alloc] initWithDevice:_owner name:name
+                stage:[reflection[@"stage"] unsignedIntValue] constants:info];
+            function->_maxThreads=MIN(function->_maxThreads,_maxThreads);
+            function->_binaryKey=binaryKey;function->_argumentLayouts=argumentLayouts;
+            function->_air=[NSData dataWithBytes:airBytes length:selected->size];
+            function->_airConstants=effective;
+            NSString *entryName=[name copy];
+            function->_archiveEntryName=entryName;
+            function->_materialize=^QcomMTLFunction *(NSError **compileError) {
+                return (QcomMTLFunction *)[self functionWithName:entryName values:values specialized:specialized
+                    archives:nil failOnMiss:NO requireNative:YES error:compileError];
+            };
+            [_entryLock unlock];*error=nil;return function;
+        };
         if(!_programs[key] && system && _owner->_jit) {
             if(const auto *variant=GPU::SystemShaders::match(*system,effective)) {
                 catalogState="restore-failed";
@@ -4492,7 +4526,7 @@ static MTLArgument *reflectArgumentBuffer(const GPU::Compiler::ArgumentBufferLay
                     const auto begin=mach_absolute_time();
                     QcomMTLProgram *program=[[QcomMTLProgram alloc] initWithDevice:_owner image:*image error:error];
                     metalTimingSpan(_owner,GPU::MetalTiming::ProgramRegister,begin,mach_absolute_time(),timing.record.identity);
-                    if(!program){[_entryLock unlock];return nil;}
+                    if(!program)return finishWithoutProgram(*error?:shaderFailure(@"Could not register the A540 function"));
                     _programs[key]=program;timing.record.detail|=0x800;
                     if(_owner->_shaderCaptureEnabled) {
                         QcomMTLFunction *captured=[[QcomMTLFunction alloc] initWithDevice:_owner program:&program->program binaryKey:binaryKey];
@@ -4517,11 +4551,11 @@ static MTLArgument *reflectArgumentBuffer(const GPU::Compiler::ArgumentBufferLay
             }
         }
         if(!_programs[key]) {
-            if(!_owner->_jit){[_entryLock unlock];if(error)*error=shaderFailure(@"A compatible JIT backend is required");return nil;}
+            if(!_owner->_jit)return finishWithoutProgram(shaderFailure(@"A compatible JIT backend is required"));
             auto rejectRemembered=[&]()->QcomMTLFunction * {
                 timing.record.detail|=32;
                 diagnostic+="\n"+airFailureContext(*selected,static_cast<const uint8_t *>(_archive.bytes)+selected->offset,effective);
-                [_entryLock unlock];if(error)*error=shaderFailure([NSString stringWithUTF8String:diagnostic.c_str()]);return nil;
+                return finishWithoutProgram(shaderFailure([NSString stringWithUTF8String:diagnostic.c_str()]));
             };
             if(ProcessAIRCache::shared().failure(binaryKey,diagnostic))return rejectRemembered();
             std::vector<GPU::Compiler::Entry> entries;std::vector<QGPUProgramImage> images;
@@ -4558,7 +4592,8 @@ static MTLArgument *reflectArgumentBuffer(const GPU::Compiler::ArgumentBufferLay
                 // Keep the actual failure first: a large constant list can
                 // exceed the bounded kernel diagnostic message by itself.
                 if(!diagnostic.empty())diagnostic+="\n"+airFailureContext(*selected,static_cast<const uint8_t *>(_archive.bytes)+selected->offset,effective);
-                [_entryLock unlock];if(!diagnostic.empty() && error)*error=shaderFailure([NSString stringWithUTF8String:diagnostic.c_str()]);return nil;
+                NSError *compilationError=!diagnostic.empty()?shaderFailure([NSString stringWithUTF8String:diagnostic.c_str()]):*error;
+                return finishWithoutProgram(compilationError?:shaderFailure(@"Could not compile the A540 function"));
             }
             _programs[key]=program;
             timing.record.detail|=storeCompiledFunction(program,binaryKey,_maxThreads);
@@ -4632,7 +4667,14 @@ static MTLArgument *reflectArgumentBuffer(const GPU::Compiler::ArgumentBufferLay
 
 static QcomMTLFunction *linkedAIRFunction(QcomMTLDevice *device,QcomMTLFunction *function,MTLLinkedFunctions *linked,NSError **error) {
     if(!function || function.device!=device)return nil;
-    if(function->_program && emptyLinkedFunctions(linked))return function;
+    if(emptyLinkedFunctions(linked)) {
+        if(function->_program)return function;
+        if(function->_materialize) {
+            auto native=function->_materialize(error);
+            if(native){native->_declaredName=function->_declaredName;native->_options=function->_options;}
+            return native;
+        }
+    }
     if(!function->_air || function.functionType==MTLFunctionTypeVisible) {
         if(error)*error=shaderFailure(@"Pipeline linkage requires source AIR for its stage function");return nil;
     }
@@ -4653,8 +4695,9 @@ static QcomMTLFunction *linkedAIRFunction(QcomMTLDevice *device,QcomMTLFunction 
     }
     std::vector<uint8_t> air;std::vector<QGPUProgramImage> images;std::string diagnostic;
     [device->_compilerLock lock];
-    bool ok=GPU::Compiler::linkVisibleAIR(function->_air.bytes,function->_air.length,function.name.UTF8String,sources,function->_airConstants,air,diagnostic);
-    if(ok)ok=GPU::Compiler::compileAIR(air.data(),air.size(),GPUPrograms::Registry,images,diagnostic,function.name.UTF8String,function->_airConstants);
+    const char *entryName=(function->_archiveEntryName?:function.name).UTF8String;
+    bool ok=GPU::Compiler::linkVisibleAIR(function->_air.bytes,function->_air.length,entryName,sources,function->_airConstants,air,diagnostic);
+    if(ok)ok=GPU::Compiler::compileAIR(air.data(),air.size(),GPUPrograms::Registry,images,diagnostic,entryName,function->_airConstants);
     [device->_compilerLock unlock];
     if(!ok || images.size()!=1){if(error)*error=shaderFailure([NSString stringWithUTF8String:diagnostic.c_str()]);return nil;}
     auto program=[[QcomMTLProgram alloc] initWithDevice:device image:images[0] error:error];if(!program)return nil;
@@ -4780,7 +4823,7 @@ static bool visibleTableMatches(QcomMTLBuffer *buffer,QcomMTLFunction *function)
 
 @implementation QcomMTLRenderPipeline
 + (Protocol *)metalProtocol { return @protocol(MTLRenderPipelineState); }
-- (instancetype)initWithDevice:(QcomMTLDevice *)device descriptor:(MTLRenderPipelineDescriptor *)d {
+- (instancetype)initWithDevice:(QcomMTLDevice *)device descriptor:(MTLRenderPipelineDescriptor *)d error:(NSError **)error {
     if (!(self = [super init])) return nil;
     QcomMTLFunction *vertex = [d.vertexFunction isKindOfClass:[QcomMTLFunction class]] ? (QcomMTLFunction *)d.vertexFunction : nil;
     QcomMTLFunction *fragment = [d.fragmentFunction isKindOfClass:[QcomMTLFunction class]] ? (QcomMTLFunction *)d.fragmentFunction : nil;
@@ -4795,8 +4838,9 @@ static bool visibleTableMatches(QcomMTLBuffer *buffer,QcomMTLFunction *function)
             fragment=[[QcomMTLFunction alloc] initWithDevice:device program:&program binaryKey:key];break;
         }
     }
-    vertex=linkedAIRFunction(device,vertex,d.vertexLinkedFunctions,nullptr);
-    fragment=linkedAIRFunction(device,fragment,d.fragmentLinkedFunctions,nullptr);
+    vertex=linkedAIRFunction(device,vertex,d.vertexLinkedFunctions,error);
+    if(!vertex)return nil;
+    fragment=linkedAIRFunction(device,fragment,d.fragmentLinkedFunctions,error);
     if (!vertex || !fragment || !vertex->_program || !fragment->_program || vertex.device != device || fragment.device != device ||
         vertex->_program->stage != GPU::Shader::Vertex || fragment->_program->stage != GPU::Shader::Fragment ||
         (d.rasterSampleCount!=1 && d.rasterSampleCount!=2 && d.rasterSampleCount!=4) || !d.rasterizationEnabled || d.alphaToOneEnabled ||
@@ -4857,10 +4901,10 @@ static bool visibleTableMatches(QcomMTLBuffer *buffer,QcomMTLFunction *function)
     _depthFormat=d.depthAttachmentPixelFormat;_stencilFormat=d.stencilAttachmentPixelFormat;
     self.label = d.label;_descriptor=[d copy]; return self;
 }
-- (instancetype)initWithDevice:(QcomMTLDevice *)device tileDescriptor:(MTLTileRenderPipelineDescriptor *)d {
+- (instancetype)initWithDevice:(QcomMTLDevice *)device tileDescriptor:(MTLTileRenderPipelineDescriptor *)d error:(NSError **)error {
     if(!(self=[super init]))return nil;
     QcomMTLFunction *function=[d.tileFunction isKindOfClass:[QcomMTLFunction class]]?(QcomMTLFunction *)d.tileFunction:nil;
-    function=linkedAIRFunction(device,function,d.linkedFunctions,nullptr);
+    function=linkedAIRFunction(device,function,d.linkedFunctions,error);
     if(!function || !function->_program || function.device!=device || !(function->_program->flags&QGPU_TILE_SHADER) ||
         (d.rasterSampleCount!=1 && d.rasterSampleCount!=2 && d.rasterSampleCount!=4) ||
         d.maxTotalThreadsPerThreadgroup>GPU::Shader::MaxComputeThreads ||
@@ -4922,20 +4966,21 @@ static bool visibleTableMatches(QcomMTLBuffer *buffer,QcomMTLFunction *function)
     auto entry=[self visibleStage:stage];return entry?[[QcomMTLVisibleFunctionTable alloc] initWithFunction:entry descriptor:descriptor]:nil;
 }
 - (id<MTLRenderPipelineState>)newRenderPipelineStateWithAdditionalBinaryFunctions:(NSArray<id<MTLFunction>> *)functions stage:(MTLRenderStages)stage error:(NSError **)error {
+    if(error)*error=nil;
     auto entry=[self visibleStage:stage];
     if(!entry){if(error)*error=shaderFailure(@"Invalid stage for additional visible functions");return nil;}
     MTLLinkedFunctions *linked=[MTLLinkedFunctions new];linked.functions=[(entry->_linkedTargets?:@[]) arrayByAddingObjectsFromArray:functions?:@[]];
     QcomMTLRenderPipeline *pipeline=nil;
     if(_tileDescriptor && stage==MTLRenderStageTile) {
         MTLTileRenderPipelineDescriptor *descriptor=[_tileDescriptor copy];descriptor.tileFunction=entry;descriptor.linkedFunctions=linked;
-        pipeline=[[QcomMTLRenderPipeline alloc] initWithDevice:(QcomMTLDevice *)self.device tileDescriptor:descriptor];
+        pipeline=[[QcomMTLRenderPipeline alloc] initWithDevice:(QcomMTLDevice *)self.device tileDescriptor:descriptor error:error];
     } else if(_descriptor && (stage==MTLRenderStageVertex || stage==MTLRenderStageFragment)) {
         MTLRenderPipelineDescriptor *descriptor=[_descriptor copy];
         if(stage==MTLRenderStageVertex){descriptor.vertexFunction=entry;descriptor.vertexLinkedFunctions=linked;}
         else {descriptor.fragmentFunction=entry;descriptor.fragmentLinkedFunctions=linked;}
-        pipeline=[[QcomMTLRenderPipeline alloc] initWithDevice:(QcomMTLDevice *)self.device descriptor:descriptor];
+        pipeline=[[QcomMTLRenderPipeline alloc] initWithDevice:(QcomMTLDevice *)self.device descriptor:descriptor error:error];
     }
-    if(!pipeline && error)*error=shaderFailure(@"Could not link additional visible functions");return pipeline;
+    if(!pipeline && error && !*error)*error=shaderFailure(@"Could not link additional visible functions");return pipeline;
 }
 - (BOOL)supportIndirectCommandBuffers {return _descriptor.supportIndirectCommandBuffers;}
 - (MTLResourceID)gpuResourceID { return {_tile?_tile->_program->id:(uint64_t(_vertex->_program->id)<<32)|_fragment->_program->id}; }
