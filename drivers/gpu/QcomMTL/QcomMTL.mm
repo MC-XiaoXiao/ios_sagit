@@ -2049,6 +2049,10 @@ QcomMTLLibrary *compileLibrary(QcomMTLDevice *device, NSData *data, BOOL msl, NS
 - (uint64_t)registryID { return _registryID; }
 - (BOOL)hasUnifiedMemory { return YES; }
 - (uint64_t)recommendedMaxWorkingSetSize { return _memoryLimits.clientBytes; }
+- (MTLSize)sparseTileSizeWithTextureType:(MTLTextureType)textureType pixelFormat:(MTLPixelFormat)format sampleCount:(NSUInteger)samples {
+    (void)textureType;(void)format;(void)samples;
+    return MTLSizeMake(0,0,0);
+}
 - (NSUInteger)sparseTileSizeInBytes { return 0; }
 #define QCOM_FALSE_QUERY(name) - (BOOL)name { return NO; }
 QCOM_FALSE_QUERY(isLowPower)
@@ -6231,8 +6235,9 @@ static bool makeBlitDispatch(const GPU::Blit::ComputePlan &plan,GPU::Shader::Dis
     return [self computeCommandEncoderWithDispatchType:descriptor.dispatchType];
 }
 - (id<MTLComputeCommandEncoder>)computeCommandEncoderWithDispatchType:(MTLDispatchType)dispatchType {
-    if(dispatchType==MTLDispatchTypeSerial)return [self computeCommandEncoder];
-    [self fail:failure(@"Only serial compute dispatch is supported")];return nil;
+    if(dispatchType==MTLDispatchTypeSerial || dispatchType==MTLDispatchTypeConcurrent)
+        return [self computeCommandEncoder];
+    [self fail:failure(@"Invalid compute dispatch type")];return nil;
 }
 - (id<MTLResourceStateCommandEncoder>)resourceStateCommandEncoder {
     [_condition lock];
@@ -6365,6 +6370,12 @@ bool snapshotICB(NSArray *resources,NSRange range,const uint32_t *indirect,std::
 @end
 
 @implementation QcomMTLComputeEncoder
+- (void)setImageblockWidth:(NSUInteger)width height:(NSUInteger)height {
+    (void)width;(void)height;
+    checkEncoder(_ended);
+    reportUnsupportedMetalCall(self,_cmd);
+    [NSException raise:@"APINotSupported" format:@"API is not supported"];
+}
 - (void)clearBindings {
     _pipeline.set(nil,false);
     for(auto &reference:_buffers)reference.set(nil,false);
@@ -8035,6 +8046,17 @@ bool snapshotICB(NSArray *resources,NSRange range,const uint32_t *indirect,std::
 
 @implementation QcomMTLBlitCommandEncoder
 + (Protocol *)metalProtocol { return @protocol(MTLBlitCommandEncoder); }
+// On A8/A9 these methods only record an encoder's own command stamp.
+// There is no resource read/reset and no counters-buffer write.
+- (void)getTextureAccessCounters:(id<MTLTexture>)texture region:(MTLRegion)region mipLevel:(NSUInteger)level slice:(NSUInteger)slice
+    resetCounters:(BOOL)reset countersBuffer:(id<MTLBuffer>)buffer countersBufferOffset:(NSUInteger)offset {
+    (void)texture;(void)region;(void)level;(void)slice;(void)reset;(void)buffer;(void)offset;
+    checkEncoder(_ended);
+}
+- (void)resetTextureAccessCounters:(id<MTLTexture>)texture region:(MTLRegion)region mipLevel:(NSUInteger)level slice:(NSUInteger)slice {
+    (void)texture;(void)region;(void)level;(void)slice;
+    checkEncoder(_ended);
+}
 - (instancetype)initWithBuffer:(QcomMTLCommandBuffer *)buffer {
     if ((self = [super init])) {_buffer = buffer;_scope=[[QcomMTLEncoderScope alloc] initWithBuffer:buffer];} return self;
 }

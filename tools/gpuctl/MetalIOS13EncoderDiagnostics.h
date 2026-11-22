@@ -37,7 +37,46 @@
     destinationOrigin:(MTLOrigin)destinationOrigin options:(MTLBlitOption)options;
 @end
 
+static bool metalIOS13SparseCapabilities(id<MTLDevice> device) {
+    for(const auto type:{MTLTextureType2D,MTLTextureTypeCube}) {
+        const auto tile=[device sparseTileSizeWithTextureType:type pixelFormat:MTLPixelFormatRGBA8Unorm sampleCount:1];
+        if(tile.width || tile.height || tile.depth || device.sparseTileSizeInBytes)return false;
+    }
+    auto counterBuffer=[device newBufferWithLength:32 options:MTLResourceStorageModeShared];
+    auto descriptor=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:4 height:4 mipmapped:NO];
+    auto texture=[device newTextureWithDescriptor:descriptor];
+    if(!counterBuffer.contents || !texture)return false;
+    memset(counterBuffer.contents,0xa5,counterBuffer.length);
+    auto queue=[device newCommandQueue];
+    auto command=[queue commandBuffer];
+    auto compute=[command computeCommandEncoder];
+    if(!compute || ![compute respondsToSelector:@selector(setImageblockWidth:height:)])return false;
+    bool rejected=false;
+    @try {
+        [compute setImageblockWidth:8 height:8];
+    } @catch(NSException *exception) {
+        rejected=[exception.name isEqualToString:@"APINotSupported"] && [exception.reason isEqualToString:@"API is not supported"];
+    }
+    [compute endEncoding];
+    auto blit=[command blitCommandEncoder];
+    if(!rejected || ![blit respondsToSelector:@selector(getTextureAccessCounters:region:mipLevel:slice:resetCounters:countersBuffer:countersBufferOffset:)] ||
+        ![blit respondsToSelector:@selector(resetTextureAccessCounters:region:mipLevel:slice:)])return false;
+    const auto region=MTLRegionMake2D(0,0,1,1);
+    [blit getTextureAccessCounters:texture region:region mipLevel:0 slice:0 resetCounters:YES countersBuffer:counterBuffer countersBufferOffset:8];
+    [blit resetTextureAccessCounters:texture region:region mipLevel:0 slice:0];
+    [blit fillBuffer:counterBuffer range:NSMakeRange(0,4) value:0x5a];
+    [blit endEncoding];
+    if(!completed(command))return false;
+    const auto *bytes=static_cast<const uint8_t *>(counterBuffer.contents);
+    for(NSUInteger i=0;i<counterBuffer.length;++i)if(bytes[i]!=(i<4?0x5a:0xa5))return false;
+    return true;
+}
+
 static int metalIOS13EncoderTest(id<MTLDevice> device) {
+    if(!metalIOS13SparseCapabilities(device)) {
+        fputs("iOS 13 sparse, imageblock or texture access counter behavior mismatch\n",stderr);
+        return 1;
+    }
     NSError *error=nil;
     auto library=diagnosticLibrary(device);
     auto kernel=[device newComputePipelineStateWithFunction:[library newFunctionWithName:@"add"] error:&error];
@@ -76,7 +115,7 @@ static int metalIOS13EncoderTest(id<MTLDevice> device) {
     const auto identity=second.globalTraceObjectID;
     if(!identity || second.globalTraceObjectID!=identity || second.getListIndex!=19 ||
         ![second.userDictionary[@"phase"] isEqual:@"dispatch"])return 1;
-    auto compute=[second computeCommandEncoderWithDispatchType:MTLDispatchTypeSerial];
+    auto compute=[second computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
     if(!compute || compute.dispatchType!=MTLDispatchTypeSerial || kernel.staticThreadgroupMemoryLength!=0 ||
         [kernel imageblockMemoryLengthForDimensions:MTLSizeMake(8,8,1)]!=0)return 1;
     auto computeSPI=(id<QcomIOS13ComputePipeline>)kernel;
@@ -90,6 +129,16 @@ static int metalIOS13EncoderTest(id<MTLDevice> device) {
     [compute useResource:output usage:MTLResourceUsageWrite];
     [compute setBuffer:input offset:0 atIndex:0];[compute setBuffer:output offset:0 atIndex:1];
     [compute dispatchThreadgroups:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(64,1,1)];[compute endEncoding];
+    auto descriptorOutput=[device newBufferWithLength:output.length options:MTLResourceStorageModeShared];
+    auto passDescriptor=[MTLComputePassDescriptor computePassDescriptor];
+    passDescriptor.dispatchType=MTLDispatchTypeConcurrent;
+    auto descriptorCompute=[second computeCommandEncoderWithDescriptor:passDescriptor];
+    if(!descriptorOutput || !descriptorCompute || descriptorCompute.dispatchType!=MTLDispatchTypeSerial)return 1;
+    [descriptorCompute setComputePipelineState:kernel];
+    [descriptorCompute setBuffer:input offset:0 atIndex:0];
+    [descriptorCompute setBuffer:descriptorOutput offset:0 atIndex:1];
+    [descriptorCompute dispatchThreadgroups:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(64,1,1)];
+    [descriptorCompute endEncoding];
     dispatch_sync(target,^{[second commit];[queue finish];});
     if(first.status!=MTLCommandBufferStatusCompleted)[first waitUntilCompleted];
     if(first.error || second.status!=MTLCommandBufferStatusCompleted) {
@@ -99,6 +148,15 @@ static int metalIOS13EncoderTest(id<MTLDevice> device) {
     for(NSUInteger i=0;i<64;++i)if(static_cast<const uint32_t *>(output.contents)[i]!=0x31313138) {
         fprintf(stderr,"Resource state fence GPU data mismatch at %lu\n",(unsigned long)i);return 1;
     }
+
+    if(memcmp(descriptorOutput.contents,output.contents,output.length)) {
+        fputs("Concurrent compute descriptor fallback GPU data mismatch\n",stderr);
+        return 1;
+    }
+    auto invalidDispatch=[queue commandBuffer];
+    if([invalidDispatch computeCommandEncoderWithDispatchType:MTLDispatchType(2)])return 1;
+    [invalidDispatch commit];[invalidDispatch waitUntilCompleted];
+    if(invalidDispatch.status!=MTLCommandBufferStatusError)return 1;
 
     auto expired=[queue commandBufferWithUnretainedReferences];
     auto borrow=[expired computeCommandEncoder];
@@ -192,6 +250,6 @@ static int metalIOS13EncoderTest(id<MTLDevice> device) {
         fprintf(stderr,"Late store/depth bias/plane copy GPU mismatch: depth=%g/%g/%g stencil=%u rgba=%u,%u,%u,%u\n",
             firstDepth,biased,lastDepth,static_cast<const uint8_t *>(readStencil.contents)[center],pixel[0],pixel[1],pixel[2],pixel[3]);return 1;
     }
-    puts("iOS 13 Metal encoders: queue finish, native fence, resource lifetime, late stores, depth bias, planar copy and identity vertex amplification passed");
+    puts("iOS 13 Metal encoders: queue finish, native fence, resource lifetime, late stores, depth bias, planar copy, identity vertex amplification, sparse capability ABI and concurrent fallback passed");
     return 0;
 }
