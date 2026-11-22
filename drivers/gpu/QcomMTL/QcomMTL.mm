@@ -903,9 +903,8 @@ struct QcomMTLDrawArguments {
 }
 @property (atomic, copy) NSString *label;
 - (instancetype)initWithDevice:(QcomMTLDevice *)device descriptor:(MTLTextureDescriptor *)descriptor;
-- (instancetype)initLayoutWithDescriptor:(MTLTextureDescriptor *)descriptor;
-- (instancetype)initLayoutWithDescriptor:(MTLTextureDescriptor *)descriptor tiledMemorylessBacking:(BOOL)tiled;
-- (instancetype)initLayoutWithDescriptor:(MTLTextureDescriptor *)descriptor layoutMode:(NSUInteger)mode;
+- (instancetype)initLayoutWithDescriptor:(MTLTextureDescriptor *)descriptor ownedBacking:(BOOL)owned;
+- (instancetype)initLayoutWithDescriptor:(MTLTextureDescriptor *)descriptor layoutMode:(NSUInteger)mode ownedBacking:(BOOL)owned;
 - (instancetype)initWithDevice:(QcomMTLDevice *)device descriptor:(MTLTextureDescriptor *)descriptor tiledMemorylessBacking:(BOOL)tiled;
 - (instancetype)initWithDevice:(QcomMTLDevice *)device descriptor:(MTLTextureDescriptor *)descriptor layoutMode:(NSUInteger)mode;
 - (QcomMTLTexture *)newPassBackingForQueue:(QcomMTLCommandQueue *)queue;
@@ -2354,7 +2353,7 @@ QCOM_FALSE_QUERY(supportsPrimitiveMotionBlur)
     descriptor:(MTLTextureDescriptor *)descriptor deallocator:(void (^)(void *, NSUInteger))deallocator {
     if(descriptor.storageMode!=MTLStorageModeShared ||
         descriptor.textureType==MTLTextureTypeTextureBuffer)return nil;
-    auto texture=[[QcomMTLTexture alloc] initLayoutWithDescriptor:descriptor];
+    auto texture=[[QcomMTLTexture alloc] initLayoutWithDescriptor:descriptor ownedBacking:NO];
     if(!texture || texture->_framebufferOnly || length<texture->_storageBytes)return nil;
     // Validate the complete texture layout before importing so rejected
     // descriptors leave the caller's memory and deallocator untouched.
@@ -2409,8 +2408,11 @@ QCOM_FALSE_QUERY(supportsPrimitiveMotionBlur)
     }
     const auto elementBytes=GPU::Surface::elementBytes(pixelFormat);
     const NSUInteger rowBytes=(d.width*elementBytes+63)&~NSUInteger(63);
-    const NSUInteger size=rowBytes*d.height;
-    if(size>self.maxBufferLength)return nil;
+    const GPU::Shader::Texture plane{1,0,uint32_t(d.width),uint32_t(d.height),uint32_t(rowBytes),nativeColorFormat(d.pixelFormat)};
+    GPU::Shader::TextureLayout layout;
+    if(!GPU::Shader::textureLayout(plane,layout))return nil;
+    const auto size=GPU::MetalTexture::ownedTextureBytes(plane,layout);
+    if(!size || size>self.maxBufferLength)return nil;
     return [@{(__bridge NSString *)kIOSurfaceWidth:@(d.width),(__bridge NSString *)kIOSurfaceHeight:@(d.height),
         (__bridge NSString *)kIOSurfaceBytesPerElement:@(elementBytes),(__bridge NSString *)kIOSurfaceBytesPerRow:@(rowBytes),
         (__bridge NSString *)kIOSurfaceAllocSize:@(size),(__bridge NSString *)kIOSurfacePixelFormat:@(pixelFormat)} mutableCopy];
@@ -2494,7 +2496,7 @@ QCOM_FALSE_QUERY(supportsPrimitiveMotionBlur)
 }
 - (MTLSizeAndAlign)heapTextureSizeAndAlignWithDescriptor:(MTLTextureDescriptor *)descriptor {
     if(descriptor.textureType==MTLTextureTypeTextureBuffer)return {0,0};
-    auto texture=[[QcomMTLTexture alloc] initLayoutWithDescriptor:descriptor];uint64_t bytes=0;
+    auto texture=[[QcomMTLTexture alloc] initLayoutWithDescriptor:descriptor ownedBacking:YES];uint64_t bytes=0;
     if(!texture || !GPU::MetalHeap::bufferSize(texture->_storageBytes,bytes) || bytes>self.maxBufferLength)return {0,0};
     return {NSUInteger(bytes),NSUInteger(GPU::MetalHeap::Alignment)};
 }
@@ -2963,7 +2965,7 @@ static void reportUnsupportedMetalCall(id object,SEL selector) {
     if(placement!=(_type==MTLHeapTypePlacement))return nil;MTLResourceOptions effective=0;
     if(!d || d.textureType==MTLTextureTypeTextureBuffer || ![self options:d.resourceOptions effective:&effective])return nil;
     if(d.pixelFormat==MTLPixelFormatDepth16Unorm && !__atomic_load_n(&((QcomMTLDevice *)self.device)->_depth16Enabled,__ATOMIC_RELAXED))return nil;
-    auto texture=[[QcomMTLTexture alloc] initLayoutWithDescriptor:d];uint64_t bytes=0;
+    auto texture=[[QcomMTLTexture alloc] initLayoutWithDescriptor:d ownedBacking:YES];uint64_t bytes=0;
     if(!texture || !GPU::MetalHeap::bufferSize(texture->_storageBytes,bytes))return nil;
     auto allocation=[self allocationWithBytes:NSUInteger(bytes) offset:offset];if(!allocation)return nil;
     texture->_backing=[[QcomMTLBuffer alloc] initWithRoot:_backing allocation:allocation length:texture->_storageBytes options:effective];
@@ -3304,10 +3306,10 @@ static void reportUnsupportedMetalCall(id object,SEL selector) {
     MTLTextureDescriptor *d=[descriptor copy];
     if(!d || d.textureType==MTLTextureTypeTextureBuffer || !colorFormat(d.pixelFormat) || d.sampleCount!=1 || d.storageMode==MTLStorageModeMemoryless)return nil;
     // The adapter has one linear storage interpretation for both flags. Reuse
-    // the actual texture allocator's checked layout without allocating a GPU
+    // the external texture's checked layout without allocating a GPU
     // resource. Descriptor mutation after this call cannot change the object.
     if(!heapOrBufferBacked && __atomic_load_n(&device->_colorTilingEnabled,__ATOMIC_RELAXED) && colorTilingEligible(d))return nil;
-    auto shape=[[QcomMTLTexture alloc] initLayoutWithDescriptor:d];
+    auto shape=[[QcomMTLTexture alloc] initLayoutWithDescriptor:d ownedBacking:NO];
     if(!shape || shape->_storageBytes>device.maxBufferLength)return nil;
     GPU::Shader::Texture plane{1,0,uint32_t(shape->_width),uint32_t(shape->_height),uint32_t(shape->_pitch),
         nativeColorFormat(shape->_format),uint32_t(shape->_levels),shape->_swizzle,
@@ -3371,13 +3373,10 @@ static void reportUnsupportedMetalCall(id object,SEL selector) {
     _levels=_layers=_samples=1;_type=d.textureType;_layerStride=_layout.layerStride;_minSliceStride=plane.minSliceStride;
     return self;
 }
-- (instancetype)initLayoutWithDescriptor:(MTLTextureDescriptor *)d {
-    return [self initLayoutWithDescriptor:d tiledMemorylessBacking:NO];
+- (instancetype)initLayoutWithDescriptor:(MTLTextureDescriptor *)d ownedBacking:(BOOL)owned {
+    return [self initLayoutWithDescriptor:d layoutMode:0 ownedBacking:owned];
 }
-- (instancetype)initLayoutWithDescriptor:(MTLTextureDescriptor *)d tiledMemorylessBacking:(BOOL)tiledBacking {
-    return [self initLayoutWithDescriptor:d layoutMode:tiledBacking?3:0];
-}
-- (instancetype)initLayoutWithDescriptor:(MTLTextureDescriptor *)d layoutMode:(NSUInteger)mode {
+- (instancetype)initLayoutWithDescriptor:(MTLTextureDescriptor *)d layoutMode:(NSUInteger)mode ownedBacking:(BOOL)owned {
     if (!(self = [super init])) return nil;
     const bool colorTiled=mode==GPU::Shader::ColorTiledLayout;
     if((mode && mode!=3 && !colorTiled) || (colorTiled && !colorTilingEligible(d)))return nil;
@@ -3418,7 +3417,8 @@ static void reportUnsupportedMetalCall(id object,SEL selector) {
     if (color) {
         GPU::Shader::Texture plane{1,0,uint32_t(_width),uint32_t(_height),uint32_t(_pitch),nativeColorFormat(_format),uint32_t(_levels),_swizzle,
             uint32_t(arrayTextureType(_type)?_layers:0),0,uint32_t(cubeTextureType(_type)),uint32_t(_samples>1?_samples:0),uint32_t(_depth),uint32_t(_minSliceStride)};
-        if (!GPU::Shader::textureLayout(plane,_layout)) return nil;bytes=_layout.bytes;_layerStride=_layout.layerStride;
+        if (!GPU::Shader::textureLayout(plane,_layout)) return nil;
+        bytes=owned?GPU::MetalTexture::ownedTextureBytes(plane,_layout):_layout.bytes;_layerStride=_layout.layerStride;
         if(_depth)_minSliceStride=_layout.level[_layout.levels-1].sliceStride;
     } else {
         GPU::Shader::Texture plane{1,0,uint32_t(_width),uint32_t(_height),uint32_t(_pitch),
@@ -3432,7 +3432,7 @@ static void reportUnsupportedMetalCall(id object,SEL selector) {
             _stencilOffset=bytes;_stencilLayerStride=stencil.layerStride;bytes+=stencil.bytes;
         } else if(stencilFormat(_format))_stencilLayerStride=_layerStride;
     }
-    if(bytes>GPU::MaxBufferBytes)return nil;_storageBytes=bytes;return self;
+    if(!bytes || bytes>GPU::MaxBufferBytes)return nil;_storageBytes=bytes;return self;
 }
 - (instancetype)initWithDevice:(QcomMTLDevice *)device descriptor:(MTLTextureDescriptor *)d {
     const bool tiled=__atomic_load_n(&device->_colorTilingEnabled,__ATOMIC_RELAXED) && colorTilingEligible(d);
@@ -3444,7 +3444,7 @@ static void reportUnsupportedMetalCall(id object,SEL selector) {
 - (instancetype)initWithDevice:(QcomMTLDevice *)device descriptor:(MTLTextureDescriptor *)d layoutMode:(NSUInteger)mode {
     if((d.pixelFormat==MTLPixelFormatDepth16Unorm && !__atomic_load_n(&device->_depth16Enabled,__ATOMIC_RELAXED)) ||
         (d.textureType==MTLTextureTypeTextureBuffer && !device->_textureBuffers))return nil;
-    if(!(self=[self initLayoutWithDescriptor:d layoutMode:mode]) || _storageBytes>device.maxBufferLength)return nil;
+    if(!(self=[self initLayoutWithDescriptor:d layoutMode:mode ownedBacking:YES]) || _storageBytes>device.maxBufferLength)return nil;
     if(_memoryless) {
         _memorylessDevice=device;_passBackingLock=[NSLock new];
         _passBackings=[NSMapTable weakToStrongObjectsMapTable];return self;

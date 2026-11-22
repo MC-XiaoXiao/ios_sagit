@@ -8,6 +8,19 @@ constexpr uint32_t LinearTextureAlignment=64;
 inline uint32_t linearTextureAlignment(uint32_t format) {
     return Shader::colorFormat(format)?LinearTextureAlignment:0;
 }
+// Mesa fdl5_layout rounds the last linear mip to 32 rows for hardware
+// over-fetch. Keep the existing rows and strides for addressing texels and
+// reserve any missing tail only at the end of a driver-owned allocation.
+inline uint64_t ownedTextureBytes(const Shader::Texture &texture,const Shader::TextureLayout &layout) {
+    uint64_t bytes=layout.bytes;
+    if(layout.levels==1 && !texture.depth && !Shader::textureTileMode(texture) && !Shader::textureBufferLayout(texture)) {
+        const auto rows=Shader::formatBlockRows(texture.height,texture.format);
+        const auto extraRows=((rows+31)&~31u)-rows;
+        const auto paddedEnd=uint64_t(layout.accessBytes)+uint64_t(extraRows)*texture.pitch;
+        if(paddedEnd>bytes)bytes=paddedEnd;
+    }
+    return bytes<=MaxBufferBytes?bytes:0;
+}
 // The buffer owns the allocation and its resource ID. A linear view reserves
 // no new IOVA or storage; the same plane reaches the normal kernel validator.
 inline bool bufferTexture(uint32_t resource,uint64_t bufferBytes,uint64_t offset,
