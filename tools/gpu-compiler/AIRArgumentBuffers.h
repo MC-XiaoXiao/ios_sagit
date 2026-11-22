@@ -6,7 +6,7 @@ constexpr unsigned MaxArgumentBufferFields=64;
 
 struct AIRArgumentBufferPlan {
     std::vector<ArgumentBufferLayout> layouts;
-    std::map<LLVMValueRef,ArgumentBufferMember> pointerLoads;
+    std::map<LLVMValueRef,ArgumentBufferMember> resourceLoads;
 };
 
 uint64_t argumentFieldOffset(LLVMTargetDataRef layout,LLVMValueRef instruction,uint64_t offset) {
@@ -65,17 +65,28 @@ void argumentBufferUses(LLVMTargetDataRef layout,LLVMValueRef argument,
                 return item.second>=candidate.offset && bytes<=candidate.bytes &&
                     item.second-candidate.offset<=candidate.bytes-bytes;
             });
-            if(field==buffer.members.end() || pointer!=field->pointer)
+            if(field==buffer.members.end() || pointer!=(field->kind!=ArgumentResource::Constant))
                 fail("argument-buffer load crosses a field or reads resource bytes");
             if(pointer) {
                 const auto space=LLVMGetPointerAddressSpace(type);
-                if(item.second!=field->offset || bytes!=field->bytes || (space!=1 && space!=2) ||
-                    (space==2 && !field->readOnly))fail("argument-buffer resource address space");
+                const bool validSpace=field->kind==ArgumentResource::Texture?space==1:
+                    field->kind==ArgumentResource::Sampler?space==2:
+                    space==1 || (space==2 && field->readOnly);
+                if(item.second!=field->offset || bytes!=field->bytes || !validSpace)fail("argument-buffer resource address space");
                 if(loads[field->index].size()>=1024)fail("argument-buffer resource load limit");
                 loads[field->index].push_back(user);
             }
         }
     }
+}
+
+GraphicsTextureBindings airTextureSlots(const std::vector<LLVMValueRef> &declarations) {
+    GraphicsTextureBindings slots;
+    for(auto md:declarations)
+        if(AIRSpecialization::enabled(md) && has(md,"air.texture") &&
+            !slots.add(number(field(md,"air.location_index"))))fail("NIR texture slots");
+    slots.prepare();
+    return slots;
 }
 
 AIRArgumentBufferPlan airArgumentBufferPlan(LLVMValueRef function,LLVMTargetDataRef layout,
@@ -102,7 +113,8 @@ AIRArgumentBufferPlan airArgumentBufferPlan(LLVMValueRef function,LLVMTargetData
         auto members=node(field(metadata,"air.struct_type_info"));
         if(members.empty() || members.size()%7 || members.size()/7>MaxArgumentBufferFields)
             fail("argument-buffer fields require the iOS 13 static layout");
-        ArgumentBufferLayout buffer{unsigned(binding),unsigned(length),unsigned(alignment),{}};
+        ArgumentBufferLayout buffer{unsigned(binding),unsigned(length),unsigned(alignment),{},
+            text(field(metadata,"air.arg_name")),LLVMGetFirstUse(argument)!=nullptr};
         unsigned end=0;
         std::set<unsigned> indices;
         for(size_t i=0;i<members.size();i+=7) {
@@ -112,20 +124,47 @@ AIRArgumentBufferPlan airArgumentBufferPlan(LLVMValueRef function,LLVMTargetData
                 text(members[i+5])!="air.indirect_argument")fail("argument-buffer member range or nested layout");
             auto description=members[i+6];
             const auto index=number(field(description,"air.location_index"));
-            if(index>=MaxArgumentBufferFields || !indices.insert(unsigned(index)).second)
+            if(index>UINT32_MAX || !indices.insert(unsigned(index)).second)
                 fail("argument-buffer argument index");
             ArgumentBufferMember member{};
             member.index=unsigned(index);member.offset=unsigned(offset);member.bytes=unsigned(bytes);
+            member.name=text(members[i+4]);
+            const auto spelling=text(members[i+3]);
+            member.metalDataType=constantType(spelling);
+            for(auto matrix:{"float","half"}) {
+                size_t prefix=std::strlen(matrix);
+                if(spelling.size()==prefix+3 && spelling.compare(0,prefix,matrix)==0 &&
+                    spelling[prefix]>='2' && spelling[prefix]<='4' && spelling[prefix+1]=='x' &&
+                    spelling[prefix+2]>='2' && spelling[prefix+2]<='4')
+                    member.metalDataType=(prefix==5?7u:20u)+3u*(spelling[prefix]-'2')+(spelling[prefix+2]-'2');
+            }
             if(!has(description,"air.indirect_constant")) {
-                if(!has(description,"air.buffer") || bytes!=8 || offset%8 || alignment<8 ||
-                    (!has(description,"air.read") && !has(description,"air.read_write") && !has(description,"air.write")))
-                    fail("argument-buffer resource type");
-                const auto stride=number(field(description,"air.arg_type_size"));
-                const auto resourceAlignment=number(field(description,"air.arg_type_align_size"));
-                if(!stride || stride>UINT32_MAX || !resourceAlignment || resourceAlignment>stride ||
-                    (resourceAlignment&(resourceAlignment-1)))fail("argument-buffer resource layout");
-                member.pointer=true;member.readOnly=has(description,"air.read");
-                member.stride=unsigned(stride);member.bufferAlignment=unsigned(resourceAlignment);
+                if(bytes!=8 || offset%8 || alignment<8)fail("argument-buffer resource layout");
+                if(has(description,"air.texture")) {
+                    AIRTextureBinding texture;
+                    if(!airTextureMetadata(text(field(description,"air.arg_type_name")),texture) ||
+                        (texture.access!=1 && texture.access!=4))
+                        fail("argument-buffer texture must be read-only");
+                    member.kind=ArgumentResource::Texture;
+                    member.textureShape=texture.shape;member.textureAccess=texture.access;
+                    member.half=texture.half;member.unsignedInteger=texture.unsignedInteger;
+                } else if(has(description,"air.sampler")) {
+                    if(text(field(description,"air.arg_type_name"))!="sampler")
+                        fail("argument-buffer sampler type");
+                    member.kind=ArgumentResource::Sampler;
+                } else {
+                    if(!has(description,"air.buffer") ||
+                        (!has(description,"air.read") && !has(description,"air.read_write") && !has(description,"air.write")))
+                        fail("argument-buffer resource type");
+                    const auto stride=number(field(description,"air.arg_type_size"));
+                    const auto resourceAlignment=number(field(description,"air.arg_type_align_size"));
+                    if(!stride || stride>UINT32_MAX || !resourceAlignment || resourceAlignment>stride ||
+                        (resourceAlignment&(resourceAlignment-1)))fail("argument-buffer buffer layout");
+                    member.kind=ArgumentResource::Buffer;member.readOnly=has(description,"air.read");
+                    member.bufferAccess=member.readOnly?0u:has(description,"air.read_write")?1u:2u;
+                    if(has(description,"air.struct_type_info"))member.metalDataType=1; // MTLDataTypeStruct
+                    member.stride=unsigned(stride);member.bufferAlignment=unsigned(resourceAlignment);
+                }
             }
             end=unsigned(offset+bytes);
             buffer.members.push_back(member);
@@ -133,9 +172,21 @@ AIRArgumentBufferPlan airArgumentBufferPlan(LLVMValueRef function,LLVMTargetData
         arguments.push_back(argument);
         out.layouts.push_back(std::move(buffer));
     }
-    if(!out.layouts.empty())for(auto metadata:declarations)
-        if(has(metadata,"air.visible_function_table") && AIRSpecialization::enabled(metadata))
-            fail("argument buffers cannot be combined with visible function tables");
+    if(out.layouts.empty())return out;
+    const auto textures=airTextureSlots(declarations);
+    uint32_t textureMask=0,samplerMask=0;
+    for(auto metadata:declarations) {
+        if(!AIRSpecialization::enabled(metadata))continue;
+        if(has(metadata,"air.visible_function_table") || has(metadata,"air.imageblock"))
+            fail("argument buffers cannot be combined with function tables or imageblocks");
+        if(has(metadata,"air.texture")) {
+            textureMask|=1u<<textures.physical(number(field(metadata,"air.location_index")));
+        } else if(has(metadata,"air.sampler")) {
+            const auto slot=number(field(metadata,"air.location_index"));
+            if(slot>=QGPU_COMPUTE_IMAGE_COUNT)fail("argument-buffer direct sampler slot");
+            samplerMask|=1u<<slot;
+        }
+    }
     for(size_t i=0;i<out.layouts.size();++i) {
         auto &buffer=out.layouts[i];
         std::map<unsigned,std::vector<LLVMValueRef>> loads;
@@ -143,14 +194,25 @@ AIRArgumentBufferPlan airArgumentBufferPlan(LLVMValueRef function,LLVMTargetData
         for(auto &member:buffer.members) {
             auto loaded=loads.find(member.index);
             if(loaded==loads.end())continue;
-            unsigned logical=QGPU_METAL_BUFFER_BINDING_COUNT;
-            do {
-                if(!logical)fail("argument-buffer logical slot limit");
-                --logical;
-            } while(slots.physical(logical)!=Shader::MaxBindings);
-            if(slots.add(logical)==Shader::MaxBindings)fail("argument-buffer native slot limit");
-            member.bufferSlot=logical;
-            for(auto load:loaded->second)out.pointerLoads.emplace(load,member);
+            if(member.kind==ArgumentResource::Buffer) {
+                unsigned logical=QGPU_METAL_BUFFER_BINDING_COUNT;
+                do {
+                    if(!logical)fail("argument-buffer logical slot limit");
+                    --logical;
+                } while(slots.physical(logical)!=Shader::MaxBindings);
+                if(slots.add(logical)==Shader::MaxBindings)fail("argument-buffer native buffer limit");
+                member.slot=logical;
+            } else {
+                auto &occupied=member.kind==ArgumentResource::Texture?textureMask:samplerMask;
+                unsigned slot=QGPU_COMPUTE_IMAGE_COUNT;
+                do {
+                    if(!slot)fail("argument-buffer native image or sampler limit");
+                    --slot;
+                } while(occupied&(1u<<slot));
+                occupied|=1u<<slot;
+                member.slot=slot;
+            }
+            for(auto load:loaded->second)out.resourceLoads.emplace(load,member);
         }
     }
     return out;

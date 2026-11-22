@@ -1386,17 +1386,24 @@ void Direct::interface(LLVMValueRef metadata) {
         fail("NIR entry metadata");
     auto declarations = node(desc[2]);
     bufferSlots=airBufferBindings(f,declarations);
-    argumentResources=airArgumentBufferPlan(f,layout,declarations,stage,bufferSlots).pointerLoads;
+    argumentResources=airArgumentBufferPlan(f,layout,declarations,stage,bufferSlots).resourceLoads;
     if(!argumentResources.empty())for(auto block=LLVMGetFirstBasicBlock(f);block;block=LLVMGetNextBasicBlock(block))
         for(auto instruction=LLVMGetFirstInstruction(block);instruction;instruction=LLVMGetNextInstruction(instruction)) {
             auto resource=argumentResources.find(instruction);
             if(resource==argumentResources.end())continue;
             const auto &member=resource->second;
-            const unsigned slot=bufferSlots.physical(member.bufferSlot);
-            const unsigned stride=member.stride==2 || member.stride==8 || member.stride==16?member.stride:4;
-            rootIDs[instruction]=rootIDs.size()+1;
-            buffers[instruction]={slot,stride,member.readOnly};
-            reflection.strides[slot]=stride;
+            if(member.kind==ArgumentResource::Texture) {
+                textures[instruction]={member.slot,member.textureAccess,member.textureShape,member.half,member.unsignedInteger};
+                if(member.unsignedInteger)reflection.imageUintMask|=1u<<member.slot;
+            } else if(member.kind==ArgumentResource::Sampler) {
+                samplers[instruction]=member.slot;
+            } else {
+                const unsigned slot=bufferSlots.physical(member.slot);
+                const unsigned stride=member.stride==2 || member.stride==8 || member.stride==16?member.stride:4;
+                rootIDs[instruction]=rootIDs.size()+1;
+                buffers[instruction]={slot,stride,member.readOnly};
+                reflection.strides[slot]=stride;
+            }
         }
     auto result = LLVMGetReturnType(LLVMGlobalGetValueType(f));
     auto out = node(desc[1]);
@@ -1474,12 +1481,7 @@ void Direct::interface(LLVMValueRef metadata) {
         nir_store_var(&b, pointSize, nir_imm_float(&b, 1.0f), 1);
     }
 
-    GraphicsTextureBindings textureSlots;
-    for (auto md : declarations)
-        if (AIRSpecialization::enabled(md) && has(md, "air.texture"))
-            if (!textureSlots.add(number(field(md, "air.location_index"))))
-                fail("NIR texture slots");
-    textureSlots.prepare();
+    const auto textureSlots=airTextureSlots(declarations);
     reflection.textureBindings = textureSlots.encoding();
     uint32_t occupied=0;
     for(auto md:declarations)if(AIRSpecialization::enabled(md) && has(md,"air.texture")) {
@@ -2347,10 +2349,16 @@ void Direct::instruction(LLVMValueRef i) {
         return;
     }
     if (op == LLVMLoad || op == LLVMStore) {
-        if(op==LLVMLoad && argumentResources.count(i)) {
+        if(auto member=argumentResources.find(i);op==LLVMLoad && member!=argumentResources.end()) {
             // The CPU encoder resolves this field to an ordinary bounded
             // storage binding. The shader never dereferences encoded bytes.
-            NV resource;resource.kind=NV::Pointer;resource.root=i;resource.def=addr(0);
+            NV resource;resource.root=i;
+            switch(member->second.kind) {
+                case ArgumentResource::Texture:resource.kind=NV::Texture;break;
+                case ArgumentResource::Sampler:resource.kind=NV::Sampler;break;
+                case ArgumentResource::Buffer:resource.kind=NV::Pointer;resource.def=addr(0);break;
+                case ArgumentResource::Constant:fail("NIR inline field resolved as a resource");
+            }
             set(i,resource);
             return;
         }

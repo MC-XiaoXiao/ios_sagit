@@ -313,6 +313,7 @@ __attribute__((visibility("default")))
     GPU::MetalUpload::Pool<> _inlinePool;
     NSLock *_compilerLock;
     NSMapTable<NSString *, id> *_libraryCache;
+    NSMapTable<NSData *,NSObject *> *_argumentSamplerPool;
     uint32_t _batchVersion,_batchCommandLimit,_commandShmemBytes;
     BOOL _jit,_batchShaders,_mixedBatchShaders,_pipelinedAdmission,_completionNotifications,_surfaceFences,_gmemSupported,_tiledMemoryless,_fenceDependencies,_localEventDependencies;
     uint32_t _gmemMode;
@@ -450,6 +451,7 @@ public:
 typedef NSError * (^QcomMTLICBAction)(NSArray *resources,const uint32_t *range,
     QcomMTLCommandBuffer *__autoreleasing *recording);
 
+using GPU::Compiler::ArgumentResource;
 struct QcomMTLArgumentDispatch {
     struct Parent {
         MetalLifetime::Reference<QcomMTLBuffer *> buffer;
@@ -464,7 +466,19 @@ struct QcomMTLArgumentDispatch {
     std::vector<Parent> parents;
     std::vector<Slot> slots;
     std::vector<GPU::Shader::Texture> stagedImages;
-    uint32_t active=0;
+    const GPU::Shader::Program *program=nullptr;
+    uint32_t buffers=0,textures=0,samplers=0;
+    bool uses(const GPU::Compiler::ArgumentBufferMember &field) const {
+        if(field.slot==UINT32_MAX)return false;
+        uint32_t mask=0;
+        switch(field.kind) {
+            case ArgumentResource::Buffer:mask=buffers;break;
+            case ArgumentResource::Texture:mask=textures;break;
+            case ArgumentResource::Sampler:mask=samplers;break;
+            case ArgumentResource::Constant:return false;
+        }
+        return mask&(1u<<field.slot);
+    }
 };
 
 @interface QcomMTLOperation : NSObject {
@@ -505,7 +519,7 @@ struct QcomMTLArgumentDispatch {
 @property (nonatomic) BOOL signalFence, fenceSubscribed, barrier;
 - (void)configureRetainedReferences:(BOOL)retained;
 - (NSArray *)copyLiveResourcesWithValidity:(BOOL *)valid;
-- (void)appendArgumentResource:(QcomMTLBuffer *)resource;
+- (void)appendArgumentResource:(id)resource;
 @end
 @implementation QcomMTLOperation
 - (QcomMTLBuffer *)source { return _sourceReference.get(); }
@@ -548,7 +562,7 @@ struct QcomMTLArgumentDispatch {
     if(event)[live addObject:event];if(fence)[live addObject:fence];
     if(_resources)[live addObjectsFromArray:_resources];return live;
 }
-- (void)appendArgumentResource:(QcomMTLBuffer *)resource {
+- (void)appendArgumentResource:(id)resource {
     if(_borrowed) {
         MetalLifetime::Reference<id> reference;reference.set(resource,false);
         _borrowedResources.push_back(reference);
@@ -858,7 +872,7 @@ struct QcomMTLArgumentDispatch {
 @end
 
 @interface QcomMTLSampler : QcomMTLObject <MTLSamplerState> {
-@public QcomMTLDevice *_owner; GPU::Shader::Sampler _state;
+@public QcomMTLDevice *_owner; GPU::Shader::Sampler _state; id _argumentSamplerToken;
 }
 @property (atomic, strong) NSString *label;
 - (instancetype)initWithDevice:(QcomMTLDevice *)device descriptor:(MTLSamplerDescriptor *)descriptor;
@@ -889,7 +903,7 @@ struct QcomMTLArgumentDispatch {
 @end
 
 @interface QcomMTLArgumentBinding : NSObject {
-@public __weak QcomMTLBuffer *_buffer; NSUInteger _offset; uint64_t _value;
+@public __weak id _resource; ArgumentResource _kind; NSUInteger _offset; uint64_t _value;
 }
 @end
 
@@ -909,6 +923,7 @@ struct QcomMTLArgumentDispatch {
 - (id<MTLFunction>)functionWithName:(NSString *)name values:(MTLFunctionConstantValues *)values specialized:(BOOL)specialized
     archives:(NSArray *)archives failOnMiss:(BOOL)fail error:(NSError **)error;
 - (QcomMTLLibrary *)withMaxThreads:(NSUInteger)limit;
+- (BOOL)reflectRawArgumentBuffers:(NSData *)data identity:(NSData *)identity error:(NSError **)error;
 @end
 
 @interface QcomMTLFunctionHandle : QcomMTLObject <MTLFunctionHandle> {
@@ -1690,7 +1705,11 @@ QcomMTLLibrary *compileLibrary(QcomMTLDevice *device, NSData *data, BOOL msl, NS
             const std::vector<GPU::Compiler::FunctionConstantValue> constants;
             for(size_t i=0;i<images.size();++i)captureNativeShader(device,entries[i],images[i],origin,constants,msl?"msl":compileInfo.route==GPU::Compiler::AIRRoute::NIR?"air-nir":"air");
         }
-        if (ok) library = [[QcomMTLLibrary alloc] initWithDevice:device images:images error:error];
+        if (ok) {
+            library=[[QcomMTLLibrary alloc] initWithDevice:device images:images error:error];
+            if(!msl && library && ![library reflectRawArgumentBuffers:data identity:ownedIdentity error:error])
+                library=nil;
+        }
         else if (error) *error = shaderFailure([NSString stringWithUTF8String:diagnostic.c_str()] ?: @"Shader compilation failed");
         if (library) {
             if (device->_libraryCache.count >= GPU::JIT::MaxPrograms) [device->_libraryCache removeAllObjects];
@@ -1895,6 +1914,7 @@ QcomMTLLibrary *compileLibrary(QcomMTLDevice *device, NSData *data, BOOL msl, NS
     _transportLock = [NSLock new];_dependencyLock=[NSLock new];_inlinePoolLock=[NSLock new];
     _nativeWaiters=[NSHashTable weakObjectsHashTable];_nativeQueues=[NSHashTable weakObjectsHashTable];
     _compilerLock = [NSLock new]; _libraryCache = [NSMapTable strongToWeakObjectsMapTable];
+    _argumentSamplerPool=[NSMapTable strongToWeakObjectsMapTable];
     if (!IOObjectConformsTo(service, "QcomGPU")) {
         if (error) *error = failure(@"The service is not a QcomGPU accelerator"); return nil;
     }
@@ -2076,14 +2096,14 @@ QCOM_FALSE_QUERY(supportsRaytracing)
 QCOM_FALSE_QUERY(supportsRaytracingFromRender)
 QCOM_FALSE_QUERY(supportsPrimitiveMotionBlur)
 #undef QCOM_FALSE_QUERY
-@dynamic argumentBuffersSupport; // No tier is valid until argument encoding exists.
+@dynamic argumentBuffersSupport; // The bounded compute profile does not cover a complete Metal tier.
 - (NSUInteger)maxBufferLength { return _memoryLimits.resourceBytes; }
 - (NSUInteger)currentAllocatedSize {
     [_transportLock lock]; NSUInteger bytes = _allocated; [_transportLock unlock]; return bytes;
 }
 - (MTLSize)maxThreadsPerThreadgroup { return MTLSizeMake(GPU::Shader::MaxComputeThreads, GPU::Shader::MaxComputeThreads, 64); }
 - (NSUInteger)maxThreadgroupMemoryLength { return QGPU_MAX_THREADGROUP_BYTES; }
-- (NSUInteger)maxArgumentBufferSamplerCount { return 0; }
+- (NSUInteger)maxArgumentBufferSamplerCount { return _jit?96:0; }
 - (MTLReadWriteTextureTier)readWriteTextureSupport { return MTLReadWriteTextureTierNone; }
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
@@ -2249,7 +2269,7 @@ QCOM_FALSE_QUERY(supportsPrimitiveMotionBlur)
     NSMutableDictionary<NSNumber *,MTLArgumentDescriptor *> *fields=[NSMutableDictionary new];
     for(MTLArgumentDescriptor *descriptor in arguments) {
         if(![descriptor isKindOfClass:[MTLArgumentDescriptor class]] || descriptor.arrayLength>1 ||
-            descriptor.index>=64 || fields[@(descriptor.index)])return nil;
+            descriptor.index>UINT32_MAX || fields[@(descriptor.index)])return nil;
         fields[@(descriptor.index)]=descriptor;
     }
     GPU::Compiler::ArgumentBufferLayout layout{};
@@ -2257,14 +2277,29 @@ QCOM_FALSE_QUERY(supportsPrimitiveMotionBlur)
     for(NSNumber *slot in [[fields allKeys] sortedArrayUsingSelector:@selector(compare:)]) {
         auto descriptor=fields[slot];
         GPU::Compiler::ArgumentBufferMember field{};
-        field.index=slot.unsignedIntValue;field.pointer=descriptor.dataType==MTLDataTypePointer;
+        field.index=slot.unsignedIntValue;
         uint64_t alignment=8;
-        if(field.pointer) {
+        if(descriptor.dataType==MTLDataTypePointer) {
+            field.kind=ArgumentResource::Buffer;
             if(descriptor.constantBlockAlignment)return nil;
             field.bytes=8;
             // A descriptor does not declare the pointee type. The AIR
             // layout supplies its actual stride and access at dispatch.
             field.bufferAlignment=1;field.stride=1;
+        } else if(descriptor.dataType==MTLDataTypeTexture || descriptor.dataType==MTLDataTypeSampler) {
+            if(descriptor.constantBlockAlignment || descriptor.access!=MTLBindingAccessReadOnly)return nil;
+            field.bytes=8;
+            field.kind=descriptor.dataType==MTLDataTypeTexture?ArgumentResource::Texture:ArgumentResource::Sampler;
+            if(field.kind==ArgumentResource::Texture) {
+                switch(descriptor.textureType) {
+                    case MTLTextureType2D:field.textureShape=0;break;
+                    case MTLTextureType2DArray:field.textureShape=1;break;
+                    case MTLTextureTypeCube:field.textureShape=2;break;
+                    case MTLTextureTypeCubeArray:field.textureShape=3;break;
+                    case MTLTextureType3D:field.textureShape=8;break;
+                    default:return nil;
+                }
+            }
         } else {
             auto shape=GPU::Compiler::constantShape(uint32_t(descriptor.dataType));
             if(!shape.bits)return nil;
@@ -3498,12 +3533,24 @@ static void reportUnsupportedMetalCall(id object,SEL selector) {
         d.magFilter > MTLSamplerMinMagFilterLinear || d.mipFilter > MTLSamplerMipFilterLinear ||
         !d.maxAnisotropy || d.maxAnisotropy>16 || d.sAddressMode>MTLSamplerAddressModeClampToBorderColor ||
         d.tAddressMode>MTLSamplerAddressModeClampToBorderColor || d.rAddressMode>MTLSamplerAddressModeClampToBorderColor || d.borderColor>MTLSamplerBorderColorOpaqueWhite ||
-        d.compareFunction > MTLCompareFunctionAlways || d.supportArgumentBuffers || !__builtin_isfinite(d.lodMinClamp) ||
+        d.compareFunction > MTLCompareFunctionAlways || !__builtin_isfinite(d.lodMinClamp) ||
         !__builtin_isfinite(d.lodMaxClamp) || d.lodMinClamp<0 || d.lodMaxClamp<d.lodMinClamp) return nil;
     _owner = device;_state={uint32_t(d.minFilter)|(uint32_t(d.magFilter)<<1)|(uint32_t(d.mipFilter)<<2)|(uint32_t(d.compareFunction)<<8),
         uint32_t(MIN(d.lodMinClamp,4095.0f/256)*256),uint32_t(MIN(d.lodMaxClamp,4095.0f/256)*256),
         uint32_t(d.sAddressMode)|(uint32_t(d.tAddressMode)<<3)|(uint32_t(d.rAddressMode)<<6),uint32_t(d.maxAnisotropy),uint32_t(d.borderColor),uint32_t(d.normalizedCoordinates)};
     if(!GPU::Shader::validSampler(_state))return nil;
+    if(d.supportArgumentBuffers) {
+        auto pool=device->_argumentSamplerPool;
+        auto key=[NSData dataWithBytes:&_state length:sizeof(_state)];
+        @synchronized(pool) {
+            _argumentSamplerToken=[pool objectForKey:key];
+            if(!_argumentSamplerToken) {
+                if(pool.objectEnumerator.allObjects.count>=device.maxArgumentBufferSamplerCount)return nil;
+                _argumentSamplerToken=[NSObject new];
+                [pool setObject:_argumentSamplerToken forKey:key];
+            }
+        }
+    }
     self.label = d.label; return self;
 }
 - (id<MTLDevice>)device { return _owner; }
@@ -3525,40 +3572,77 @@ bool validArgumentMemory(QcomMTLBuffer *buffer,NSUInteger offset,const GPU::Comp
     // writable allocation. External aliases cannot preserve that invariant.
     return !root->_clientBytes && !root->_surface && buffer.contents && [buffer nativeNonVolatile];
 }
+constexpr unsigned ArgumentMetalSlots=QGPU_METAL_BUFFER_BINDING_COUNT;
+struct ResolvedArgumentResources {
+    QcomMTLBuffer * __strong buffers[ArgumentMetalSlots]={};
+    QcomMTLTexture * __strong textures[QGPU_COMPUTE_IMAGE_COUNT]={};
+    QcomMTLSampler * __strong samplers[QGPU_COMPUTE_IMAGE_COUNT]={};
+    NSUInteger offsets[ArgumentMetalSlots]={};
+};
+
+bool argumentTextureType(QcomMTLTexture *texture,unsigned shape) {
+    switch(shape) {
+        case 0:return texture.textureType==MTLTextureType2D;
+        case 1:return texture.textureType==MTLTextureType2DArray;
+        case 2:return texture.textureType==MTLTextureTypeCube;
+        case 3:return texture.textureType==MTLTextureTypeCubeArray;
+        case 8:return texture.textureType==MTLTextureType3D;
+        default:return false;
+    }
+}
+
 bool snapshotArgumentResources(QcomMTLBuffer *buffer,NSUInteger offset,const GPU::Compiler::ArgumentBufferLayout &layout,
-    uint32_t active,QcomMTLBuffer * __strong (&resources)[QGPU_METAL_BUFFER_BINDING_COUNT],
-    NSUInteger (&offsets)[QGPU_METAL_BUFFER_BINDING_COUNT],NSMutableArray *commitResources) {
+    const QcomMTLArgumentDispatch &plan,ResolvedArgumentResources &resources,NSMutableArray *commitResources) {
     if(!validArgumentMemory(buffer,offset,layout))return false;
     @synchronized(buffer) {
         auto table=buffer->_argumentBindings;
         const auto *bytes=static_cast<const uint8_t *>(buffer.contents)+offset;
         for(const auto &field:layout.members) {
-            if(field.bufferSlot==UINT32_MAX || !(active&(1u<<field.bufferSlot)))continue;
+            if(!plan.uses(field))continue;
             auto entry=table[@(offset+field.offset)];
-            if(!entry)return false;
-            QcomMTLBuffer *resource=entry->_buffer;
+            if(!entry || entry->_kind!=field.kind)return false;
+            id resource=entry->_resource;
             // Even a rejected weak load can be its last owner. The queue
             // drops this snapshot outside the commit locks.
             if(resource)[commitResources addObject:resource];
             uint64_t encoded=0;
             memcpy(&encoded,bytes+field.offset,sizeof(encoded));
-            if(!resource || encoded!=entry->_value || resource.device!=buffer.device || ![resource nativeNonVolatile] ||
-                !validRange(resource.length,entry->_offset,field.stride) ||
-                (resource->_nativeOffset+entry->_offset)%field.bufferAlignment)return false;
-            resources[field.bufferSlot]=resource;
-            offsets[field.bufferSlot]=entry->_offset;
+            if(!resource || encoded!=entry->_value || [resource device]!=buffer.device)return false;
+            switch(field.kind) {
+                case ArgumentResource::Buffer: {
+                    QcomMTLBuffer *native=resource;
+                    if(![native nativeNonVolatile] || !validRange(native.length,entry->_offset,field.stride) ||
+                        (native->_nativeOffset+entry->_offset)%field.bufferAlignment)return false;
+                    resources.buffers[field.slot]=native;
+                    resources.offsets[field.slot]=entry->_offset;
+                    break;
+                }
+                case ArgumentResource::Texture: {
+                    QcomMTLTexture *texture=resource;
+                    if(![texture nativeNonVolatile] || !argumentTextureType(texture,field.textureShape) ||
+                        (texture.usage && !(texture.usage&MTLTextureUsageShaderRead)))return false;
+                    resources.textures[field.slot]=texture;
+                    break;
+                }
+                case ArgumentResource::Sampler: {
+                    QcomMTLSampler *sampler=resource;
+                    if(!sampler->_argumentSamplerToken)return false;
+                    resources.samplers[field.slot]=sampler;
+                    break;
+                }
+                case ArgumentResource::Constant:return false;
+            }
         }
     }
     return true;
 }
 bool bindArgumentsAtCommit(QcomMTLOperation *operation,NSMutableArray *commitResources) {
     const auto &plan=*operation->_argumentDispatch;
-    QcomMTLBuffer * __strong resources[QGPU_METAL_BUFFER_BINDING_COUNT]={};
-    NSUInteger offsets[QGPU_METAL_BUFFER_BINDING_COUNT]={};
+    ResolvedArgumentResources resources;
     for(const auto &parent:plan.parents) {
         auto buffer=parent.buffer.get();
         if(buffer)[commitResources addObject:buffer];
-        if(!snapshotArgumentResources(buffer,parent.offset,*parent.layout,plan.active,resources,offsets,commitResources))
+        if(!snapshotArgumentResources(buffer,parent.offset,*parent.layout,plan,resources,commitResources))
             return false;
     }
     GPU::Shader::DispatchIndirect command{};
@@ -3566,8 +3650,8 @@ bool bindArgumentsAtCommit(QcomMTLOperation *operation,NSMutableArray *commitRes
     if(operation.shaderPayload.length!=bytes)return false;
     memcpy(&command,operation.shaderPayload.bytes,bytes);
     for(const auto &slot:plan.slots) {
-        QcomMTLBuffer *buffer=resources[slot.logical];
-        const auto offset=offsets[slot.logical];
+        QcomMTLBuffer *buffer=resources.buffers[slot.logical];
+        const auto offset=resources.offsets[slot.logical];
         if(!buffer || !validRange(buffer.length,offset,slot.required))return false;
         const auto absolute=buffer->_nativeOffset+offset,length=buffer.length-offset;
         for(const auto &image:plan.stagedImages) {
@@ -3577,11 +3661,28 @@ bool bindArgumentsAtCommit(QcomMTLOperation *operation,NSMutableArray *commitRes
         }
         command.dispatch.buffers[slot.physical]={buffer->_resource.id,uint32_t(absolute),uint32_t(length),0};
     }
+    for(unsigned slot=0;slot<QGPU_COMPUTE_IMAGE_COUNT;++slot) {
+        if(resources.textures[slot]) {
+            auto texture=[resources.textures[slot] nativeTexture];
+            // A read-only argument may sample the native layout. Raw image
+            // reads with a separately staged alias cannot see that allocation.
+            for(const auto &staged:plan.stagedImages)if(GPU::Shader::overlap(staged,texture))return false;
+            command.dispatch.images[slot]=texture;
+        }
+        if(resources.samplers[slot])command.dispatch.samplers[slot]=resources.samplers[slot]->_state;
+    }
+    uint64_t elements=0;unsigned dimensions=0;
+    if(!GPU::Shader::dispatchFootprint(command.dispatch,*plan.program,elements,dimensions))return false;
     operation.shaderPayload=[NSData dataWithBytes:&command length:bytes];
-    for(const auto &slot:plan.slots)[operation appendArgumentResource:resources[slot.logical]];
+    for(const auto &slot:plan.slots)[operation appendArgumentResource:resources.buffers[slot.logical]];
+    for(unsigned slot=0;slot<QGPU_COMPUTE_IMAGE_COUNT;++slot) {
+        if(resources.textures[slot])[operation appendArgumentResource:resources.textures[slot]];
+        if(resources.samplers[slot])[operation appendArgumentResource:resources.samplers[slot]];
+    }
     operation->_argumentDispatch.reset();
     return true;
 }
+
 }
 
 @implementation QcomMTLArgumentEncoder
@@ -3621,9 +3722,11 @@ bool bindArgumentsAtCommit(QcomMTLOperation *operation,NSMutableArray *commitRes
     const NSUInteger offsets[]={offset};
     [self setBuffers:values offsets:offsets withRange:NSMakeRange(index,1)];
 }
-- (void)setBuffers:(const id<MTLBuffer>[])buffers offsets:(const NSUInteger[])offsets withRange:(NSRange)range {
+- (void)setResources:(const id [])objects offsets:(const NSUInteger [])offsets
+    range:(NSRange)range kind:(ArgumentResource)kind {
     if(!range.length)return;
-    if(!buffers || !offsets || !validRange(64,range.location,range.length)) {
+    if(!objects || (kind==ArgumentResource::Buffer && !offsets) || range.length>64 ||
+        range.location>UINT32_MAX || range.length-1>UINT32_MAX-range.location) {
         [NSException raise:NSInvalidArgumentException format:@"Invalid argument-buffer resource range"];
         return;
     }
@@ -3632,29 +3735,48 @@ bool bindArgumentsAtCommit(QcomMTLOperation *operation,NSMutableArray *commitRes
             [NSException raise:NSInvalidArgumentException format:@"Missing writable argument buffer"];
             return;
         }
-        // Validate and capture every input before changing shared bytes.
+        static std::atomic<uint64_t> nextToken{1};
         QcomMTLArgumentBinding *entries[64]={};
-        QcomMTLBuffer *resources[64]={};
+        id resources[64]={};
         NSUInteger locations[64]={};
         for(NSUInteger i=0;i<range.length;++i) {
             auto field=std::find_if(_layout.members.begin(),_layout.members.end(),[&](const auto &value) {
                 return value.index==range.location+i;
             });
-            auto resource=buffers[i];
-            if(field==_layout.members.end() || !field->pointer ||
-                (resource && (![(id)resource isKindOfClass:[QcomMTLBuffer class]] || resource.device!=_owner ||
-                    offsets[i]%field->bufferAlignment || !validRange(resource.length,offsets[i],field->stride)))) {
-                [NSException raise:NSInvalidArgumentException format:@"Invalid buffer field at index %lu",
+            id resource=objects[i];
+            bool valid=field!=_layout.members.end() && field->kind==kind;
+            if(valid && resource) {
+                switch(kind) {
+                    case ArgumentResource::Buffer:
+                        valid=[resource isKindOfClass:[QcomMTLBuffer class]] && [resource device]==_owner &&
+                            offsets[i]%field->bufferAlignment==0 &&
+                            validRange(((QcomMTLBuffer *)resource).length,offsets[i],field->stride);
+                        break;
+                    case ArgumentResource::Texture:
+                        valid=[resource isKindOfClass:[QcomMTLTexture class]] && [resource device]==_owner &&
+                            argumentTextureType(resource,field->textureShape);
+                        break;
+                    case ArgumentResource::Sampler:
+                        valid=[resource isKindOfClass:[QcomMTLSampler class]] && [resource device]==_owner &&
+                            ((QcomMTLSampler *)resource)->_argumentSamplerToken;
+                        break;
+                    case ArgumentResource::Constant:valid=false;break;
+                }
+            }
+            if(!valid) {
+                [NSException raise:NSInvalidArgumentException format:@"Invalid argument resource at index %lu",
                     (unsigned long)(range.location+i)];
                 return;
             }
             locations[i]=_offset+field->offset;
             if(resource) {
                 auto binding=[QcomMTLArgumentBinding new];
-                QcomMTLBuffer *native=(QcomMTLBuffer *)resource;
-                binding->_buffer=native;binding->_offset=offsets[i];
-                binding->_value=native.gpuAddress+offsets[i];
-                entries[i]=binding;resources[i]=native;
+                binding->_resource=resource;binding->_kind=kind;
+                if(kind==ArgumentResource::Buffer) {
+                    binding->_offset=offsets[i];
+                    binding->_value=((QcomMTLBuffer *)resource).gpuAddress+offsets[i];
+                } else binding->_value=nextToken.fetch_add(1,std::memory_order_relaxed);
+                entries[i]=binding;resources[i]=resource;
             }
         }
         @synchronized(_target) {
@@ -3674,16 +3796,163 @@ bool bindArgumentsAtCommit(QcomMTLOperation *operation,NSMutableArray *commitRes
         }
     }
 }
+- (void)setBuffers:(const id<MTLBuffer>[])buffers offsets:(const NSUInteger[])offsets withRange:(NSRange)range {
+    [self setResources:buffers offsets:offsets range:range kind:ArgumentResource::Buffer];
+}
+- (void)setTexture:(id<MTLTexture>)texture atIndex:(NSUInteger)index {
+    const id<MTLTexture> values[]={texture};
+    [self setTextures:values withRange:NSMakeRange(index,1)];
+}
+- (void)setTextures:(const id<MTLTexture>[])textures withRange:(NSRange)range {
+    [self setResources:textures offsets:nullptr range:range kind:ArgumentResource::Texture];
+}
+- (void)setSamplerState:(id<MTLSamplerState>)sampler atIndex:(NSUInteger)index {
+    const id<MTLSamplerState> values[]={sampler};
+    [self setSamplerStates:values withRange:NSMakeRange(index,1)];
+}
+- (void)setSamplerStates:(const id<MTLSamplerState>[])samplers withRange:(NSRange)range {
+    [self setResources:samplers offsets:nullptr range:range kind:ArgumentResource::Sampler];
+}
 - (void *)constantDataAtIndex:(NSUInteger)index {
     @synchronized(self) {
         for(const auto &field:_layout.members)
-            if(field.index==index && !field.pointer && validArgumentMemory(_target,_offset,_layout))
+            if(field.index==index && field.kind==ArgumentResource::Constant && validArgumentMemory(_target,_offset,_layout))
                 return static_cast<uint8_t *>(_target.contents)+_offset+field.offset;
     }
     [NSException raise:NSInvalidArgumentException format:@"Invalid inline argument-buffer constant index"];
     return nullptr;
 }
 @end
+
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+@interface QcomMTLReflectedArgumentPointer : MTLPointerType {
+@public MTLDataType _elementType;
+    MTLBindingAccess _access;
+    NSUInteger _alignment,_bytes;
+    MTLStructType *_element;
+}
+@end
+@implementation QcomMTLReflectedArgumentPointer
+- (MTLDataType)dataType {return MTLDataTypePointer;}
+- (MTLDataType)elementType {return _elementType;}
+- (MTLBindingAccess)access {return _access;}
+- (NSUInteger)alignment {return _alignment;}
+- (NSUInteger)dataSize {return _bytes;}
+- (BOOL)elementIsArgumentBuffer {return _element!=nil;}
+- (MTLStructType *)elementStructType {return _element;}
+- (MTLArrayType *)elementArrayType {return nil;}
+@end
+
+@interface QcomMTLReflectedArgumentTexture : MTLTextureReferenceType {
+@public MTLDataType _format;
+    MTLTextureType _shape;
+}
+@end
+@implementation QcomMTLReflectedArgumentTexture
+- (MTLDataType)dataType {return MTLDataTypeTexture;}
+- (MTLDataType)textureDataType {return _format;}
+- (MTLTextureType)textureType {return _shape;}
+- (MTLBindingAccess)access {return MTLBindingAccessReadOnly;}
+- (BOOL)isDepthTexture {return NO;}
+@end
+
+@interface QcomMTLReflectedArgumentMember : MTLStructMember {
+@public NSString *_name;
+    NSUInteger _offset,_index;
+    MTLDataType _type;
+    MTLPointerType *_pointer;
+    MTLTextureReferenceType *_texture;
+}
+@end
+@implementation QcomMTLReflectedArgumentMember
+- (NSString *)name {return _name;}
+- (NSUInteger)offset {return _offset;}
+- (NSUInteger)argumentIndex {return _index;}
+- (MTLDataType)dataType {return _type;}
+- (MTLPointerType *)pointerType {return _pointer;}
+- (MTLTextureReferenceType *)textureReferenceType {return _texture;}
+- (MTLStructType *)structType {return nil;}
+- (MTLArrayType *)arrayType {return nil;}
+@end
+
+@interface QcomMTLReflectedArgumentStruct : MTLStructType {
+@public NSArray<MTLStructMember *> *_members;
+}
+@end
+@implementation QcomMTLReflectedArgumentStruct
+- (MTLDataType)dataType {return MTLDataTypeStruct;}
+- (NSArray<MTLStructMember *> *)members {return _members;}
+- (MTLStructMember *)memberByName:(NSString *)name {
+    for(MTLStructMember *member in _members)if([member.name isEqualToString:name])return member;
+    return nil;
+}
+@end
+
+@interface QcomMTLReflectedArgument : MTLArgument {
+@public NSString *_name;
+    NSUInteger _index;
+    BOOL _active;
+    MTLPointerType *_pointer;
+}
+@end
+@implementation QcomMTLReflectedArgument
+- (NSString *)name {return _name;}
+- (MTLArgumentType)type {return MTLArgumentTypeBuffer;}
+- (MTLBindingAccess)access {return MTLBindingAccessReadOnly;}
+- (NSUInteger)index {return _index;}
+- (BOOL)isActive {return _active;}
+- (NSUInteger)arrayLength {return 1;}
+- (NSUInteger)bufferAlignment {return _pointer.alignment;}
+- (NSUInteger)bufferDataSize {return _pointer.dataSize;}
+- (MTLDataType)bufferDataType {return MTLDataTypeStruct;}
+- (MTLStructType *)bufferStructType {return _pointer.elementStructType;}
+- (MTLPointerType *)bufferPointerType {return _pointer;}
+@end
+
+static MTLArgument *reflectArgumentBuffer(const GPU::Compiler::ArgumentBufferLayout &layout) {
+    NSMutableArray<MTLStructMember *> *members=[NSMutableArray new];
+    for(const auto &field:layout.members) {
+        auto member=[QcomMTLReflectedArgumentMember new];
+        member->_offset=field.offset;member->_index=field.index;
+        member->_name=[NSString stringWithUTF8String:field.name.c_str()]?:@"";
+        switch(field.kind) {
+            case ArgumentResource::Buffer: {
+                auto pointer=[QcomMTLReflectedArgumentPointer new];
+                pointer->_elementType=MTLDataType(field.metalDataType);
+                pointer->_access=MTLBindingAccess(field.bufferAccess);
+                pointer->_alignment=field.bufferAlignment;pointer->_bytes=field.stride;
+                member->_type=MTLDataTypePointer;member->_pointer=pointer;
+                break;
+            }
+            case ArgumentResource::Texture: {
+                auto texture=[QcomMTLReflectedArgumentTexture new];
+                texture->_format=field.unsignedInteger?MTLDataTypeUInt:field.half?MTLDataTypeHalf:MTLDataTypeFloat;
+                switch(field.textureShape) {
+                    case 0:texture->_shape=MTLTextureType2D;break;
+                    case 1:texture->_shape=MTLTextureType2DArray;break;
+                    case 2:texture->_shape=MTLTextureTypeCube;break;
+                    case 3:texture->_shape=MTLTextureTypeCubeArray;break;
+                    case 8:texture->_shape=MTLTextureType3D;break;
+                }
+                member->_type=MTLDataTypeTexture;member->_texture=texture;
+                break;
+            }
+            case ArgumentResource::Sampler:member->_type=MTLDataTypeSampler;break;
+            case ArgumentResource::Constant:member->_type=MTLDataType(field.metalDataType);break;
+        }
+        [members addObject:member];
+    }
+    auto structure=[QcomMTLReflectedArgumentStruct new];structure->_members=[members copy];
+    auto pointer=[QcomMTLReflectedArgumentPointer new];
+    pointer->_elementType=MTLDataTypeStruct;pointer->_access=MTLBindingAccessReadOnly;
+    pointer->_alignment=layout.alignment;pointer->_bytes=layout.length;pointer->_element=structure;
+    auto argument=[QcomMTLReflectedArgument new];
+    argument->_name=[NSString stringWithUTF8String:layout.name.c_str()]?:@"";
+    argument->_index=layout.binding;argument->_active=layout.active;argument->_pointer=pointer;
+    return argument;
+}
+#pragma clang diagnostic pop
 
 @implementation QcomMTLFunction
 + (Protocol *)metalProtocol { return @protocol(MTLFunction); }
@@ -3711,11 +3980,21 @@ bool bindArgumentsAtCommit(QcomMTLOperation *operation,NSMutableArray *commitRes
 - (NSArray *)stageInputAttributes { return @[]; }
 - (NSDictionary *)functionConstantsDictionary { return _constantInfo ?: @{}; }
 - (MTLFunctionOptions)options { return _options; }
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
 - (id<MTLArgumentEncoder>)newArgumentEncoderWithBufferIndex:(NSUInteger)index {
-    if(_argumentLayouts)for(const auto &layout:*_argumentLayouts)
-        if(layout.binding==index)return [[QcomMTLArgumentEncoder alloc] initWithDevice:_owner layout:layout];
+    return [self newArgumentEncoderWithBufferIndex:index reflection:nullptr];
+}
+- (id<MTLArgumentEncoder>)newArgumentEncoderWithBufferIndex:(NSUInteger)index reflection:(MTLAutoreleasedArgument *)reflection {
+    if(reflection)*reflection=nil;
+    if(_argumentLayouts)for(const auto &layout:*_argumentLayouts)if(layout.binding==index) {
+        auto encoder=[[QcomMTLArgumentEncoder alloc] initWithDevice:_owner layout:layout];
+        if(encoder && reflection)*reflection=reflectArgumentBuffer(layout);
+        return encoder;
+    }
     return nil;
 }
+#pragma clang diagnostic pop
 @end
 
 @implementation QcomMTLProgram
@@ -3946,6 +4225,24 @@ bool bindArgumentsAtCommit(QcomMTLOperation *operation,NSMutableArray *commitRes
     for(const auto &function:_archiveFunctions)[names addObject:[NSString stringWithUTF8String:function.name.c_str()]];
     _archive=data;_names=[names copy];_binaryIdentity=identity;return self;
 }
+- (BOOL)reflectRawArgumentBuffers:(NSData *)data identity:(NSData *)identity error:(NSError **)error {
+    static constexpr char metadata[]="air.indirect_buffer";
+    const auto *bytes=static_cast<const char *>(data.bytes);
+    if(std::search(bytes,bytes+data.length,metadata,metadata+sizeof(metadata)-1)==bytes+data.length)return YES;
+    // AIR libraries can share identical machine code with different public IDs.
+    _binaryIdentity=identity;
+    for(NSString *name in _names) {
+        auto dynamic=(QcomMTLProgram *)_programs[name];
+        auto layouts=std::make_shared<std::vector<GPU::Compiler::ArgumentBufferLayout>>();
+        std::string diagnostic;
+        if(!GPU::Compiler::inspectAIRArgumentBuffers(bytes,data.length,name.UTF8String,dynamic->program.stage,{},*layouts,diagnostic)) {
+            if(error)*error=shaderFailure([NSString stringWithUTF8String:diagnostic.c_str()]);
+            return NO;
+        }
+        if(!layouts->empty())_argumentLayoutCache.emplace(name.UTF8String,std::move(layouts));
+    }
+    return YES;
+}
 - (QcomMTLLibrary *)withMaxThreads:(NSUInteger)limit {
     if (!limit) return self;
     // The source cache owns generic code. A per-call wrapper carries the
@@ -3953,6 +4250,7 @@ bool bindArgumentsAtCommit(QcomMTLOperation *operation,NSMutableArray *commitRes
     QcomMTLLibrary *copy=[[QcomMTLLibrary alloc] initWithDevice:_owner names:_names];
     copy->_programs=_programs;copy->_entryLock=_entryLock;copy->_archive=_archive;copy->_archiveFunctions=_archiveFunctions;
     copy->_reflectionCache=_reflectionCache;copy->_linkageCache=_linkageCache;copy->_binaryIdentity=_binaryIdentity;
+    [_entryLock lock];copy->_argumentLayoutCache=_argumentLayoutCache;[_entryLock unlock];
     copy->_compiledLibrary=self;copy->_maxThreads=MIN(_maxThreads,limit);return copy;
 }
 - (id<MTLDevice>)device { return _owner; }
@@ -4185,6 +4483,8 @@ bool bindArgumentsAtCommit(QcomMTLOperation *operation,NSMutableArray *commitRes
         }
     }
     if(!binaryKey) {
+        if(auto reflected=_argumentLayoutCache.find(key.UTF8String);reflected!=_argumentLayoutCache.end())
+            argumentLayouts=reflected->second;
         binaryKey=functionBinaryKey(_binaryIdentity,key,_maxThreads);
         memcpy(&timing.record.argument,binaryKey.bytes,sizeof(timing.record.argument));
         QcomMTLProgram *dynamic=_programs[key];unsigned stage=UINT32_MAX;
@@ -4192,7 +4492,7 @@ bool bindArgumentsAtCommit(QcomMTLOperation *operation,NSMutableArray *commitRes
         else for(const auto &program:GPUPrograms::Programs)if([name isEqualToString:[NSString stringWithUTF8String:program.name]]){stage=program.stage;break;}
         for(QcomMTLBinaryArchive *archive in archives) {
             BOOL found=NO;QcomMTLFunction *cached=[archive functionForKey:binaryKey name:name stage:stage maxThreads:_maxThreads found:&found error:error];
-            if(found){[_entryLock unlock];return cached;}
+            if(found){if(cached)cached->_argumentLayouts=argumentLayouts;[_entryLock unlock];return cached;}
         }
         if(fail){[_entryLock unlock];if(error)*error=archiveFailure(@"No matching A540 function binary in the supplied archives");return nil;}
     }
@@ -6619,19 +6919,28 @@ bool snapshotICB(NSArray *resources,NSRange range,const uint32_t *indirect,std::
     for (unsigned i=0;i<GPU::Shader::MaxBindings;++i) if (program->threadgroupMask&(1u<<i)) dispatch.threadgroupLengths[i]=_threadgroupLengths[i];
     NSMutableArray *retained = [NSMutableArray arrayWithObject:_pipeline.get()];
     std::unique_ptr<QcomMTLArgumentDispatch> argumentDispatch;
-    uint32_t argumentResourceMask=0;
+    uint32_t argumentBufferMask=0,argumentTextureMask=0,argumentSamplerMask=0;
     if(const auto &layouts=_pipeline.get()->_function->_argumentLayouts; layouts && !layouts->empty()) {
         argumentDispatch=std::make_unique<QcomMTLArgumentDispatch>();
-        argumentDispatch->layouts=layouts;
+        argumentDispatch->layouts=layouts;argumentDispatch->program=program;
         for(unsigned slot=0;slot<GPU::Shader::MaxBindings;++slot)
             if(program->bufferMask&(1u<<slot))
-                argumentDispatch->active|=1u<<GPU::Shader::bufferBinding(program->bufferBindings,slot);
+                argumentDispatch->buffers|=1u<<GPU::Shader::bufferBinding(program->bufferBindings,slot);
+        argumentDispatch->textures=program->imageMask|program->sampleMask|program->queryMask;
+        argumentDispatch->samplers=program->samplerMask;
         for(const auto &layout:*layouts) {
-            uint32_t fields=0;
-            for(const auto &field:layout.members)
-                if(field.bufferSlot!=UINT32_MAX)fields|=1u<<field.bufferSlot;
-            argumentResourceMask|=fields;
-            if(!(argumentDispatch->active&(fields|(1u<<layout.binding))))continue;
+            bool active=argumentDispatch->buffers&(1u<<layout.binding);
+            for(const auto &field:layout.members) {
+                if(!argumentDispatch->uses(field))continue;
+                active=true;
+                switch(field.kind) {
+                    case ArgumentResource::Buffer:argumentBufferMask|=1u<<field.slot;break;
+                    case ArgumentResource::Texture:argumentTextureMask|=1u<<field.slot;break;
+                    case ArgumentResource::Sampler:argumentSamplerMask|=1u<<field.slot;break;
+                    case ArgumentResource::Constant:break;
+                }
+            }
+            if(!active)continue;
             auto buffer=_buffers[layout.binding].get();
             auto offset=_offsets[layout.binding];
             if(!validArgumentMemory(buffer,offset,layout)) {
@@ -6648,7 +6957,7 @@ bool snapshotICB(NSArray *resources,NSRange range,const uint32_t *indirect,std::
         indirect.arguments={arguments->_resource.id,uint32_t(arguments->_nativeOffset+argumentOffset),GPU::IndirectDispatch::ArgumentBytes,0};
         [retained addObject:arguments];
     }
-    for(unsigned i=0;i<QGPU_COMPUTE_IMAGE_COUNT;++i) if((program->imageMask|program->sampleMask|program->queryMask)&(1u<<i)) {
+    for(unsigned i=0;i<QGPU_COMPUTE_IMAGE_COUNT;++i) if(((program->imageMask|program->sampleMask|program->queryMask)&~argumentTextureMask)&(1u<<i)) {
         if(_tileImageMask&(1u<<i)) {
             if(!_tileTargets[i].get()){[_buffer fail:failure(@"Expired tile attachment")];return;}
             dispatch.images[i]=_tileImages[i];[retained addObject:_tileTargets[i].get()];continue;
@@ -6661,7 +6970,7 @@ bool snapshotICB(NSArray *resources,NSRange range,const uint32_t *indirect,std::
         }
         dispatch.images[i]=[texture nativeTexture];[retained addObject:texture];
     }
-    for(unsigned i=0;i<QGPU_COMPUTE_IMAGE_COUNT;++i)if(program->samplerMask&(1u<<i)) {
+    for(unsigned i=0;i<QGPU_COMPUTE_IMAGE_COUNT;++i)if((program->samplerMask&~argumentSamplerMask)&(1u<<i)) {
         if(!_samplers[i].get()){[_buffer fail:failure(@"Missing compute sampler",MTLCommandBufferErrorInvalidResource)];return;}
         dispatch.samplers[i]=_samplerStates[i];[retained addObject:_samplers[i].get()];
     }
@@ -6685,8 +6994,9 @@ bool snapshotICB(NSArray *resources,NSRange range,const uint32_t *indirect,std::
         }
         staging.reset(new(std::nothrow) GPU::ColorStaging::Plan);
         if(!staging){[_buffer fail:failure(@"Color staging plan allocation failed",MTLCommandBufferErrorOutOfMemory)];return;}
-        if(!GPU::ColorStaging::prepare(dispatch.images,stagingViews,program->imageMask|program->sampleMask|program->queryMask,
-            program->imageMask,program->imageWriteMask,*staging)) {
+        if(!GPU::ColorStaging::prepare(dispatch.images,stagingViews,
+            (program->imageMask|program->sampleMask|program->queryMask)&~argumentTextureMask,
+            program->imageMask&~argumentTextureMask,program->imageWriteMask,*staging)) {
             [_buffer fail:failure(@"Invalid or overlapping color staging ownership",MTLCommandBufferErrorInvalidResource)];return;
         }
         for(unsigned g=0;g<staging->count;++g) {
@@ -6700,7 +7010,10 @@ bool snapshotICB(NSArray *resources,NSRange range,const uint32_t *indirect,std::
         for(unsigned i=0;i<QGPU_COMPUTE_IMAGE_COUNT;++i)dispatch.images[i]=staging->images[i];
     }
     uint64_t elements=0;unsigned dimensions=0;
-    if (!GPU::Shader::dispatchFootprint(dispatch,*program,elements,dimensions)) {
+    const bool deferred=argumentTextureMask || argumentSamplerMask;
+    const bool valid=deferred?GPU::Shader::dispatchGeometry(dispatch,elements,dimensions):
+        GPU::Shader::dispatchFootprint(dispatch,*program,elements,dimensions);
+    if (!valid) {
         [_buffer fail:failure(@"Invalid compute grid, shared memory or texture bindings")];return;
     }
     for (NSUInteger i = 0; i < GPU::Shader::MaxBindings; ++i) if (program->bufferMask & (1u << i)) {
@@ -6709,7 +7022,7 @@ bool snapshotICB(NSArray *resources,NSRange range,const uint32_t *indirect,std::
         if(!GPU::Shader::bindingBytes(*program,unsigned(i),elements,0,required)) {
             [_buffer fail:failure(@"Invalid compute buffer footprint",MTLCommandBufferErrorInvalidResource)];return;
         }
-        if(argumentResourceMask&(1u<<logical)) {
+        if(argumentBufferMask&(1u<<logical)) {
             argumentDispatch->slots.push_back({unsigned(i),logical,required});
             continue;
         }

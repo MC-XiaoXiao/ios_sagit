@@ -10,14 +10,21 @@ struct Entry {
     std::string name, glsl;
     QGPUProgramDescription reflection{};
 };
+enum class ArgumentResource : uint8_t { Constant, Buffer, Texture, Sampler };
 struct ArgumentBufferMember {
     unsigned index=0,offset=0,bytes=0;
-    unsigned bufferSlot=UINT32_MAX,stride=0,bufferAlignment=0;
-    bool pointer=false,readOnly=false;
+    unsigned slot=UINT32_MAX,stride=0,bufferAlignment=0;
+    ArgumentResource kind=ArgumentResource::Constant;
+    unsigned textureShape=0,textureAccess=0;
+    bool readOnly=false,half=false,unsignedInteger=false;
+    unsigned metalDataType=0,bufferAccess=0;
+    std::string name;
 };
 struct ArgumentBufferLayout {
     unsigned binding=0,length=0,alignment=0;
     std::vector<ArgumentBufferMember> members;
+    std::string name;
+    bool active=false;
 };
 bool lowerMSL(const std::string &, std::vector<Entry> &, std::string &);
 bool inspectAIREntries(const void *,size_t,std::vector<std::string> &,std::string &);
