@@ -1582,8 +1582,8 @@ void Direct::interface(LLVMValueRef metadata) {
                 (stage && (binding.unsignedInteger || (binding.access != 1 && binding.access != 4))))
                 fail("NIR frontend texture metadata");
             textures[a] = binding;
-            if (binding.unsignedInteger)
-                reflection.imageUintMask |= 1u << binding.slot;
+            if(binding.shape!=AIRTextureBufferShape)
+                reflection.imageUintMask|=airImageUintFlags(binding);
             value.kind = NV::Texture;
             value.root = a;
         } else if (has(md, "air.sampler")) {
@@ -1987,6 +1987,13 @@ void Direct::call(LLVMValueRef i) {
         if ((read || write || sampleOp) &&
             (binding.half != tc.half || binding.unsignedInteger != tc.unsignedInteger))
             fail("NIR texture type mismatch");
+        const bool buffer=binding.shape==AIRTextureBufferShape;
+        if(buffer) {
+            reflection.imageUintMask|=airImageUintFlags(binding);
+            // Share the guarded raw image accesses. The native interface
+            // still identifies this slot as a one-dimensional texture buffer.
+            binding.shape=0;
+        }
         if (!read && !write && !sampleOp) {
             if (!integer(t, 32) || (tc.lod != UINT32_MAX && !isInt(tc.lod, 32)))
                 fail("NIR texture query type");
@@ -2067,7 +2074,8 @@ void Direct::call(LLVMValueRef i) {
         };
         if (read || write) {
             auto coordinate = LLVMTypeOf(operand(tc.coord));
-            if (lanes(coordinate) != (binding.shape==8?3u:2u) || !integer(scalar(coordinate), tc.indexBits) || !isInt(tc.lod, tc.indexBits) ||
+            if (lanes(coordinate)!=(buffer?1u:binding.shape==8?3u:2u) || !integer(scalar(coordinate),tc.indexBits) ||
+                (tc.lod!=UINT32_MAX && !isInt(tc.lod,tc.indexBits)) ||
                 (write ? (stage || !(binding.access & 2)) : (binding.access != 4 && !(binding.access & 1))))
                 fail("NIR texture read/write stage/access");
             if (tc.currentRead && get(operand(1)).kind != NV::ReadSampler)
@@ -2078,7 +2086,9 @@ void Direct::call(LLVMValueRef i) {
             auto value = write ? arg(i, tc.value) : nullptr;
             if (write && !tc.unsignedInteger)
                 value = nir_f2f32(&b, value);
-            auto r = imageReadWrite(binding, nir_u2u32(&b, arg(i, tc.coord)), nir_u2u32(&b, arg(i, tc.lod)),
+            auto coord=nir_u2u32(&b,arg(i,tc.coord));
+            if(buffer)coord=nir_vec2(&b,coord,u(0));
+            auto r = imageReadWrite(binding,coord,tc.lod==UINT32_MAX?u(0):nir_u2u32(&b,arg(i,tc.lod)),
                                     tc.layer == UINT32_MAX ? nullptr : nir_u2u32(&b, arg(i, tc.layer)),
                                     tc.face == UINT32_MAX ? nullptr : nir_u2u32(&b, arg(i, tc.face)), value);
             if (!write)

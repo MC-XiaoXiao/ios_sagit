@@ -192,11 +192,28 @@ inline std::string sampleImplicit(const std::string &uniform,unsigned sampler,co
     (void)array;
     return "_q_sample_implicit_flags("+uniform+","+std::to_string(Shader::samplerMirrorFlags(*literal))+"u,"+raw+","+bias+")";
 }
+constexpr unsigned AIRTextureBufferShape=16;
 struct AIRTextureBinding { unsigned slot=0,access=0,shape=0;bool half=false,unsignedInteger=false; };
+inline uint32_t airImageUintFlags(const AIRTextureBinding &binding) {
+    if(!binding.unsignedInteger)return 0;
+    const uint32_t bit=1u<<binding.slot;
+    return bit | (binding.shape==AIRTextureBufferShape ? bit<<QGPU_TEXTURE_BUFFER_SHIFT : 0);
+}
 inline bool airTextureMetadata(std::string name,AIRTextureBinding &out) {
     // AIR's type spelling is semantic metadata, never a GPU address/handle.
     for(size_t i=0;i<name.size();) {
         if(name[i]==' ' || name[i]=='\t')name.erase(i,1);else ++i;
+    }
+    constexpr auto stem="texture_buffer<uint";
+    if(name=="texture_buffer<uint>") {
+        out.shape=AIRTextureBufferShape;out.access=1;out.unsignedInteger=true;return true;
+    }
+    const char *bufferAccess[]={"read","write","read_write"};
+    for(unsigned i=0;i<3;++i) {
+        const auto qualifier=std::string(bufferAccess[i])+">";
+        if(name==std::string(stem)+","+qualifier || name==std::string(stem)+",access::"+qualifier) {
+            out.shape=AIRTextureBufferShape;out.access=i+1;out.unsignedInteger=true;return true;
+        }
     }
     static const char *shapes[]={"texture2d","texture2d_array","texturecube","texturecube_array","texture3d"};
     for(unsigned shape=0;shape<5;++shape)for(unsigned access=1;access<=4;++access) {
@@ -227,6 +244,18 @@ struct AIRTextureCall {
     }
 };
 inline bool airTextureOperation(const std::string &name,AIRTextureCall &out) {
+    if(name=="air.get_width_texture_buffer_1d") {
+        out.op=AIRTextureCall::Width;out.shape=AIRTextureBufferShape;return true;
+    }
+    // 17H35 GPUCompilerImpl AIR 2.0/2.2 declare buffer operations with a
+    // scalar coordinate and no sampler, planar offset or mip operand.
+    for(auto op:{AIRTextureCall::Read,AIRTextureCall::Write}) {
+        const std::string stem=op==AIRTextureCall::Read?"air.read_texture_buffer_1d":"air.write_texture_buffer_1d";
+        if(name==stem+".u.v4i32" || name==stem+".i16.u.v4i32") {
+            out.op=op;out.shape=AIRTextureBufferShape;out.unsignedInteger=true;
+            out.indexBits=name==stem+".u.v4i32"?32:16;return true;
+        }
+    }
     static const char *shapes[]={"2d","2d_array","cube","cube_array","3d"};
     static const char *operations[]={"read","write","get_width","get_height","get_num_mip_levels","get_array_size","get_depth","sample","sample"};
     for(unsigned shape=0;shape<5;++shape)for(unsigned op=0;op<9;++op) {
@@ -248,6 +277,12 @@ inline bool airTextureOperation(const std::string &name,AIRTextureCall &out) {
     return false;
 }
 inline bool airTextureLayout(AIRTextureCall &out,unsigned count) {
+    if(out.shape==AIRTextureBufferShape) {
+        if(out.op==AIRTextureCall::Width)return count==1;
+        out.coord=1;
+        if(out.op==AIRTextureCall::Read) {out.access=2;return count==3;}
+        out.value=2;out.access=3;return count==4;
+    }
     if(out.op==AIRTextureCall::Width || out.op==AIRTextureCall::Height || out.op==AIRTextureCall::Depth) {out.lod=1;return count==2;}
     if(out.op==AIRTextureCall::MipLevels || out.op==AIRTextureCall::ArraySize)return count==1;
     bool array=out.shape&1,cube=out.shape&2;

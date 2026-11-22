@@ -634,7 +634,10 @@ class Lower {
       unsigned access=binding.access==4?0:binding.access;
       if(!immediate(t.access,32,access))fail("texture access operand disagrees with metadata");
       if(read || write) {
-        if(arg(t.coord)->getType()!=FixedVectorType::get(IntegerType::get(f.getContext(),t.indexBits),2) || !isInt(t.lod,t.indexBits) ||
+        const bool buffer=binding.shape==GPU::Compiler::AIRTextureBufferShape;
+        auto *coord=arg(t.coord)->getType();
+        if(lanes(coord)!=(buffer?1u:2u) || !scalar(coord)->isIntegerTy(t.indexBits) ||
+            (t.lod!=UINT32_MAX && !isInt(t.lod,t.indexBits)) ||
             (write?(stage || !(binding.access&2)):(binding.access!=4 && !(binding.access&1))))fail("unsupported texture coordinates/access/stage");
         if(t.currentRead && get(arg(1)).kind!=AIRValue::ReadSampler)fail("read requires air.get_read_sampler");
         if(read && (stage || binding.access==4) && fetchSlots.insert(binding.slot).second)
@@ -642,10 +645,10 @@ class Lower {
               binding.shape&2?GPU::Compiler::cubeImageFunctions(binding.slot,1,binding.shape&1):GPU::Compiler::imageFunctions(binding.slot,1,binding.shape&1);
         auto call=GPU::Compiler::airTextureFunction(binding,stage)+(read?"_read(":"_write(");
         if(write) {auto *valueType=arg(t.value)->getType();if(!texelTypeMatches(valueType) || !i.getType()->isVoidTy())fail("texture write requires matching float4/half4/uint4 and void");call+=(t.half?"vec4("+expr(arg(t.value))+")":expr(arg(t.value)))+",";}
-        call+="uvec2("+GPU::Compiler::airIntegerMask(expr(arg(t.coord)),t.indexBits,2)+"),";
+        call+="uvec2("+GPU::Compiler::airIntegerMask(expr(arg(t.coord)),t.indexBits,buffer?1:2)+(buffer?",0u":"")+"),";
         if(t.face!=UINT32_MAX)call+=GPU::Compiler::airIntegerMask(expr(arg(t.face)),t.indexBits,1)+",";
         if(t.layer!=UINT32_MAX)call+=GPU::Compiler::airIntegerMask(expr(arg(t.layer)),t.indexBits,1)+",";
-        call+=GPU::Compiler::airIntegerMask(expr(arg(t.lod)),t.indexBits,1)+")";
+        call+=(t.lod==UINT32_MAX?"0u":GPU::Compiler::airIntegerMask(expr(arg(t.lod)),t.indexBits,1))+")";
         if(write)body+=call+";\n";else result(call);return;
       }
       bool gradient=t.op==TextureCall::Gradient,cube=binding.shape&2;
@@ -1357,7 +1360,7 @@ public:
         else if(!imageIncluded) {declarations+=GPU::Compiler::imageHeader();imageIncluded=true;}
         if(!stage && binding.access<4)declarations+=cube?GPU::Compiler::cubeImageFunctions(unsigned(slot),binding.access,array,binding.unsignedInteger):GPU::Compiler::imageFunctions(unsigned(slot),binding.access,array,false,binding.unsignedInteger);
         if(binding.access==4 && !samplerIncluded) {declarations+=GPU::Compiler::samplerHeader(stage==2,stage==1);samplerIncluded=true;}
-        if(binding.unsignedInteger)imageUintMask|=1u<<slot;
+        imageUintMask|=GPU::Compiler::airImageUintFlags(binding);
         imageBindings[arg]=binding;x.kind=AIRValue::Texture;x.root=arg;
       } else if (has(desc,"air.sampler")) {
         auto *location=field(desc,"air.location_index");auto slot=location?number(location):uint64_t(8);
