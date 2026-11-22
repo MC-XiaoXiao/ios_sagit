@@ -625,6 +625,9 @@ IOReturn QcomGPU::configureHardware(IOService *provider)
     UInt32 fetchMode=0;PE_parse_boot_argn("gpu-fb-fetch",&fetchMode,sizeof(fetchMode));
     PE_parse_boot_argn("gpu-fbf",&fetchMode,sizeof(fetchMode)); // Short alias fits the native NVRAM command-line limit.
     fFramebufferFetchMode=fetchMode<=3?fetchMode:0;setProperty("GPUFramebufferFetchMode",fFramebufferFetchMode,32);
+    UInt32 orderedFetch=0;PE_parse_boot_argn("gpu-fbo",&orderedFetch,sizeof(orderedFetch));
+    fFramebufferOrdered=fFramebufferFetchMode==2 && orderedFetch==1;
+    setProperty("GPUFramebufferOrdered",fFramebufferOrdered);
     setProperty("GPUFramebufferCompactScratch",nativeFramebufferCompact());
     kprintf("QcomGPU: framebuffer-fetch mode=%u (0=snapshot 1=privileged-noncompositor 2=all 3=all-fullscratch-control) experimental=1\n",fFramebufferFetchMode);
     UInt32 pipe=0;PE_parse_boot_argn("gpu-pipe",&pipe,sizeof(pipe));

@@ -186,6 +186,7 @@ class QcomGPU : public IOGPU {
     bool fFramebufferXCrop=true;
     bool fFramebufferWord32=false; // Keep the unverified word32 candidate separate from in-place feedback.
     UInt32 fFramebufferFetchMode=0;
+    bool fFramebufferOrdered=false;
     bool fPipelinedAdmission=false;
     bool fRingPipeline=false;
     bool fDeviceDependencies=false;

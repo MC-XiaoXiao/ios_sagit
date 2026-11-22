@@ -22,6 +22,9 @@ namespace Adreno {
 constexpr uint32_t GRASDepthClampControl=(1u<<1)|(1u<<2)|(1u<<5);
 constexpr uint32_t RBDepthClampEnable=1u<<5;
 constexpr uint32_t GRASViewportZClampMin=0xe070, RBViewportZClampMin=0xe200;
+// Dmitry Baryshkov, Mesa 977f926505a58926810c2651056f4fc423ff7123
+// (MIT): flush overlapping fragments before they can fetch the color target.
+constexpr uint32_t GRASFlushPerOverlap=1u<<6;
 
 static_assert(ConstantWindowScratch+QGPU_MAX_CONSTANT_WINDOWS*QGPU_CONSTANT_WINDOW_BYTES<=GPU::IndirectDispatch::ScratchOffset &&
     GPU::IndirectDispatch::ScratchOffset+sizeof(GPU::IndirectDispatch::Record)<=GMEMOrigin,
@@ -230,7 +233,7 @@ class PipelineEncoder {
         GPU::Shader::FramebufferLayout snapshots;
         uint64_t targets[QGPU_COLOR_TARGET_COUNT]={};
         uint32_t width=0,height=0,targetMask=0,targetCount=0,components=0,blendMask=0;
-        bool inplace=false,readOnlyFeedback=false;
+        bool inplace=false,readOnlyFeedback=false,orderedInplace=false;
     };
     // One CPU-private workspace per encoder, outside the kernel call stack.
     // Primitive expansion invokes raster/dispatch without another draw frame.
@@ -290,7 +293,7 @@ class PipelineEncoder {
     RasterStateShadow rasterState,ordinaryRasterState,profileRasterState,primitiveRasterState;
     const GMEMLayout *gmem=nullptr;
     bool directShaders=false,framebuffer2D=false,framebufferXCrop=false,framebufferWord32=false,framebufferInplace=false;
-    bool framebufferCompact=true;
+    bool framebufferCompact=true,framebufferOrdered=false;
     bool framebufferStateReuse=true;
     uint64_t rasterFullSetups=0,rasterReusedPrimitives=0,rasterDriverUpdates=0;
     // Immutable ISA is copied once per backing IB, independently of GPU state
@@ -945,6 +948,7 @@ public:
     void enableFramebufferWord32(bool enabled=true) {framebufferWord32=enabled;}
     void enableFramebufferInplace(bool enabled=true) {framebufferInplace=enabled;}
     void enableFramebufferCompact(bool enabled=true) {framebufferCompact=enabled;}
+    void enableFramebufferOrdered(bool enabled=true) {framebufferOrdered=enabled;}
     void enableFramebufferStateReuse(bool enabled=true) {framebufferStateReuse=enabled;}
     void enableRasterBaselineReuse(bool enabled=true) {rasterBaselineReuse=enabled;rasterBaselineValid=false;}
     void enableRasterStateReuse(bool enabled=true) {rasterStateReuse=enabled;rasterState.invalidate();}
@@ -1374,10 +1378,20 @@ public:
         if(!framebufferStoragePlan(d,fs,framebufferInplace,primitiveSnapshot,storage,framebufferCompact) || storage.bytes>scratchBytes ||
             !deviceRange(completionScratch,storage.bytes))return GPU::Result::Invalid;
         snapshots=storage.snapshots;context.inplace=storage.inplace;context.readOnlyFeedback=storage.readOnly;
-        if(context.readOnlyFeedback) {
+        // The tile-origin contract identifies compiler-generated fetches
+        // at integer fragcoord minus a zero origin in sysmem. Native admission
+        // has checked that no ordinary input aliases the sole color target.
+        // Shader writes could observe a different invocation schedule.
+        context.orderedInplace=framebufferOrdered && storage.inplace && physicalInputsDisjoint &&
+            (fs.flags&QGPU_FRAMEBUFFER_TILE_ORIGIN) && (d.primitive==3 || d.primitive==4) &&
+            !depth && !stencil && !d.visibilityMode && !d.alphaToCoverage &&
+            !(vs.writeMask|fs.writeMask|vs.imageWriteMask|fs.imageWriteMask);
+        if(context.readOnlyFeedback || context.orderedInplace) {
             // Publish preceding color/shader writes, including memoryless
             // attachment producers in this command buffer. raster() keeps
-            // its normal texture invalidation and completion flushes.
+            // its normal texture invalidation and completion flushes. Mesa
+            // b97d161e218247b0b8074ca32ccc15dd3657804b publishes sysmem color
+            // before a fetching draw. GRAS orders overlaps inside it.
             publishColorWrites();if(depth || stencil)flush(28,1);flush(4,2);
             auto result=raster(d,vs,fs,bindings,sampled,indices,depth,stencil,context,false,true);
             if(result==GPU::Result::Success)++inplacePrimitives;
@@ -1810,6 +1824,7 @@ private:
             r(REG_A5XX_RB_RENDER_CNTL,8|A5XX_RB_RENDER_CNTL_SAMPLES_PASSED);
             r(REG_A5XX_GRAS_SC_CNTL,8|A5XX_GRAS_SC_CNTL_SAMPLES_PASSED);
         }
+        if(context.orderedInplace)r(REG_A5XX_GRAS_SC_CNTL,8|GRASFlushPerOverlap);
         if(d.visibilityMode && status==GPU::Result::Success)status=query.begin();
         p(0x38,draw,d.indexSize ? 7 : 3);
         colorMemoryPublished=false;
@@ -1825,6 +1840,7 @@ private:
         else flush(29,0);
         if(depth || stencil)flush(28,1,orderedFeedback);
         if(fs.framebufferMask && !gmem)flush(4,2,orderedFeedback);
+        if(context.orderedInplace)r(REG_A5XX_GRAS_SC_CNTL,8);
         if(d.visibilityMode && status==GPU::Result::Success) {
             status=query.end();
             // CP writes bypass shader caches. Publish before a following

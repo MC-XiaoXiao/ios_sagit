@@ -2185,6 +2185,7 @@ IOReturn QcomGPU::submitNative(QcomGPUCommandQueue *queue, IOGPUDevice *device,
     pipeline.enableFramebufferWord32(fFramebufferWord32);
     pipeline.enableFramebufferInplace(inplace);
     pipeline.enableFramebufferCompact(nativeFramebufferCompact());
+    pipeline.enableFramebufferOrdered(fFramebufferOrdered);
     pipeline.enableColorCacheReuse();
     pipeline.enableRasterCacheReuse(); // Same write extents + physical input disjointness; staged CP windows retain invalidation
     if(result==kIOReturnSuccess && job.commandBuffers && job.scratch && !renderPass) {
