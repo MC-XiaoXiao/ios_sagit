@@ -74,6 +74,16 @@ typedef struct QGPUConstantSampler {
 #define QGPU_FETCH_TEXTURE_MASK 255u
 #define QGPU_BICUBIC_FETCH_SHIFT 8u
 #define QGPU_FETCH_MASK (QGPU_FETCH_TEXTURE_MASK|(QGPU_FETCH_TEXTURE_MASK<<QGPU_BICUBIC_FETCH_SHIFT))
+// imageUintMask's second byte identifies typed texture-buffer slots.
+#define QGPU_IMAGE_UINT_MASK 255u
+#define QGPU_TEXTURE_BUFFER_SHIFT 8u
+#define QGPU_IMAGE_UINT_FLAGS (QGPU_IMAGE_UINT_MASK | (QGPU_IMAGE_UINT_MASK << QGPU_TEXTURE_BUFFER_SHIFT))
+static inline uint32_t qgpu_texture_buffer_mask(uint32_t flags) {
+    return (flags >> QGPU_TEXTURE_BUFFER_SHIFT) & QGPU_IMAGE_UINT_MASK;
+}
+static inline uint32_t qgpu_mask_image_uint_flags(uint32_t flags,uint32_t images) {
+    return flags & (images | (images << QGPU_TEXTURE_BUFFER_SHIFT));
+}
 #define QGPU_BICUBIC_FETCH_BASE 200u // NIR virtual 2D and 2D-array fetches
 static inline uint32_t qgpu_bicubic_fetch_mask(uint32_t fetched) {
     return (fetched>>QGPU_BICUBIC_FETCH_SHIFT)&QGPU_FETCH_TEXTURE_MASK;

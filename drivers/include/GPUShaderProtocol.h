@@ -92,9 +92,13 @@ struct Texture {
 // Keep the tag in rebased tail views: CPP1/2 retain128-pixel pitch alignment
 // even when their selected mip no longer uses a tiled address permutation.
 constexpr uint32_t ColorTiledLayout=7;
+constexpr uint32_t TextureBufferLayout=8;
+constexpr uint32_t TextureBufferAlignment=64;
+constexpr uint32_t MaxTextureBufferWidth=MaxBufferBytes/4;
+inline bool textureBufferLayout(const Texture &t) {return !t.depth && t.minSliceStride==TextureBufferLayout;}
 inline bool colorTiledLayout(const Texture &t) {return !t.depth && t.minSliceStride==ColorTiledLayout;}
 inline uint32_t textureTileMode(const Texture &t) {
-    return t.depth?0:colorTiledLayout(t)?(t.width<16?0u:3u):t.minSliceStride;
+    return t.depth || textureBufferLayout(t)?0:colorTiledLayout(t)?(t.width<16?0u:3u):t.minSliceStride;
 }
 inline uint32_t textureSamples(const Texture &t) {return t.samples?t.samples:1;}
 inline uint32_t planeRowAlignment(const Texture &t) {return formatBytes(t.format)*textureSamples(t)==1?32:16;}
@@ -105,7 +109,7 @@ inline bool textureCopyRegion(const Texture &t,uint64_t x,uint64_t y,uint64_t wi
     out={};
     const auto block=formatBlockDimensions(t.format);const auto bytes=formatBytes(t.format)*textureSamples(t);
     if(!bytes || textureTileMode(t) || !validSamples(t.samples) || (compressedFormat(t.format) && t.samples) ||
-        t.width>MaxTextureDimension || t.height>MaxTextureDimension ||
+        t.width>(textureBufferLayout(t)?MaxTextureBufferWidth:MaxTextureDimension) || t.height>MaxTextureDimension ||
         x>t.width || width>t.width-x || y>t.height || height>t.height-y)return false;
     if(!width || !height)return true;
     if(x%block.width || y%block.height || (width%block.width && x+width!=t.width) || (height%block.height && y+height!=t.height))return false;
@@ -411,6 +415,16 @@ template<class P> inline uint32_t graphicsTextureMask(const P &p) {return graphi
 // count remains the legacy buffer footprint; guarded programs use bindingBytes
 // and checks of the actual SSBO range in their compiler-generated code.
 inline bool imageFootprint(const Dispatch &,const Program &,uint32_t (&)[QGPU_IMAGE_CONSTANT_WORDS]);
+template<class P> inline bool validImageTypes(const P &p) {
+    const uint32_t uintImages=p.imageUintMask&QGPU_IMAGE_UINT_MASK;
+    const uint32_t buffers=qgpu_texture_buffer_mask(p.imageUintMask);
+    const uint32_t arrays=(p.flags&QGPU_ARRAY_TEXTURE_MASK)>>QGPU_ARRAY_TEXTURE_SHIFT;
+    const uint32_t cubes=(p.flags&QGPU_CUBE_TEXTURE_MASK)>>QGPU_CUBE_TEXTURE_SHIFT;
+    return !(p.imageUintMask&~QGPU_IMAGE_UINT_FLAGS) &&
+        !((p.imageReadMask|p.imageWriteMask|uintImages)&~p.imageMask) &&
+        !(uintImages&(p.sampleMask|p.multisampleMask|p.depthTextureMask)) &&
+        !(buffers&(~uintImages|arrays|cubes|p.volumeMask));
+}
 inline bool threadgroupFootprint(const Dispatch &d,const Program &p,uint32_t (&constants)[QGPU_THREADGROUP_CONSTANT_WORDS],uint32_t &total) {
     total=p.sharedBytes;
     if (p.stage!=Compute || total>QGPU_MAX_THREADGROUP_BYTES || (total&3) || p.threadgroupMask>255 ||
@@ -628,8 +642,7 @@ template<class P> inline bool validInterface(const P &p) {
     if (p.stage>Fragment || !p.fullRegs || p.fullRegs>63 || p.varyingCount>QGPU_MAX_VARYINGS || p.totalIn>124 ||
         p.sharedBytes>QGPU_MAX_THREADGROUP_BYTES || (p.sharedBytes&3) || (p.stage!=Compute && (p.sharedBytes || p.threadgroupMask)) ||
         p.threadgroupMask>255 || bool(p.threadgroupMask)!=bool(p.flags&QGPU_DYNAMIC_THREADGROUP) || p.imageMask>255 ||
-        ((p.imageReadMask|p.imageWriteMask|p.imageUintMask)&~p.imageMask) ||
-        (p.imageUintMask&(p.sampleMask|p.multisampleMask|p.depthTextureMask)) ||
+        !validImageTypes(p) ||
         (p.stage!=Compute && (p.imageMask || p.imageReadMask || p.imageWriteMask || p.imageUintMask)) ||
         (p.imageMask && !(p.flags&QGPU_BOUNDED_BUFFERS)) || ((p.flags&QGPU_DISPATCH_GEOMETRY) && p.stage!=Compute) ||
         (((p.flags&QGPU_ARRAY_TEXTURE_MASK)>>QGPU_ARRAY_TEXTURE_SHIFT)&~(p.imageMask|p.sampleMask|p.fetchMask|p.queryMask)) ||
@@ -773,6 +786,14 @@ inline uint32_t mipLevelCount(uint32_t width,uint32_t height) {
 // Copyright (c) 2018 Rob Clark; Copyright (c) 2018-2019 Google, Inc. (MIT).
 inline bool linearTextureLayout(const Texture &t,TextureLayout &out,bool allocate=true) {
     out={};uint32_t levels=t.mipLevels?t.mipLevels:1;
+    if(textureBufferLayout(t)) {
+        if(!t.resource || t.format!=R32Uint || !t.width || t.width>MaxTextureBufferWidth || t.height!=1 ||
+            levels!=1 || t.layers || t.layerStride || t.cube || t.samples || t.swizzle ||
+            t.pitch<t.width*4 || t.pitch>MaxBufferBytes || ((t.pitch|t.offset)&(TextureBufferAlignment-1)) ||
+            t.offset>MaxBufferBytes-t.width*4)return false;
+        out.levels=1;out.bytes=t.pitch;out.accessBytes=t.width*4;out.layerStride=t.pitch;
+        out.level[0]={0,t.width,1,t.pitch,t.pitch};return true;
+    }
     const bool plane=planeFormat(t.format);
     const bool colorTiled=colorTiledLayout(t);
     const uint32_t cpp=formatBytes(t.format),alignment=64u*cpp*((t.format==Depth16 && !t.samples) || (colorTiled && cpp<4)?2u:1u);
@@ -940,6 +961,8 @@ inline bool textureView(const Texture &source,uint32_t first,uint32_t count,uint
 }
 inline bool emptyTexture(const Texture &t) { return !t.resource && !t.offset && !t.width && !t.height && !t.pitch && !t.format && !t.mipLevels && !t.swizzle && !t.layers && !t.layerStride && !t.cube && !t.samples && !t.depth && !t.minSliceStride; }
 inline bool shaderTextureSize(const Program &p,unsigned slot,const Texture &t,uint64_t &bytes) {
+    if(bool(qgpu_texture_buffer_mask(p.imageUintMask)&(1u<<slot))!=textureBufferLayout(t) ||
+        (textureBufferLayout(t) && t.format!=R32Uint))return false;
     if((qgpu_bicubic_fetch_mask(p.fetchMask)&(1u<<slot)) && !bicubicFormat(t.format))return false;
     // Integer storage is bit-exact SSBO access. It must never reach a float
     // image helper or the unimplemented integer hardware sampler path.
@@ -1006,8 +1029,7 @@ template<class P> inline uint32_t memoryConstantWords(const P &p) {
 inline bool imageFootprint(const Dispatch &d,const Program &p,uint32_t (&constants)[QGPU_IMAGE_CONSTANT_WORDS]) {
     if (p.stage!=Compute || p.imageMask>255 || p.sampleMask>255 || (p.fetchMask&~QGPU_FETCH_MASK) || p.queryMask>255 || p.samplerMask>255 ||
         bool(p.sampleMask)!=bool(p.samplerMask|p.constantSamplerMask) || (p.sampleMask&p.imageWriteMask) ||
-        ((p.imageReadMask|p.imageWriteMask|p.imageUintMask)&~p.imageMask) ||
-        (p.imageUintMask&(p.sampleMask|p.multisampleMask|p.depthTextureMask))) return false;
+        !validImageTypes(p)) return false;
     for (unsigned i=0;i<QGPU_COMPUTE_IMAGE_COUNT;++i) {
         const auto &t=d.images[i];uint64_t bytes=0;
         for(unsigned c=0;c<4;++c)constants[i*4+c]=0;

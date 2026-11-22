@@ -439,7 +439,7 @@ struct Parser {
         std::vector<QGPUConstantSampler> constantSamplers;
         for(const auto &item:globalSamplers)samplerBindings[item.first]=UINT32_MAX;
         bool imageIncluded=false,samplerIncluded=false,comparisonIncluded=false,usesDiscard=false;std::set<std::string> depthTextures;
-        std::set<std::string> arrayTextures,cubeTextures,multisampleTextures;std::set<bool> cubeHeaders;
+        std::set<std::string> arrayTextures,cubeTextures,multisampleTextures,bufferTextures;std::set<bool> cubeHeaders;
         std::set<unsigned> graphicsHeaders,fetchSlots;
         std::map<std::string,std::string> aliases,structVariables;
         if (aggregate) {
@@ -471,8 +471,9 @@ struct Parser {
             bool depthTexture=kind=="depth2d" || kind=="depth2d_array" || kind=="depth2d_ms" || kind=="depth2d_ms_array";
             if(depthTexture)kind="texture"+kind.substr(5);
             bool unsignedTexture=false;
-            std::string textureAccess=(kind=="texture2d_ms" || kind=="texture2d_ms_array")?"read":"sample";
-            if (kind=="texture2d" || kind=="texture2d_array" || kind=="texturecube" || kind=="texturecube_array" || kind=="texture2d_ms" || kind=="texture2d_ms_array") {
+            const bool bufferTexture=kind=="texture_buffer";
+            std::string textureAccess=(bufferTexture || kind=="texture2d_ms" || kind=="texture2d_ms_array")?"read":"sample";
+            if (bufferTexture || kind=="texture2d" || kind=="texture2d_array" || kind=="texturecube" || kind=="texturecube_array" || kind=="texture2d_ms" || kind=="texture2d_ms_array") {
                 take("<");auto element=take();unsignedTexture=element=="uint";if(element!="float" && !unsignedTexture)fail("unsupported texture element type");if(pos<t.size() && t[pos]==",") {take(",");take("access");take("::");textureAccess=take();}take(">");
             }
             auto variable=take();samplerBindings.erase(variable);
@@ -507,13 +508,18 @@ struct Parser {
                 if (declaredStructures.insert(kind).second) header+=structGLSL(kind);
                 header+="layout(std430,binding="+std::to_string(slot)+") readonly buffer QBuffer"+std::to_string(slot)+
                     " { uint data[]; } _qbuffer"+std::to_string(slot)+";\n";
-            } else if (!pointer && (kind=="texture2d" || kind=="texture2d_array" || kind=="texturecube" || kind=="texturecube_array" || kind=="texture2d_ms" || kind=="texture2d_ms_array") && attr=="texture") {
+            } else if (!pointer && (bufferTexture || kind=="texture2d" || kind=="texture2d_array" || kind=="texturecube" || kind=="texturecube_array" || kind=="texture2d_ms" || kind=="texture2d_ms_array") && attr=="texture") {
                 unsigned access=textureAccess=="read"?1:textureAccess=="write"?2:textureAccess=="read_write"?3:textureAccess=="sample"?4:0;
                 if (!access || (s && access!=4 && access!=1) || !imageSlots.insert(slot).second) fail("textures require distinct bindings and stage-compatible access");
                 bool array=kind=="texture2d_array" || kind=="texturecube_array" || kind=="texture2d_ms_array",cube=kind.rfind("texturecube",0)==0;
                 if(depthTexture){if(cube || (access!=1 && access!=4))fail("depth textures require read/sample access and 2D shape");depthTextures.insert(variable);e.reflection.depthTextureMask|=1u<<slot;}
                 bool ms=kind=="texture2d_ms" || kind=="texture2d_ms_array";if(ms){if(access!=1)fail("multisample textures are read-only");multisampleTextures.insert(variable);}
                 if(unsignedTexture){if(s || ms || depthTexture || access==4)fail("uint textures require compute read/write access without multisampling");e.reflection.imageUintMask|=1u<<slot;}
+                if(bufferTexture) {
+                    if(!unsignedTexture || s || access==4)fail("texture_buffer requires compute uint read/write access");
+                    bufferTextures.insert(variable);
+                    e.reflection.imageUintMask|=1u<<(QGPU_TEXTURE_BUFFER_SHIFT+slot);
+                }
                 if(array)arrayTextures.insert(variable);if(cube)cubeTextures.insert(variable);
                 unsigned shape=ms?(array?5:4):unsigned(array)+2u*unsigned(cube);
                 if(!s) {
@@ -928,7 +934,15 @@ struct Parser {
                     for(unsigned j=0;j<imageExtra;++j)result+="uint("+expression(args[first+j])+"),";
                     return result;
                 };
-                if(ms && method=="read" && args.size()==2+sampleExtra) {
+                if(bufferTextures.count(v)) {
+                    if(method=="read" && (memory.second&1) && args.size()==1)
+                        value=function+"_read(uvec2("+expression(args[0])+",0u),0u)";
+                    else if(method=="write" && (memory.second&2) && args.size()==2)
+                        value=function+"_write("+expression(args[0])+",uvec2("+expression(args[1])+",0u),0u)";
+                    else if(method=="get_width" && args.empty())
+                        value="_qimage_info["+slot+"].x";
+                    else fail("unsupported texture_buffer operation");
+                } else if(ms && method=="read" && args.size()==2+sampleExtra) {
                     if(hardwareRead && fetchSlots.insert(memory.first).second)header+=graphicsFetchFunctions(memory.first,shape,s);
                     value=function+"_read(uvec2("+expression(args[0])+"),"+(array?"uint("+expression(args[1])+"),":"")+"uint("+expression(args[1+sampleExtra])+")"+")";
                 } else if(ms && method=="get_num_samples" && args.empty())value=hardwareRead?"(1u<<(("+prefix+"_info["+slot+"].w>>28u)&3u))":(array?"_q_ms_array_samples(":"_q_ms_samples(")+slot+")";

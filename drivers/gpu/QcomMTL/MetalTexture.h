@@ -12,13 +12,14 @@ inline uint32_t linearTextureAlignment(uint32_t format) {
 // no new IOVA or storage; the same plane reaches the normal kernel validator.
 inline bool bufferTexture(uint32_t resource,uint64_t bufferBytes,uint64_t offset,
     uint64_t width,uint64_t height,uint64_t pitch,uint32_t format,uint32_t swizzle,
-    Shader::Texture &out,Shader::TextureLayout &layout,uint64_t imagePitch=0) {
+    Shader::Texture &out,Shader::TextureLayout &layout,uint64_t imagePitch=0,bool typedBuffer=false) {
     out={};layout={};
     const auto alignment=linearTextureAlignment(format);
     if(!alignment || !bufferBytes || bufferBytes>MaxBufferBytes || offset>bufferBytes ||
         offset>UINT32_MAX || width>UINT32_MAX || height>UINT32_MAX || pitch>UINT32_MAX ||
         (offset&(alignment-1)) || (pitch&(alignment-1)))return false;
     Shader::Texture candidate{resource,uint32_t(offset),uint32_t(width),uint32_t(height),uint32_t(pitch),format,0,swizzle};
+    if(typedBuffer)candidate.minSliceStride=Shader::TextureBufferLayout;
     Shader::TextureLayout checked;
     if(!Shader::textureLayout(candidate,checked,false) || checked.accessBytes>bufferBytes-offset ||
         (imagePitch && (imagePitch<checked.accessBytes || imagePitch>bufferBytes-offset)))return false;

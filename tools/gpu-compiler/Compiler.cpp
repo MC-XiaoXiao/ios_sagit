@@ -60,7 +60,7 @@ bool compileEntries(const std::vector<Entry> &entries,uint64_t registry,std::vec
             if(info.depthTextureMask&~entry.reflection.depthTextureMask) {
                 error=entry.name+": comparison sampler requires a declared depth texture";out.clear();return false;
             }
-            info.imageUintMask=entry.reflection.imageUintMask&info.imageMask;
+            info.imageUintMask=qgpu_mask_image_uint_flags(entry.reflection.imageUintMask,info.imageMask);
             info.depthTextureMask=entry.reflection.depthTextureMask&(info.imageMask|info.sampleMask|info.fetchMask|info.queryMask);
             if (info.varyingCount>entry.reflection.varyingCount) {
                 error=entry.name+": undeclared compiler stage input/output";out.clear();return false;

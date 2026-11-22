@@ -32,9 +32,9 @@ def build_metal_client():
     from project.build import clients as _component_clients
     source = build_state.ROOT / 'drivers/gpu/QcomMTL'
     _component_clients.build_iokit_client('metalctl', ['gpuctl/metalctl.mm'],
-                       headers=['gpuctl/PurgeableDiagnostics.h','gpuctl/UniformBufferDiagnostics.h','gpuctl/AuxConstantsDiagnostics.h','gpuctl/AIRNIROutputDiagnostics.h','gpuctl/RenderClearDiagnostics.h','gpuctl/EmptyDiscardDiagnostics.h','gpuctl/RenderFeedbackDiagnostics.h','gpuctl/ResourceFactoryDiagnostics.h','gpuctl/GMEMDiagnostics.h','gpuctl/GMEMPerformanceDiagnostics.h','gpuctl/GMEMBenchmarkGeometry.h',
+                       headers=['gpuctl/PurgeableDiagnostics.h','gpuctl/UniformBufferDiagnostics.h','gpuctl/AuxConstantsDiagnostics.h','gpuctl/AIRNIROutputDiagnostics.h','gpuctl/RenderClearDiagnostics.h','gpuctl/EmptyDiscardDiagnostics.h','gpuctl/RenderFeedbackDiagnostics.h','gpuctl/ResourceFactoryDiagnostics.h','gpuctl/TextureBufferDiagnostics.h','gpuctl/GMEMDiagnostics.h','gpuctl/GMEMPerformanceDiagnostics.h','gpuctl/GMEMBenchmarkGeometry.h',
                                 'gpuctl/MetalIOS13EncoderDiagnostics.h','gpuctl/MetalIndirectDrawDiagnostics.h','gpuctl/MetalICBDiagnostics.h','gpuctl/DepthStorageDiagnostics.h','gpuctl/VisibilityDiagnostics.h','gpuctl/PlaneStorageDiagnostics.h','gpuctl/Depth16Diagnostics.h','gpuctl/ColorTilingDiagnostics.h','gpuctl/PriorityContentionDiagnostics.h', '../drivers/gpu/QcomMTL/CoreFSCache.h',
-                                '../drivers/gpu/QcomMTL/QcomMTL.h', '../drivers/gpu/QcomMTL/NativeMetal.h', 'include/IOKitUser.h'],
+                                '../drivers/gpu/QcomMTL/QcomMTL.h', '../drivers/gpu/QcomMTL/NativeMetal.h', '../drivers/gpu/QcomMTL/TextureBufferTestShader.h', 'include/IOKitUser.h'],
                        protocol=['GPUDiagnostics.h', 'GPUUserProtocol.h','GPUNativeProtocol.h', 'GPUNativeDependencies.h','GPURenderPass.h','GPUShaderProtocol.h', 'GPUPrivateMemory.h', 'GPUAuxConstants.h', 'GPUUniformBuffers.h','GPUShaderInterface.h','GPUJITProtocol.h'],
                        extra_exports=['IORegistryEntryGetRegistryEntryID', 'IORegistryEntryCreateCFProperty', 'IOConnectCallMethod'],
                        frameworks=['Foundation', 'Metal', 'IOSurface', 'QuartzCore', 'CoreGraphics'], include_dirs=[source],
@@ -682,7 +682,7 @@ def build_gpu_shaders():
                     'id':identifier, 'name':function['name'], 'bufferMask':function['bufferMask'],
                     'writeMask':function['writeMask'], 'strides':function['strides'], 'instanceMask':function['instanceMask'],
                     'textureBindings':function.get('textureBindings',0),
-                    'imageUintMask':function.get('imageUintMask',0)&result['metadata']['imageMask']})
+                    'imageUintMask':function.get('imageUintMask',0)&(result['metadata']['imageMask']|(result['metadata']['imageMask']<<8))})
                 if function.get('bufferBindings'):
                     result['metadata']['bufferBindings']=function['bufferBindings']
                 m=result['metadata'];m['depthTextureMask']=function.get('depthTextureMask',0)&(m['imageMask']|m['sampleMask']|m['fetchMask']|m['queryMask'])
@@ -822,7 +822,7 @@ def build_gpu_metal():
                                       'IOConnectSetNotificationPort', 'IODataQueueAllocateNotificationPort'],
                        headers=['gpuctl/GPUConnection.h', 'include/IOKitUser.h',
                                 'gpu-compiler/Compiler.h','gpu-compiler/AIRNIR.h','gpu-compiler/AIRNIRLowering.h','gpu-compiler/AIRBicubicNIR.h','gpu-compiler/AIRNIR.cpp','gpu-compiler/Semantic.h','gpu-compiler/AIRControlFlow.h','gpu-compiler/LibraryArchive.h','gpu-compiler/FunctionConstants.h','gpu-compiler/AIRSpecialization.h','gpu-compiler/AIRIndirectCalls.h','gpu-compiler/AIRSIMD.h','gpu-compiler/AIRMatrixNIR.h','gpu-compiler/AIRVisibleFunctions.h','gpu-compiler/Interface.h','gpu-compiler/AuxConstants.h','gpu-compiler/UniformBuffers.h','gpu-compiler/Source.json','gpu-compiler/NOTICE.txt',
-                                '../drivers/gpu/QcomMTL/QcomMTL.h', '../drivers/gpu/QcomMTL/NativeMetal.h', '../drivers/gpu/QcomMTL/MetalSync.h', '../drivers/gpu/QcomMTL/MetalEventTimeline.h', '../drivers/gpu/QcomMTL/MetalTexture.h', '../drivers/gpu/QcomMTL/MetalColor.h', '../drivers/gpu/QcomMTL/MetalHeap.h', '../drivers/gpu/QcomMTL/MetalReference.h', '../drivers/gpu/QcomMTL/MetalArchive.h', '../drivers/gpu/QcomMTL/CoreFSCache.h', '../drivers/gpu/QcomMTL/MetalBatch.h', '../drivers/gpu/QcomMTL/MetalGMEM.h', '../drivers/gpu/QcomMTL/MetalUploadPool.h', '../drivers/gpu/QcomMTL/MetalRetirement.h',
+                                '../drivers/gpu/QcomMTL/QcomMTL.h', '../drivers/gpu/QcomMTL/NativeMetal.h', '../drivers/gpu/QcomMTL/TextureBufferTestShader.h', '../drivers/gpu/QcomMTL/MetalSync.h', '../drivers/gpu/QcomMTL/MetalEventTimeline.h', '../drivers/gpu/QcomMTL/MetalTexture.h', '../drivers/gpu/QcomMTL/MetalColor.h', '../drivers/gpu/QcomMTL/MetalHeap.h', '../drivers/gpu/QcomMTL/MetalReference.h', '../drivers/gpu/QcomMTL/MetalArchive.h', '../drivers/gpu/QcomMTL/CoreFSCache.h', '../drivers/gpu/QcomMTL/MetalBatch.h', '../drivers/gpu/QcomMTL/MetalGMEM.h', '../drivers/gpu/QcomMTL/MetalUploadPool.h', '../drivers/gpu/QcomMTL/MetalRetirement.h',
                                 'gpu-compiler/SystemShaderCatalog.h', build_state.BUILD / 'obj/drivers/generated/GPU/GPUSystemShaders.h',
                                 build_state.BUILD / 'obj/drivers/generated/GPU/GPUArchiveBuild.h', build_state.BUILD / 'obj/drivers/generated/GPU/archive-build.json',
                                 *('sdk/iPhoneOS18.6.sdk/System/Library/Frameworks/Metal.framework/Headers/'+name for name in
