@@ -73,6 +73,8 @@
 			<integer>1000</integer>
 			<key>IOMatchCategory</key>
 			<string>IOAcceleratorES</string>
+			<key>IOGLESBundleName</key>
+			<string>AppleMetalGLRenderer</string>
 			<key>MetalPluginName</key>
 			<string>QcomMTLDriver</string>
 			<key>MetalPluginClassName</key>
