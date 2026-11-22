@@ -236,7 +236,7 @@ struct DispatchIndirect {
     Dispatch dispatch;
     Binding arguments; // exactly three GPU-produced uint32_t workgroup counts
 };
-enum : uint32_t { RasterLineHalfWidthMask=127, RasterDepthClamp=1u<<8 };
+enum : uint32_t { RasterLineHalfWidthMask=127, RasterDepthClamp=1u<<8, RasterProvokingVertexLast=1u<<9 };
 struct Draw {
     uint64_t registry;
     uint32_t version, vertex, fragment, primitive, start, count;
@@ -271,7 +271,7 @@ inline uint32_t colorTargetMask(const Draw &d) {
     uint32_t mask=0;for(unsigned i=0;i<QGPU_COLOR_TARGET_COUNT;++i)if(colorTarget(d,i).resource)mask|=1u<<i;return mask;
 }
 inline bool validDraw(const Draw &d) {
-    if((d.rasterOptions&~(RasterLineHalfWidthMask|RasterDepthClamp)) ||
+    if((d.rasterOptions&~(RasterLineHalfWidthMask|RasterDepthClamp|RasterProvokingVertexLast)) ||
         ((d.rasterOptions&RasterDepthClamp) && d.depthClampFar>0x3f800000) ||
         !Visibility::valid(d.visibilityMode,d.visibility.resource,d.visibility.offset,d.visibility.bytes,d.visibility.reserved))return false;
     const uint32_t depthBias[]={d.depthBiasConstant,d.depthBiasSlope,d.depthBiasClamp};
