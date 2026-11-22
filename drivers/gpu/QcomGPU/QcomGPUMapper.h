@@ -51,6 +51,12 @@ public:
     uint64_t kernelContext() const;
     bool kernelContextSelected() const; // read-only check; permits a recorded non-stalled fault
     bool probeContextSelected(uint64_t ttbr) const; // read-only registered-root observation
+    struct ContextFault {
+        uint64_t address=0;
+        unsigned asid=0;
+        bool registered=false;
+    };
+    bool getContextFault(ContextFault &) const;
     bool retainsMemory(IOMemoryDescriptor *) const;
     bool validateBufferMapping(const QcomGPUBuffer &,IOMemoryDescriptor *,IODMACommand *) const;
     bool armPurgeableUnmap(IOMemoryDescriptor *,IODMACommand *,uint64_t,uint64_t);
@@ -72,6 +78,7 @@ class QcomGPUAddressSpace : public OSObject {
     QcomGPUMapper *fMapper=nullptr;
 public:
     Adreno::PageTableContext context() const;
+    bool faultPageMapped(uint64_t address) const;
     void markSubmitted();
     bool retire(bool completed=false);
     bool reusableBy(const void *contextOwner) const;

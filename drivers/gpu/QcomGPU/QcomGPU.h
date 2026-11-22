@@ -246,6 +246,7 @@ class QcomGPU : public IOGPU {
     QcomGPUBuffer *acquireIndexSnapshot(uint64_t);
     void recycleIndexSnapshot(QcomGPUBuffer *&,bool);
     void faultHardware(bool recoverable=false);
+    void reportContextFault();
     void captureFaultState();
     bool recoveryAvailable() const;
     IOReturn recoverHardware();

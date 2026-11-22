@@ -92,6 +92,8 @@ struct QcomGPUMapper::State {
     SMMU::StreamAudit<> streamAudit; // State lock serializes capture/validation.
     struct PrivateRoot {QcomGPUAddressSpace *owner=nullptr;uint64_t ttbr=0;unsigned asid=0;} roots[GPU::MaxJobs];
     struct Mapping {Ledger::Record lease{};IOMemoryDescriptor *memory=nullptr;IODMACommand *command=nullptr;bool parkRequested=false,parked=false;} mappings[GPU::Native::Memory::MappingSlots]{};
+    ContextFault contextFault{};
+    bool contextFaultCaptured=false;
     uint32_t read(uint32_t offset) {
         auto v=*reinterpret_cast<volatile uint32_t *>(smmu->getVirtualAddress()+offset);
         // Match the loader's explicit 32-bit normalization for firmware-
@@ -162,12 +164,25 @@ struct QcomGPUMapper::State {
                 const auto far=pair(bank+0x60),ttbr=pair(bank+0x20);
                 owner->setProperty("GPUMapperFaultFSR",fsr,32);owner->setProperty("GPUMapperFaultFAR",far,64);
                 owner->setProperty("GPUMapperFaultSyndrome",syndrome,32);
-                kprintf("QcomGPU: mapper snapshot fsr=%x far=%llx fsynr0=%x fsynr1=%x ttbr=%llx context=%x sctlr=%x tcr=%x tcr2=%x\n",
-                    fsr,far,syndrome,syndrome1,ttbr,read(bank+0x34),read(bank),read(bank+0x30),read(bank+0x10));
-                kprintf("QcomGPU: mapper split far-lo=%x far-hi=%x ttbr-lo=%x ttbr-hi=%x sid=%x\n",
-                    read(bank+0x60),read(bank+0x64),read(bank+0x20),read(bank+0x24),read(0x1400+4*contract.bank));
-                for(const auto &mapping:mappings)if(mapping.memory) {
-                    kprintf("QcomGPU: retained mapping va=%llx length=%llx\n",mapping.lease.address,mapping.lease.length);
+                if(fsr!=UINT32_MAX && SMMU::contextFault(fsr)) {
+                    contextFaultCaptured=true;
+                    contextFault.address=far;contextFault.asid=unsigned(ttbr>>48);
+                    for(const auto &root:roots)if(root.owner && root.ttbr==ttbr)contextFault.registered=true;
+                    const auto *kind=contextFault.registered?"private":ttbr==contract.ttbr?"kernel":"unknown";
+                    IOLog("QcomGPU: mapper fault reason=%s fsr=%x far=%llx fsynr0=%x fsynr1=%x root=%s asid=%u\n",
+                        reason,fsr,far,syndrome,syndrome1,kind,contextFault.asid);
+                    const Mapping *nearest=nullptr;uint64_t distance=UINT64_MAX;
+                    for(const auto &mapping:mappings)if(mapping.memory && !mapping.parked) {
+                        const auto start=mapping.lease.address,length=mapping.lease.length;
+                        const auto delta=far<start?start-far:far-start<length?0:far-start-length+1;
+                        if(delta<distance){nearest=&mapping;distance=delta;if(!delta)break;}
+                    }
+                    if(nearest) {
+                        const auto &m=nearest->lease;
+                        IOLog("QcomGPU: mapper fault retained=%s va=%llx length=%llx requested=%llx far-offset=%c%llx\n",
+                            distance?"nearest":"contains",m.address,m.length,m.requested,far<m.address?'-':'+',
+                            far<m.address?m.address-far:far-m.address);
+                    }
                 }
             }
         }
@@ -304,6 +319,13 @@ struct QcomGPUAddressSpace::State {
 Adreno::PageTableContext QcomGPUAddressSpace::context() const {
     return fState && !fState->retired ? Adreno::PageTableContext{fState->tables.ttbr(),fState->hardware.contract.ttbr} :
         Adreno::PageTableContext{};
+}
+bool QcomGPUAddressSpace::faultPageMapped(uint64_t address) const {
+    auto &p=*fState;
+    IOLockLock(p.hardware.lock);
+    const bool mapped=!p.retired && p.tables.faultPageMapped(address);
+    IOLockUnlock(p.hardware.lock);
+    return mapped;
 }
 void QcomGPUAddressSpace::markSubmitted() {if(fState)fState->submitted=true;}
 bool QcomGPUAddressSpace::retire(bool completed) {
@@ -631,6 +653,15 @@ QcomGPUAddressSpace *QcomGPUMapper::createAddressSpace(const QcomGPUBuffer *ring
 uint64_t QcomGPUMapper::kernelContext() const {
     if(!fState || !fState->lock)return 0;auto &s=*fState;IOLockLock(s.lock);
     const auto root=s.ready && !s.fault?s.contract.ttbr:0;IOLockUnlock(s.lock);return root;
+}
+bool QcomGPUMapper::getContextFault(ContextFault &out) const {
+    if(!fState)return false;
+    auto &s=*fState;
+    IOLockLock(s.lock);
+    const bool captured=s.contextFaultCaptured;
+    if(captured)out=s.contextFault;
+    IOLockUnlock(s.lock);
+    return captured;
 }
 bool QcomGPUMapper::kernelContextSelected() const {
     if(!fState || !fState->lock)return false;auto &s=*fState;IOLockLock(s.lock);

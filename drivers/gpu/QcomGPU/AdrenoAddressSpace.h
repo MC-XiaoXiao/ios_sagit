@@ -306,6 +306,21 @@ public:
         if ((*entry&3)!=3 || !physical(*entry&Address)) return Failed;
         physicalAddress=(*entry&Address)|(address&4095);return OK;
     }
+    // Fault reporting must leave a published hierarchy untouched.
+    bool faultPageMapped(uint64_t address) const {
+        if(!sealed || !count || address>=(1ULL<<inputBits))return false;
+        unsigned page=0;
+        for(unsigned level=level0;level<=3;++level) {
+            const uint64_t entry=pages[page].entries[(address>>shift(level))&511];
+            if((entry&3)!=3)return false;
+            if(level==3)return physical(entry&Address);
+            unsigned child=page+1;
+            while(child<count && pages[child].physical!=(entry&Address))++child;
+            if(child==count || levels[child]!=level+1)return false;
+            page=child;
+        }
+        return false;
+    }
     // Read-only owner/physical validation for a completed retained hierarchy.
     // Pressure uses this for every selected root before freeing the first one.
     bool validateRetiredPages() {

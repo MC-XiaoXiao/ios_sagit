@@ -1499,6 +1499,117 @@ void QcomGPU::captureFaultState()
         offset+=bank.count;
     }
 }
+static void reportFaultBindings(const QcomGPUBuffer &ib,unsigned words,unsigned sequence,uint64_t far,
+    const QcomGPUBuffer *backing)
+{
+    const auto *commands=static_cast<const uint32_t *>(ib.bytes());
+    if(!commands || words>ib.length/4)return;
+    unsigned reports=0;
+    for(unsigned at=0;at<words && reports<8;) {
+        const auto offset=at,header=commands[at++],type=header>>28;
+        if(type!=4 && type!=7)break;
+        const auto count=header&(type==4?0x7fu:0x3fffu);
+        if(count>words-at)break;
+        const auto *payload=commands+at;at+=count;
+        if(type!=7)continue;
+        const auto opcode=(header>>16)&0x7f;
+        auto report=[&](const char *kind,unsigned slot,uint32_t low,uint32_t high) {
+            const auto address=uint64_t(low)|(uint64_t(high)<<32);
+            const bool samePage=(address>>12)==(far>>12);
+            const bool inRoot=backing && address>=backing->address && address-backing->address<backing->length;
+            if(!address || (!samePage && !inRoot) || reports==8)return;
+            ++reports;
+            IOLog("QcomGPU: fault binding seq=%u ib=%llx word=%u kind=%s slot=%u va=%llx far-offset=%c%llx\n",
+                sequence,ib.address,offset,kind,slot,address,far<address?'-':'+',far<address?address-far:far-address);
+        };
+        if(opcode==0x30 && count>=3) {
+            const auto source=(payload[0]>>16)&3,block=(payload[0]>>18)&15,kind=payload[1]&3;
+            if(source==2)report("load-state",block,payload[1]&~3u,payload[2]);
+            if(source==0 && kind==1 && count==15 && (block==0 || block==4 || block==5))
+                report("texture",payload[0]&0x3fffu,payload[7],payload[8]&A5XX_TEX_CONST_5_BASE_HI__MASK);
+            if(source==0 && kind==2 && (block==14 || block==15))
+                for(unsigned i=3;i+1<count;i+=2)report("ssbo",(i-3)/2,payload[i],payload[i+1]);
+        } else if(opcode==0x38 && count==7)report("indices",0,payload[4],payload[5]);
+        else if(opcode==0x3c && count==6 && (payload[0]&(1u<<4)))report("wait",0,payload[1],payload[2]);
+        else if(opcode==0x73 && count==5)report("copy-source",0,payload[3],payload[4]);
+    }
+}
+__attribute__((noinline,minsize)) void QcomGPU::reportContextFault()
+{
+    auto *mapper=OSDynamicCast(QcomGPUMapper,fMapper);
+    QcomGPUMapper::ContextFault fault;
+    if(!mapper || !mapper->getContextFault(fault))return;
+    const auto far=fault.address;
+    const auto ib1=uint64_t(fRegisters.read(REG_A5XX_CP_IB1_BASE*4))|
+        (uint64_t(fRegisters.read((REG_A5XX_CP_IB1_BASE+1)*4))<<32);
+    const auto ib2=uint64_t(fRegisters.read(REG_A5XX_CP_IB2_BASE*4))|
+        (uint64_t(fRegisters.read((REG_A5XX_CP_IB2_BASE+1)*4))<<32);
+    IOLog("QcomGPU: fault CP ib1=%llx words=%x ib2=%llx words=%x jobs=%u active=%u\n",
+        ib1,fRegisters.read((REG_A5XX_CP_IB1_BASE+2)*4),ib2,
+        fRegisters.read((REG_A5XX_CP_IB2_BASE+2)*4),fJobCount,fActiveJob);
+    auto contains=[](const QcomGPUBuffer *buffer,uint64_t address) {
+        return buffer && address>=buffer->address && address-buffer->address<buffer->length;
+    };
+    for(unsigned n=0;n<fJobCount;++n) {
+        const auto slot=(fJobHead+n)%GPU::MaxJobs;const auto &job=fJobs[slot];
+        const auto context=job.addressSpace?job.addressSpace->context():Adreno::PageTableContext{};
+        const auto asid=unsigned(context.job>>48);
+        const bool active=slot==fActiveJob,selected=context.job && fault.registered && asid==fault.asid;
+        const bool mapped=job.addressSpace && job.addressSpace->faultPageMapped(far);
+        IOLog("QcomGPU: fault job slot=%u seq=%u stamp=%x pid=%u asid=%u selected=%u active=%u done=%u mapped=%u kinds=%x\n",
+            slot,job.sequence,job.native?job.native->stamp:0,job.diagnosticPID,asid,selected,active,
+            job.hardwareDone,mapped,job.native?job.native->commandKinds:0);
+        auto describe=[&](const char *kind,unsigned index,const QcomGPUBuffer *buffer,bool show=false) {
+            if(!buffer)return;
+            const auto *root=buffer->backing();
+            const unsigned matches=(contains(buffer,ib1)?1u:0u)|(contains(buffer,ib2)?2u:0u);
+            const bool inView=contains(buffer,far),inRoot=contains(root,far);
+            if(!inRoot && !matches && !show)return;
+            IOLog("QcomGPU: fault resource seq=%u kind=%s index=%u va=%llx bytes=%llx root-va=%llx root-bytes=%llx far-offset=%c%llx relation=%s ib-match=%u\n",
+                job.sequence,kind,index,buffer->address,buffer->length,root->address,root->length,
+                far<buffer->address?'-':'+',far<buffer->address?buffer->address-far:far-buffer->address,
+                inView?"view":inRoot?"backing":"outside",matches);
+        };
+        describe("primary-ib",0,job.ib,active || selected);
+        if(job.commandBuffers)for(unsigned i=0;i<job.commandBuffers->getCount();++i) {
+            const auto *buffer=OSDynamicCast(QcomGPUBuffer,job.commandBuffers->getObject(i));
+            if(buffer!=job.ib)describe("child-ib",i,buffer);
+        }
+        describe("indices",0,job.indices,active || selected);describe("scratch",0,job.scratch,active || selected);
+        const QcomGPUBuffer *nearest=nullptr;uint64_t distance=UINT64_MAX;unsigned nearestIndex=0;
+        for(unsigned i=0;i<job.bufferCount;++i) {
+            const auto *buffer=job.buffers[i];
+            describe("resource",i,buffer);
+            if(buffer) {
+                const auto *root=buffer->backing();
+                const auto delta=far<root->address?root->address-far:far-root->address<root->length?0:far-root->address-root->length+1;
+                if(delta<distance){nearest=root;nearestIndex=i;distance=delta;}
+            }
+            if(!job.cachePlan || !buffer || !contains(buffer->backing(),far))continue;
+            const auto &plan=*static_cast<const GPU::MappingBounds::Plan *>(job.cachePlan->getBytesNoCopy());
+            GPU::MappingBounds::RootSelection root;
+            if(!GPU::MappingBounds::selectRoot(&plan,job.buffers,job.bufferCount,i,root))continue;
+            bool planned=false;
+            GPU::MappingBounds::visitSelected(&plan,root,[&](const GPU::MappingBounds::PageSpan &span) {
+                planned|=far>=span.first && far<span.end;return true;
+            });
+            IOLog("QcomGPU: fault mapping plan seq=%u resource=%u full-root=%u covers-far=%u\n",
+                job.sequence,i,root.fallback,planned);
+        }
+        if((active || selected) && nearest && distance)describe("nearest",nearestIndex,job.buffers[nearestIndex],true);
+        if(job.commandBuffers && job.commandList) {
+            const auto *list=static_cast<const Adreno::IndirectBuffer *>(job.commandList->getBytesNoCopy());
+            for(unsigned i=0;i<job.commandBuffers->getCount();++i) {
+                const auto *buffer=OSDynamicCast(QcomGPUBuffer,job.commandBuffers->getObject(i));
+                if(!buffer || (!contains(buffer,ib1) && !contains(buffer,ib2)))continue;
+                for(unsigned k=0;k<job.commandList->getLength()/sizeof(*list);++k)if(list[k].address==buffer->address) {
+                    reportFaultBindings(*buffer,list[k].words,job.sequence,far,nearest);break;
+                }
+            }
+        } else if(contains(job.ib,ib1) || contains(job.ib,ib2))
+            reportFaultBindings(*job.ib,job.commandWords,job.sequence,far,nearest);
+    }
+}
 void QcomGPU::faultHardware(bool recoverable)
 {
     fPreparedSubmission=nullptr;
@@ -1508,10 +1619,11 @@ void QcomGPU::faultHardware(bool recoverable)
         const auto status=fRegisters.read(Adreno::Status),irq=fRegisters.read(Adreno::InterruptStatus);
         const auto cp=fRegisters.read(Adreno::CPInterruptStatus);
         const auto read=fRegisters.read(Adreno::RBRead),write=fRegisters.read(Adreno::RBWrite);
-        kprintf("QcomGPU: fault recoverable=%u jobs=%u active=%u status=%x irq=%x cp-error=%x rptr=%x wptr=%x\n",
+        IOLog("QcomGPU: fault recoverable=%u jobs=%u active=%u status=%x irq=%x cp-error=%x rptr=%x wptr=%x\n",
             recoverable,fJobCount,fActiveJob,status,irq,cp,read,write);
         setProperty("GPUFaultStatus",status,32);setProperty("GPUFaultIRQs",irq,32);
         setProperty("GPUFaultCPError",cp,32);setProperty("GPUFaultRptr",read,32);setProperty("GPUFaultWptr",write,32);
+        reportContextFault();
         fEngine.captureExternalFault();
         if(fEngine.failureCode) {
             setProperty("GPUFaultPriorityRingCode",fEngine.failureCode,32);
