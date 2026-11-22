@@ -19,6 +19,7 @@
 #include "GPUConnection.h"
 #include <GPUShaderProtocol.h>
 #include <GPUIndirectDispatch.h>
+#include <GPUIndirectDraw.h>
 #include <GPUSurfaceProtocol.h>
 #include <GPUBlit.h>
 #include <GPUPlaneTransfer.h>
@@ -436,6 +437,7 @@ public:
 @interface QcomMTLOperation : NSObject {
 @public
     NSUInteger _nativeRow,_nativeByte;
+    uint64_t _indirectDrawToken;
     BOOL _borrowed;
     MetalLifetime::Reference<QcomMTLBuffer *> _sourceReference,_destinationReference;
     MetalLifetime::Reference<id<MTLEvent>> _eventReference;
@@ -453,6 +455,7 @@ public:
 @property (nonatomic) BOOL shaderBufferWrites, immutableFill, gmemEligible, framebufferReads;
 @property (nonatomic) BOOL discardedClear; // CPU resource validation/lifetime only
 @property (nonatomic) BOOL residencyOnly;
+@property (nonatomic) BOOL indirectDraw;
 @property (nonatomic, copy) NSData *renderPass;
 @property (nonatomic) NSUInteger renderPassDraws;
 @property (nonatomic, copy) NSData *shaderPayload;
@@ -686,6 +689,7 @@ public:
     BOOL _encoderActive, _hasCapacity, _retainedReferences;
     NSMutableArray *_ownedResources;
     QcomMTLBuffer *_inlinePage;
+    QcomMTLBuffer *_indirectDrawScratch;
     NSUInteger _inlineUsed, _inlinePages;
     BOOL _blocked, _eventPending, _eventReady, _readyForExecution;
     BOOL _awaitingRetirement,_inRetirement,_nativeAdmitted;
@@ -706,6 +710,7 @@ public:
 - (void)setResponsibleTaskIDs:(const uint32_t *)ids count:(uint32_t)count;
 - (void)retainInternalResource:(id)resource;
 - (QcomMTLBuffer *)newInlineSnapshot:(const void *)bytes length:(NSUInteger)length;
+- (QcomMTLBuffer *)indirectDrawScratch;
 - (void)fail:(NSError *)error;
 - (void)failIndirectGrid;
 - (void)record:(QcomMTLOperation *)operation;
@@ -972,6 +977,10 @@ static bool visibleTableMatches(QcomMTLBuffer *,QcomMTLFunction *);
 - (void)encodeDraw:(MTLPrimitiveType)primitive start:(NSUInteger)start count:(NSUInteger)count
     instances:(NSUInteger)instances baseInstance:(NSUInteger)baseInstance
     indices:(QcomMTLBuffer *)indices indexSize:(NSUInteger)indexSize offset:(NSUInteger)indexOffset baseVertex:(NSInteger)baseVertex;
+- (void)encodeDraw:(MTLPrimitiveType)primitive start:(NSUInteger)start count:(NSUInteger)count
+    instances:(NSUInteger)instances baseInstance:(NSUInteger)baseInstance
+    indices:(QcomMTLBuffer *)indices indexSize:(NSUInteger)indexSize offset:(NSUInteger)indexOffset baseVertex:(NSInteger)baseVertex
+    indirectBuffer:(QcomMTLBuffer *)arguments indirectOffset:(NSUInteger)argumentOffset;
 @end
 
 namespace {
@@ -4766,7 +4775,7 @@ static bool makeBlitDispatch(const GPU::Blit::ComputePlan &plan,GPU::Shader::Dis
     if(operation.barrier) {
         GPU::Command barrier{GPU::Barrier,0,0,0,0,0};return [self submitCommands:&barrier count:1];
     }
-    if(operation.shaderOpcode)return [self submitShader:operation.shaderOpcode payload:operation.shaderPayload];
+    if(operation.shaderOpcode && !operation.indirectDraw)return [self submitShader:operation.shaderOpcode payload:operation.shaderPayload];
     auto *destination=operation.destination;const bool copy=operation.source!=nil;
     GPU::Blit::ComputePlan plan;
     if(copy) {
@@ -4991,6 +5000,21 @@ static bool makeBlitDispatch(const GPU::Blit::ComputePlan &plan,GPU::Shader::Dis
     if(!resource)return;[_condition lock];
     if(_status<MTLCommandBufferStatusCommitted)[_ownedResources addObject:resource];
     [_condition unlock];
+}
+- (QcomMTLBuffer *)indirectDrawScratch {
+    [_condition lock];QcomMTLBuffer *scratch=_indirectDrawScratch;[_condition unlock];
+    if(scratch)return scratch;
+    auto allocated=[[QcomMTLBuffer alloc] initWithDevice:_queue->_owner
+        length:GPU::IndirectDraw::IndexedBytes options:MTLResourceStorageModeShared];
+    if(!allocated.contents)return nil;
+    [_condition lock];
+    if(!_error && _status<MTLCommandBufferStatusCommitted && _encoderActive && !_indirectDrawScratch) {
+        _indirectDrawScratch=allocated;
+        [_ownedResources addObject:allocated];
+    }
+    scratch=_indirectDrawScratch;
+    [_condition unlock];
+    return scratch;
 }
 - (QcomMTLBuffer *)newInlineSnapshot:(const void *)bytes length:(NSUInteger)length {
     // Pinned AGXA10 setBytes/VertexBytes/FragmentBytes likewise advance an
@@ -5481,6 +5505,37 @@ static bool makeBlitDispatch(const GPU::Blit::ComputePlan &plan,GPU::Shader::Dis
                     _queue->_executing=nil;publishCPU();[_queue->_owner->_transportLock unlock];
                     @try {status=[_queue executeEvent:operation];}
                     @finally {[_queue->_owner->_transportLock lock];_queue->_executing=self;publishCPU();}
+                } else if(operation.indirectDraw) {
+                    // Preserve the copy cursor and token across admission
+                    // deferral. No later operation can overwrite this
+                    // command buffer's staging allocation before hydration.
+                    if(!operation->_indirectDrawToken) {
+                        status=[_queue execute:operation];
+                        if(!status)operation->_indirectDrawToken=_queue->_completions.issued();
+                    }
+                    if(!status) {
+                        status=[_queue waitNative:operation->_indirectDrawToken buffer:self allQueues:NO];
+                        if(status==kIOReturnNotReady && !_queue->_completionError){paused=YES;status=0;break;}
+                    }
+                    if(!status) {
+                        GPU::Shader::Draw draw;
+                        memcpy(&draw,operation.shaderPayload.bytes,sizeof(draw));
+                        uint32_t words[5]{};
+                        memcpy(words,operation.destination.contents,operation.bytes);
+                        switch(GPU::IndirectDraw::resolve(draw,words)) {
+                        case GPU::IndirectDraw::Result::Invalid: status=kIOReturnBadArgument;break;
+                        case GPU::IndirectDraw::Result::Empty: break;
+                        case GPU::IndirectDraw::Result::Draw: {
+                            id owner=(operation->_borrowed?live:operation.resources).firstObject;
+                            auto pipeline=[owner isKindOfClass:[QcomMTLRenderPipeline class]]?(QcomMTLRenderPipeline *)owner:nil;
+                            if(!pipeline || !GPU::IndirectDraw::vertexBindings(draw,*pipeline->_vertex->_program)) {
+                                status=kIOReturnBadArgument;break;
+                            }
+                            status=[_queue submitShader:GPU::ShaderDraw payload:[NSData dataWithBytes:&draw length:sizeof(draw)]];
+                            break;
+                        }
+                        }
+                    }
                 } else if(operation.renderPass) {
                     NSMutableArray<QcomMTLOperation *> *pass=[NSMutableArray array];
                     if(!operation.renderPassDraws || operation.renderPassDraws>_operations.count-_nextOperation)status=kIOReturnBadArgument;
@@ -5516,7 +5571,8 @@ static bool makeBlitDispatch(const GPU::Blit::ComputePlan &plan,GPU::Shader::Dis
                     const bool mixed=_queue->_owner->_mixedBatchShaders && batchableShader(operation);
                     for(NSUInteger next=_nextOperation+1;planned && (mixed || operation.shaderOpcode==GPU::ShaderDraw) && _queue->_owner->_batchShaders && next<_operations.count && batch.count<_queue->_owner->_batchCommandLimit;++next) {
                         auto candidate=_operations[next];
-                        if(candidate.discardedClear || candidate.residencyOnly || candidate.renderPass || candidate.event || candidate.fence || candidate.barrier || candidate.responsibleTaskIDs) {timing.record.detail+=uint64_t(1)<<32;break;}
+                        if(candidate.discardedClear || candidate.residencyOnly || candidate.indirectDraw || candidate.renderPass || candidate.event || candidate.fence ||
+                            candidate.barrier || candidate.responsibleTaskIDs) {timing.record.detail+=uint64_t(1)<<32;break;}
                         if(mixed?!batchableShader(candidate):candidate.shaderOpcode!=operation.shaderOpcode) {timing.record.detail+=uint64_t(1)<<32;break;}
                         BOOL nextValid=NO;NSArray *nextLive=[candidate copyLiveResourcesWithValidity:&nextValid];
                         [cpuResources addObjectsFromArray:nextLive];
@@ -5649,7 +5705,7 @@ static bool makeBlitDispatch(const GPU::Blit::ComputePlan &plan,GPU::Shader::Dis
     // The native ID is recycled only by the root's LAST release, even if an
     // old encoder still retains a snapshot. No pool/transport lock under this
     // condition; failed/cancelled buffers keep the ordinary delete/quarantine.
-    _inlinePage=nil;_inlineUsed=_inlinePages=0;
+    _inlinePage=nil;_inlineUsed=_inlinePages=0;_indirectDrawScratch=nil;
     BOOL exclusive=admission==MetalRetirement::Budget::Admission::Exclusive;
     if(exclusive){_cleanupStarted=YES;_blocked=YES;}
     [_condition unlock];
@@ -6983,6 +7039,13 @@ bool resolvesStoreAction(MTLStoreAction action) {
 - (void)encodeDraw:(MTLPrimitiveType)primitive start:(NSUInteger)start count:(NSUInteger)count
     instances:(NSUInteger)instances baseInstance:(NSUInteger)baseInstance
     indices:(QcomMTLBuffer *)indices indexSize:(NSUInteger)indexSize offset:(NSUInteger)indexOffset baseVertex:(NSInteger)baseVertex {
+    [self encodeDraw:primitive start:start count:count instances:instances baseInstance:baseInstance
+        indices:indices indexSize:indexSize offset:indexOffset baseVertex:baseVertex indirectBuffer:nil indirectOffset:0];
+}
+- (void)encodeDraw:(MTLPrimitiveType)primitive start:(NSUInteger)start count:(NSUInteger)count
+    instances:(NSUInteger)instances baseInstance:(NSUInteger)baseInstance
+    indices:(QcomMTLBuffer *)indices indexSize:(NSUInteger)indexSize offset:(NSUInteger)indexOffset baseVertex:(NSInteger)baseVertex
+    indirectBuffer:(QcomMTLBuffer *)arguments indirectOffset:(NSUInteger)argumentOffset {
     MetalEncodingWork timing(_drawEncodingTicks,_encodingBegin!=0);
     checkEncoder(_ended);
     __attribute__((objc_precise_lifetime)) NSArray *live=[self copyLiveBindings];
@@ -6994,7 +7057,7 @@ bool resolvesStoreAction(MTLStoreAction action) {
         baseVertex < INT32_MIN || baseVertex > INT32_MAX ||
         (indexSize && (![indices isKindOfClass:[QcomMTLBuffer class]] || indices.device != self.device ||
             (indexOffset & (indexSize-1)) || indexOffset > UINT32_MAX ||
-            !validRange(indices.length,indexOffset,uint64_t(count)*indexSize)))) {
+            !validRange(indices.length,indexOffset,arguments?0:uint64_t(count)*indexSize)))) {
         [_buffer fail:failure([NSString stringWithFormat:@"Invalid draw: pipeline=%u primitive=%lu start=%lu count=%lu instances=%lu base_instance=%lu base_vertex=%lld index_size=%lu index_offset=%lu index_length=%lu",
             _pipeline.get()!=nil,(unsigned long)primitive,(unsigned long)start,(unsigned long)count,(unsigned long)instances,
             (unsigned long)baseInstance,(long long)baseVertex,(unsigned long)indexSize,(unsigned long)indexOffset,(unsigned long)indices.length])]; return;
@@ -7013,7 +7076,10 @@ bool resolvesStoreAction(MTLStoreAction action) {
     draw.primitive = (uint32_t)primitive; draw.start = (uint32_t)start; draw.count = (uint32_t)count;
     draw.instances = (uint32_t)instances; draw.baseInstance = (uint32_t)baseInstance; draw.baseVertex = (int32_t)baseVertex;
     draw.indexSize = (uint32_t)indexSize;
-    if (indexSize) draw.indices = {indices->_resource.id,(uint32_t)(indices->_nativeOffset+indexOffset),(uint32_t)(count*indexSize),0};
+    if (indexSize) {
+        const auto indexBytes=arguments?indices.length-indexOffset:count*indexSize;
+        draw.indices={indices->_resource.id,uint32_t(indices->_nativeOffset+indexOffset),uint32_t(indexBytes),0};
+    }
     draw.target=_attachments[0];draw.depth=_attachments[QGPU_COLOR_TARGET_COUNT];draw.stencil=_attachments[QGPU_COLOR_TARGET_COUNT+1];
     for(unsigned i=1;i<QGPU_COLOR_TARGET_COUNT;++i)if(_targets[i].get()){draw.colorTargets[i-1]=_attachments[i];draw.colorStates[i-1]=_pipeline.get()->_colorStates[i];}
     draw.depthStencil=_depthStencil;
@@ -7039,14 +7105,15 @@ bool resolvesStoreAction(MTLStoreAction action) {
     for (NSUInteger i = 0; i < GPU::Shader::MaxBindings; ++i) if ((vertex->bufferMask|fetchBindings) & (1u<<i)) {
         unsigned logical=GPU::Shader::bufferBinding(_pipeline.get()->_vertexBufferBindings,unsigned(i));
         QcomMTLBuffer *buffer = _buffers[logical].get(); NSUInteger offset = _offsets[logical];
-        uint64_t elements = (vertex->instanceMask&(1u<<i)) ? uint64_t(baseInstance)+instances : indexSize ? 0 : uint64_t(start)+count;
+        uint64_t elements = (vertex->instanceMask&(1u<<i)) ? uint64_t(baseInstance)+instances : (indexSize || arguments) ? 0 : uint64_t(start)+count;
         uint64_t required=0;
-        if (!buffer || !GPU::Shader::bindingBytes(*vertex,(unsigned)i,elements,uint64_t(baseInstance)+instances,required) || !validRange(buffer.length,offset,required)) {
+        if (!buffer || (!arguments && !GPU::Shader::bindingBytes(*vertex,(unsigned)i,elements,uint64_t(baseInstance)+instances,required)) ||
+            !validRange(buffer.length,offset,required)) {
             [_buffer fail:failure(@"Draw exceeds a vertex buffer", MTLCommandBufferErrorInvalidResource)]; return;
         }
         draw.buffers[i] = {buffer->_resource.id,(uint32_t)(buffer->_nativeOffset+offset),(uint32_t)(buffer.length-offset),0}; [retained addObject:buffer];
     }
-    if (!indexSize && !GPU::Shader::vertexFootprint(*vertex,draw,uint64_t(start)+count,fetchBindings)) {
+    if (!indexSize && !arguments && !GPU::Shader::vertexFootprint(*vertex,draw,uint64_t(start)+count,fetchBindings)) {
         [_buffer fail:failure(@"Vertex attributes exceed bound buffer ranges",MTLCommandBufferErrorInvalidResource)];return;
     }
     const auto *fragment=&GPU::Shader::rasterProgram(*_pipeline.get()->_fragment->_program,draw.rasterSamples);
@@ -7134,6 +7201,18 @@ bool resolvesStoreAction(MTLStoreAction action) {
     operation.gmemEligible=GPU::RenderPass::programsEligible(*vertex,*fragment);
     _framebufferReadMask|=fragment->framebufferMask;
     operation.framebufferReads=fragment->framebufferMask!=0;
+    if(arguments) {
+        // Native framebuffer passes cannot include a host admission point.
+        // The existing sysmem path retains pass backing through this copy.
+        auto scratch=[_buffer indirectDrawScratch];
+        if(!scratch){[_buffer fail:failure(@"Indirect draw staging allocation failed",MTLCommandBufferErrorOutOfMemory)];return;}
+        operation.indirectDraw=YES;operation.gmemEligible=NO;_gmemCandidate=NO;
+        operation.source=arguments;operation.destination=scratch;
+        operation.sourceOffset=arguments->_nativeOffset+argumentOffset;
+        operation.destinationOffset=scratch->_nativeOffset;
+        operation.bytes=GPU::IndirectDraw::argumentBytes(indexSize!=0);
+        operation.rows=1;operation.sourceStride=operation.destinationStride=operation.bytes;
+    }
     operation.shaderPayload = [NSData dataWithBytes:&draw length:sizeof(draw)]; operation.resources = retained;
     [_buffer record:operation];
 }
@@ -7164,6 +7243,34 @@ bool resolvesStoreAction(MTLStoreAction action) {
     }
     [self encodeDraw:type start:0 count:count instances:instances baseInstance:baseInstance
         indices:(QcomMTLBuffer *)indices indexSize:indexType == MTLIndexTypeUInt16 ? 2 : 4 offset:offset baseVertex:baseVertex];
+}
+- (void)drawIndirect:(MTLPrimitiveType)type indexBuffer:(QcomMTLBuffer *)indices indexSize:(NSUInteger)indexSize
+    indexBufferOffset:(NSUInteger)indexOffset indirectBuffer:(id<MTLBuffer>)buffer indirectBufferOffset:(NSUInteger)offset {
+    checkEncoder(_ended);
+    static_assert(sizeof(MTLDrawPrimitivesIndirectArguments)==GPU::IndirectDraw::PrimitivesBytes &&
+        offsetof(MTLDrawPrimitivesIndirectArguments,vertexStart)==8 && offsetof(MTLDrawPrimitivesIndirectArguments,baseInstance)==12 &&
+        sizeof(MTLDrawIndexedPrimitivesIndirectArguments)==GPU::IndirectDraw::IndexedBytes &&
+        offsetof(MTLDrawIndexedPrimitivesIndirectArguments,indexStart)==8 && offsetof(MTLDrawIndexedPrimitivesIndirectArguments,baseVertex)==12 &&
+        offsetof(MTLDrawIndexedPrimitivesIndirectArguments,baseInstance)==16,"Metal indirect draw arguments");
+    auto *arguments=[buffer isKindOfClass:[QcomMTLBuffer class]]?(QcomMTLBuffer *)buffer:nil;
+    if(!arguments || arguments.device!=self.device || !GPU::IndirectDraw::argumentRange(arguments.length,arguments->_nativeOffset,offset,indexSize!=0)) {
+        [_buffer fail:failure(@"Invalid indirect draw arguments",MTLCommandBufferErrorInvalidResource)];return;
+    }
+    [self encodeDraw:type start:0 count:1 instances:1 baseInstance:0 indices:indices indexSize:indexSize offset:indexOffset
+        baseVertex:0 indirectBuffer:arguments indirectOffset:offset];
+}
+- (void)drawPrimitives:(MTLPrimitiveType)type indirectBuffer:(id<MTLBuffer>)buffer indirectBufferOffset:(NSUInteger)offset {
+    [self drawIndirect:type indexBuffer:nil indexSize:0 indexBufferOffset:0 indirectBuffer:buffer indirectBufferOffset:offset];
+}
+- (void)drawIndexedPrimitives:(MTLPrimitiveType)type indexType:(MTLIndexType)indexType
+    indexBuffer:(id<MTLBuffer>)indices indexBufferOffset:(NSUInteger)indexOffset
+    indirectBuffer:(id<MTLBuffer>)buffer indirectBufferOffset:(NSUInteger)offset {
+    checkEncoder(_ended);
+    if(indexType!=MTLIndexTypeUInt16 && indexType!=MTLIndexTypeUInt32) {
+        [_buffer fail:failure(@"Only UInt16 and UInt32 indices are supported")];return;
+    }
+    [self drawIndirect:type indexBuffer:(QcomMTLBuffer *)indices indexSize:indexType==MTLIndexTypeUInt16?2:4
+        indexBufferOffset:indexOffset indirectBuffer:buffer indirectBufferOffset:offset];
 }
 - (void)forwardInvocation:(NSInvocation *)invocation {
     if (_ended || _buffer.status >= MTLCommandBufferStatusCommitted) { [super forwardInvocation:invocation]; return; }
