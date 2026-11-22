@@ -12,6 +12,10 @@ constexpr uint32_t VertexBuffer=QGPU_METAL_BUFFER_BINDING_COUNT-1;
 
 struct TriangleFactors { uint16_t edge[3], inside; };
 struct Vertex { float barycentric[3], patch; };
+struct PatchReferences {
+    uint32_t patch, controlPoints[ControlPoints];
+};
+static_assert(sizeof(PatchReferences)==16);
 
 enum class FactorResult { Draw, Culled, Unsupported };
 

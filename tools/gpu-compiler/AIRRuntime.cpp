@@ -125,6 +125,7 @@ class Lower {
     const PostTessellationLayout *postTessellation=nullptr;
     LLVMValueRef patchHandle=nullptr,patchControlPointFunction=nullptr;
     unsigned patchControlPointSlot=Shader::MaxBindings;
+    unsigned patchIndexSlot=Shader::MaxBindings;
     bool patchPosition=false;
     std::map<unsigned,const StageInputAttribute *> stageAttributes;
     std::string stageInputCode;
@@ -145,8 +146,27 @@ class Lower {
         patchControlPointSlot=slots.add(input.controlPointBuffer);
         if(patchControlPointSlot>=Shader::MaxBindings)fail("post-tessellation requires a free control-point buffer binding");
         stageStorageMask|=1u<<patchControlPointSlot;
+        if(input.indexed) {
+            for(unsigned binding=QGPU_METAL_BUFFER_BINDING_COUNT-1;binding>0;) {
+                --binding;
+                if(slots.physical(binding)==Shader::MaxBindings) {
+                    patchIndexSlot=slots.add(binding);
+                    e.postTessellationIndexBinding=binding;
+                    break;
+                }
+            }
+            if(patchIndexSlot>=Shader::MaxBindings)fail("indexed post-tessellation requires a free reference-table binding");
+            stageStorageMask|=1u<<patchIndexSlot;
+        }
         e.reflection.flags|=QGPU_SOFTWARE_TRIANGLE_PATCH;
         header+="layout(location=0) in vec4 _qpatch;\n";
+    }
+
+    std::string patchReference(unsigned word) const {
+        // Each vertex refers to one dense 16-byte record holding the Metal
+        // patch ID followed by three already validated control-point indices.
+        const auto offset="_q_addr_add(_q_addr_mul(uvec2(uint(_qpatch.w),0u),16u),"+addressConstant(4u*word)+")";
+        return bufferLoad(patchIndexSlot,offset,1);
     }
 
     void patchControlPointInput(LLVMValueRef arg,LLVMValueRef md) {
@@ -174,8 +194,9 @@ class Lower {
         if(LLVMGetTypeKind(t)!=LLVMVectorTypeKind || lanes(t)!=3 || !floating(t) || half(t) ||
             !LLVMIsAConstantInt(corner) || !integer(LLVMTypeOf(corner),32) || number(corner)>=3)
             fail("AIR control-point accessor requires a constant triangle corner and a float3 record");
-        const auto address="_q_addr_add(_q_addr_mul(uvec2(uint(_qpatch.w)*3u+"+
-            std::to_string(number(corner))+"u,0u),"+std::to_string(postTessellation->stride)+
+        const auto index=postTessellation->indexed?patchReference(1u+unsigned(number(corner))):
+            "uint(_qpatch.w)*3u+"+std::to_string(number(corner))+"u";
+        const auto address="_q_addr_add(_q_addr_mul(uvec2("+index+",0u),"+std::to_string(postTessellation->stride)+
             "u),"+addressConstant(postTessellation->offset)+")";
         auto value=controlFlow?storage.at(call).members[0]:data("v"+std::to_string(serial++));
         body+=(controlFlow?"":"vec3 ")+value.text+" = uintBitsToFloat("+bufferLoad(patchControlPointSlot,address,3)+");\n";
@@ -1161,6 +1182,13 @@ public:
                     lanes(t)!=3 || !floating(t) || half(t) || text(field(md,"air.arg_type_name"))!="float3")
                     fail("invalid triangle patch coordinates");
                 patchPosition=true;v.text="_qpatch.xyz";
+            } else if(has(md,"air.patch_id")) {
+                const auto kind=text(field(md,"air.arg_type_name"));
+                if(!postTessellation || !computeInputs.insert("patch_id").second ||
+                    !((integer(t,32) && kind=="uint") || (integer(t,16) && kind=="ushort")))
+                    fail("invalid AIR patch ID");
+                v.text=postTessellation->indexed?patchReference(0):"uint(_qpatch.w)";
+                if(integer(t,16))v.text=airIntegerMask(v.text,16,1);
             } else if (stage==1 && has(md,"air.vertex_input")) {
                 if(postTessellation)fail("vertex attributes must be part of the control-point record");
                 auto slot=number(field(md,"air.location_index"));auto kind=has(md,"air.visible_function_table")?std::string("uint"):text(field(md,"air.arg_type_name"));bool sign=kind.rfind("int",0)==0;

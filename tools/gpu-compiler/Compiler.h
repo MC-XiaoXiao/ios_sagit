@@ -10,6 +10,7 @@ struct Entry {
     std::string name, glsl;
     QGPUProgramDescription reflection{};
     unsigned stageRegionBinding=UINT32_MAX;
+    unsigned postTessellationIndexBinding=UINT32_MAX;
 };
 // MTLAttributeDescriptorArrayInternal supports attribute locations 0..30.
 constexpr unsigned StageInputAttributeCount=31;
@@ -29,6 +30,7 @@ bool lowerAIRStageInput(const void *,size_t,std::vector<Entry> &,std::string &,c
 bool inspectAIRStageInput(const void *,size_t,const std::string &,bool &,std::string &);
 struct PostTessellationLayout {
     unsigned controlPointBuffer=UINT32_MAX, stride=0, offset=0;
+    bool indexed=false;
 };
 bool inspectAIRPostTessellation(const void *,size_t,const std::string &,bool &,std::string &);
 bool lowerAIRPostTessellation(const void *,size_t,std::vector<Entry> &,std::string &,const std::string &,

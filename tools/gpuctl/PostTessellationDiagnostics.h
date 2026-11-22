@@ -71,15 +71,68 @@ static int stockPostTessellationTest(id<MTLDevice> device,const char *libraryPat
     [render drawPatches:3 patchStart:1 patchCount:1 patchIndexBuffer:nil patchIndexBufferOffset:0 instanceCount:1 baseInstance:0];
     [render endEncoding];
     if(!completed(commands))return 1;
-    uint8_t pixels[width*height*4];
-    [target getBytes:pixels bytesPerRow:width*4 fromRegion:MTLRegionMake2D(0,0,width,height) mipmapLevel:0];
-    const auto *inside=pixels+(8*width+20)*4;
-    const auto *outside=pixels+(8*width+7)*4;
-    if(inside[0] || inside[1]!=255 || inside[2] || inside[3]!=255 ||
-        outside[0] || outside[1] || outside[2] || outside[3]!=255) {
-        fprintf(stderr,"SceneKit tessellation pixels inside=%u,%u,%u,%u outside=%u,%u,%u,%u\n",
-            inside[0],inside[1],inside[2],inside[3],outside[0],outside[1],outside[2],outside[3]);return 1;
-    }
+    const auto readback=[&]() {
+        uint8_t pixels[width*height*4];
+        [target getBytes:pixels bytesPerRow:width*4 fromRegion:MTLRegionMake2D(0,0,width,height) mipmapLevel:0];
+        const auto *inside=pixels+(8*width+20)*4;
+        const auto *outside=pixels+(8*width+7)*4;
+        if(inside[0] || inside[1]!=255 || inside[2] || inside[3]!=255 ||
+            outside[0] || outside[1] || outside[2] || outside[3]!=255) {
+            fprintf(stderr,"SceneKit tessellation pixels inside=%u,%u,%u,%u outside=%u,%u,%u,%u\n",
+                inside[0],inside[1],inside[2],inside[3],outside[0],outside[1],outside[2],outside[3]);return false;
+        }
+        return true;
+    };
+    if(!readback())return 1;
     puts("STOCK_POST_TESSELLATION SceneKit_debug=pass triangle=3 patch_start=1 control_point_layout=pass readback=pass");
+    for(unsigned bytes:{2u,4u}) {
+        descriptor.tessellationControlPointIndexType=bytes==2?MTLTessellationControlPointIndexTypeUInt16:
+            MTLTessellationControlPointIndexTypeUInt32;
+        auto indexed=[device newRenderPipelineStateWithDescriptor:descriptor error:&error];
+        if(!indexed) {
+            fprintf(stderr,"SceneKit indexed tessellation %u: %s\n",bytes,error.localizedDescription.UTF8String ?: "-");
+            return 1;
+        }
+        for(unsigned phase=0;phase<3;++phase) {
+            const bool remap=phase!=0, invalid=phase==2;
+            // patchStart=1 plus a nonzero offset selects the last remap
+            // entry. The selected control indices reorder visible points.
+            const uint32_t patchMap[]={99,99,0};
+            const uint32_t visible=invalid?6u:5u;
+            const uint32_t index32[]={99,remap?visible:0,remap?3u:1,remap?4u:2,
+                                      remap?0:visible,remap?1u:3,remap?2u:4};
+            uint16_t index16[7];
+            for(unsigned i=0;i<7;++i)index16[i]=uint16_t(index32[i]);
+            const auto *indexBytes=bytes==2?static_cast<const void *>(index16):static_cast<const void *>(index32);
+            auto upload=[device newBufferWithBytes:indexBytes length:7*bytes options:MTLResourceStorageModeShared];
+            auto privateIndices=[device newBufferWithLength:7*bytes options:MTLResourceStorageModePrivate];
+            auto mapUpload=remap?[device newBufferWithBytes:patchMap length:sizeof(patchMap) options:MTLResourceStorageModeShared]:nil;
+            auto privateMap=remap?[device newBufferWithLength:sizeof(patchMap) options:MTLResourceStorageModePrivate]:nil;
+            if(!upload || !privateIndices || (remap && (!mapUpload || !privateMap)))return 1;
+            commands=[queue commandBuffer];
+            auto blit=[commands blitCommandEncoder];
+            if(!blit)return 1;
+            [blit copyFromBuffer:upload sourceOffset:0 toBuffer:privateIndices destinationOffset:0 size:7*bytes];
+            if(remap)[blit copyFromBuffer:mapUpload sourceOffset:0 toBuffer:privateMap destinationOffset:0 size:sizeof(patchMap)];
+            [blit endEncoding];
+            render=[commands renderCommandEncoderWithDescriptor:pass];
+            if(!render)return 1;
+            [render setRenderPipelineState:indexed];
+            [render setVertexBytes:scene length:sizeof(scene) atIndex:0];
+            [render setVertexBytes:model length:sizeof(model) atIndex:1];
+            [render setVertexBuffer:controlPoints offset:0 atIndex:controlPointBuffer];
+            [render setTessellationFactorBuffer:factors offset:0 instanceStride:0];
+            [render drawIndexedPatches:3 patchStart:1 patchCount:1 patchIndexBuffer:privateMap
+                patchIndexBufferOffset:remap?4:0 controlPointIndexBuffer:privateIndices
+                controlPointIndexBufferOffset:bytes instanceCount:1 baseInstance:0];
+            [render endEncoding];
+            if(invalid) {
+                [commands commit];[commands waitUntilCompleted];
+                if(commands.status!=MTLCommandBufferStatusError ||
+                    ![commands.error.localizedDescription containsString:@"Indexed patch control points exceed"])return 1;
+            } else if(!completed(commands) || !readback())return 1;
+        }
+    }
+    puts("STOCK_INDEXED_TESSELLATION SceneKit_debug=pass uint16=pass uint32=pass patch_start=pass private_remap=pass bounds=pass");
     return 0;
 }
