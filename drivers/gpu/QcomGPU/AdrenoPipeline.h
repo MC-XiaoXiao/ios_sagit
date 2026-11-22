@@ -1383,7 +1383,8 @@ public:
         // has checked that no ordinary input aliases the sole color target.
         // Shader writes could observe a different invocation schedule.
         context.orderedInplace=framebufferOrdered && storage.inplace && physicalInputsDisjoint &&
-            (fs.flags&QGPU_FRAMEBUFFER_TILE_ORIGIN) && (d.primitive==3 || d.primitive==4) &&
+            (fs.flags&QGPU_FRAMEBUFFER_TILE_ORIGIN) &&
+            (d.primitive==3 || d.primitive==4 || (d.primitive==1 && !GPU::Shader::primitiveRestartEnabled(d))) &&
             !depth && !stencil && !d.visibilityMode && !d.alphaToCoverage &&
             !(vs.writeMask|fs.writeMask|vs.imageWriteMask|fs.imageWriteMask);
         if(context.readOnlyFeedback || context.orderedInplace) {
