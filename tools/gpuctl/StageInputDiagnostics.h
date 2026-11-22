@@ -125,6 +125,11 @@ define void @stage_input_read(<3 x float> %position, ptr addrspace(1) %out, i32 
     inputs.indexBufferIndex=5;inputs.indexType=MTLIndexTypeUInt32;
     descriptor.stageInputDescriptor=inputs;
     auto indexed=[device newComputePipelineStateWithDescriptor:descriptor options:MTLPipelineOptionNone reflection:nullptr error:&error];
+    inputs.indexType=MTLIndexTypeUInt16;descriptor.stageInputDescriptor=inputs;
+    auto indexed16=[device newComputePipelineStateWithDescriptor:descriptor options:MTLPipelineOptionNone reflection:nullptr error:&error];
+    if(!indexed16) {
+        fprintf(stderr,"UInt16 stage-in pipeline: %s\n",error.localizedDescription.UTF8String ?: "-");return 1;
+    }
     NSString *produce=@"#include <metal_stdlib>\nusing namespace metal;\n"
         "kernel void produce_stage_region(device uint *out [[buffer(0)]]) {"
         "out[1]=3u;out[2]=0u;out[3]=0u;out[4]=3u;out[5]=1u;out[6]=1u;}";
@@ -221,5 +226,22 @@ define void @stage_input_read(<3 x float> %position, ptr addrspace(1) %out, i32 
         fputs("Compute ICB stage-in inherited buffer mismatch\n",stderr);return 1;
     }
     puts("COMPUTE_STAGE_INPUT_ICB per_command=pass reset=pass inherited_pipeline=pass inherited_buffers=pass");
+    const uint16_t shortIndices[]={0,1,UINT16_MAX};
+    auto shortIndex=[device newBufferWithBytes:shortIndices length:sizeof(shortIndices) options:MTLResourceStorageModeShared];
+    auto highInput=[device newBufferWithLength:16u*(UINT16_MAX+1u) options:MTLResourceStorageModeShared];
+    if(!shortIndex || !highInput.contents)return 1;
+    auto *high=static_cast<float *>(highInput.contents);
+    high[UINT16_MAX*4u+1]=42;high[UINT16_MAX*4u+2]=17;
+    auto final=[queue commandBuffer];compute=[final computeCommandEncoder];if(!compute)return 1;
+    [compute setComputePipelineState:indexed16];
+    [compute setBuffer:highInput offset:0 atIndex:7];[compute setBuffer:shortIndex offset:0 atIndex:5];
+    [compute setBuffer:output offset:0 atIndex:0];
+    [compute setStageInRegion:MTLRegionMake1D(2,1)];
+    [compute dispatchThreadgroups:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(2,1,1)];
+    [compute endEncoding];
+    if(!completed(final) || values[0]!=59 || values[1]!=0) {
+        fprintf(stderr,"UInt16 stage-in tail mismatch actual=%g,%g\n",values[0],values[1]);return 1;
+    }
+    puts("COMPUTE_STAGE_INPUT_INDEX16 final_halfword=pass uint16_max=pass");
     return 0;
 }

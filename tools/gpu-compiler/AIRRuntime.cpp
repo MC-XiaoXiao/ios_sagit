@@ -118,14 +118,15 @@ class Lower {
     const StageInputLayout *stageInput=nullptr;
     std::map<unsigned,const StageInputAttribute *> stageAttributes;
     std::string stageInputCode;
-    uint32_t stageStorageMask=0, ordinaryStorageMask=0;
+    uint32_t stageStorageMask=0, stageIndex16Mask=0, ordinaryStorageMask=0;
 
     void reserveStageInputs(Shader::BufferBindingMap &bufferSlots,const std::vector<LLVMValueRef> &arguments) {
         bool indexed=false;
         for(auto md:arguments) {
             if(!AIRSpecialization::enabled(md) || !has(md,"air.stage_in"))continue;
             if(stage || !stageInput)fail("compute stage-in requires a pipeline input layout");
-            const unsigned location=number(field(md,"air.location_index"));
+            const uint64_t location=number(field(md,"air.location_index"));
+            if(location>=StageInputAttributeCount)fail("compute stage-in attribute location is outside the Metal descriptor range");
             const auto attribute=std::find_if(stageInput->attributes.begin(),stageInput->attributes.end(),
                 [&](const auto &candidate){return candidate.location==location;});
             if(attribute==stageInput->attributes.end() || !stageAttributes.emplace(location,&*attribute).second)
@@ -155,18 +156,21 @@ class Lower {
         fail("compute stage-in requires a free region buffer binding");
     }
 
-    std::string stageAttribute(LLVMTypeRef type,unsigned location,const Shader::BufferBindingMap &slots) {
+    std::string stageAttribute(LLVMTypeRef type,unsigned location,const std::string &name,const Shader::BufferBindingMap &slots) {
         const auto &attribute=*stageAttributes.at(location);
         const unsigned components=attribute.components;
         const bool fp=attribute.type==StageInputType::Float;
         const bool sign=attribute.type==StageInputType::Int;
-        if(lanes(type)!=components || (fp?LLVMGetTypeKind(scalar(type))!=LLVMFloatTypeKind:!integer(scalar(type),32)))
+        const std::string expectedName=std::string(fp?"float":sign?"int":"uint")+(components==1?"":std::to_string(components));
+        if(name!=expectedName || lanes(type)!=components ||
+            (fp?LLVMGetTypeKind(scalar(type))!=LLVMFloatTypeKind:!integer(scalar(type),32)))
             fail("compute stage-in format disagrees with AIR argument type");
         const unsigned buffer=slots.physical(attribute.buffer),region=slots.physical(e.stageRegionBinding);
         stageStorageMask|=(1u<<buffer)|(1u<<region);
         const std::string function="_q_stage_attribute"+std::to_string(location);
-        const std::string resultType=fp?airFloatType(false,components):components==1?(sign?"int":"uint"):
-            std::string(sign?"ivec":"uvec")+std::to_string(components);
+        // AIR's integer values are lowered as unsigned bit patterns; signed
+        // instructions apply their own interpretation of those bits.
+        const std::string resultType=fp?airFloatType(false,components):airIntegerType(components);
         const auto read=[&](unsigned slot,unsigned byte,unsigned words) {
             return bufferLoad(slot,addressConstant(byte),words);
         };
@@ -186,9 +190,18 @@ class Lower {
                 stageStorageMask|=1u<<indices;
                 const auto address="_q_addr_mul(uvec2(coordinate,0u),"+
                     std::to_string(stageInput->indexBytes)+"u)";
-                const auto raw=stageInput->indexBytes==2?
-                    narrowBufferLoad("_qbuffer"+std::to_string(indices)+".data",address,16,1):
-                    bufferLoad(indices,address,1);
+                std::string raw;
+                if(stageInput->indexBytes==2) {
+                    // Use the existing guarded 16-bit SSBO operation. A
+                    // view can end after half a word, and all index bits
+                    // must survive even when they represent a half NaN.
+                    usesHalf=true;stageIndex16Mask|=1u<<indices;
+                    const auto n=std::to_string(indices);
+                    if(halfBuffers.insert(indices).second)
+                        header+="layout(std430,binding="+n+") readonly buffer QHalfBuffer"+n+
+                            " { float16_t data[]; } _qhalfbuffer"+n+";\n";
+                    raw="(packFloat2x16(f16vec2("+halfBufferLoad("_qhalfbuffer"+n+".data",address,1)+",0.0)) & 65535u)";
+                } else raw=bufferLoad(indices,address,1);
                 code+="uint index="+raw+";\n";index="index";
             }
         }
@@ -1105,7 +1118,7 @@ public:
                 v.text=varying(md,t,false);
             } else if(has(md,"air.stage_in")) {
                 const unsigned attribute=number(field(md,"air.location_index"));
-                v.text=stageAttribute(t,attribute,bufferSlots);
+                v.text=stageAttribute(t,attribute,text(field(md,"air.arg_type_name")),bufferSlots);
             } else if (stage==0 && !computeInputSemantic([&](const char *s) { return has(md,std::string("air.")+s); }).empty()) {
                 const auto input=computeInputSemantic([&](const char *s) { return has(md,std::string("air.")+s); });
                 const auto value=computeSystemValue(input);if(input.find("simdgroup")!=std::string::npos)usesSIMD=true;
@@ -1131,7 +1144,7 @@ public:
         for(unsigned slot=0;slot<Shader::MaxBindings;++slot)if(stageStorageMask&(1u<<slot)) {
             e.reflection.bufferMask|=1u<<slot;
             if(!(ordinaryStorageMask&(1u<<slot))) {
-                e.reflection.strides[slot]=4;
+                e.reflection.strides[slot]=(stageIndex16Mask&(1u<<slot))?2:4;
                 const auto n=std::to_string(slot);
                 header+="layout(std430,binding="+n+") readonly buffer QBuffer"+n+" { uint data[]; } _qbuffer"+n+";\n";
             }

@@ -11,6 +11,8 @@ struct Entry {
     QGPUProgramDescription reflection{};
     unsigned stageRegionBinding=UINT32_MAX;
 };
+// MTLAttributeDescriptorArrayInternal supports attribute locations 0..30.
+constexpr unsigned StageInputAttributeCount=31;
 enum class StageInputType { Float, Int, Uint };
 enum class StageInputStep { Constant, X, Y, IndexedX, IndexedY };
 struct StageInputAttribute {

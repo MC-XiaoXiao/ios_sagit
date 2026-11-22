@@ -217,7 +217,7 @@ bool stageInputRegion(MTLRegion region,MTLStageInRegionIndirectArguments &value)
 bool computeStageLayout(MTLStageInputOutputDescriptor *descriptor,GPU::Compiler::StageInputLayout &output) {
     using namespace GPU::Compiler;
     if(!descriptor)return false;
-    for(unsigned index=0;index<QGPU_METAL_BUFFER_BINDING_COUNT;++index) {
+    for(unsigned index=0;index<StageInputAttributeCount;++index) {
         auto attribute=descriptor.attributes[index];
         const auto format=attribute.format;
         if(format==MTLAttributeFormatInvalid)continue;
@@ -240,9 +240,9 @@ bool computeStageLayout(MTLStageInputOutputDescriptor *descriptor,GPU::Compiler:
             unsigned(layout.stride),packed%4+1,type,step});
         if(step==StageInputStep::IndexedX || step==StageInputStep::IndexedY) {
             if(descriptor.indexBufferIndex>=QGPU_METAL_BUFFER_BINDING_COUNT ||
-               descriptor.indexType!=MTLIndexTypeUInt32)return false;
+               (descriptor.indexType!=MTLIndexTypeUInt16 && descriptor.indexType!=MTLIndexTypeUInt32))return false;
             output.indexBuffer=unsigned(descriptor.indexBufferIndex);
-            output.indexBytes=4;
+            output.indexBytes=descriptor.indexType==MTLIndexTypeUInt16?2:4;
         }
     }
     return !output.attributes.empty();
