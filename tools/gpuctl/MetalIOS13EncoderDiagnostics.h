@@ -72,7 +72,48 @@ static bool metalIOS13SparseCapabilities(id<MTLDevice> device) {
     return true;
 }
 
+static bool metalIOS13FixedSamplePositions(id<MTLDevice> device) {
+    if(device.programmableSamplePositionsSupported)return false;
+    auto queue=[device newCommandQueue];if(!queue)return false;
+    auto td=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:4 height:4 mipmapped:NO];
+    td.storageMode=MTLStorageModeShared;td.usage=MTLTextureUsageRenderTarget;
+    auto result=[device newTextureWithDescriptor:td];if(!result)return false;
+    td.textureType=MTLTextureType2DMultisample;td.storageMode=MTLStorageModePrivate;
+    for(NSUInteger samples:{1u,2u,4u}) {
+        auto pass=[MTLRenderPassDescriptor renderPassDescriptor];
+        auto color=pass.colorAttachments[0];
+        td.sampleCount=samples;
+        color.texture=samples==1?result:[device newTextureWithDescriptor:td];
+        if(!color.texture)return false;
+        if(samples>1)color.resolveTexture=result;
+        color.loadAction=MTLLoadActionClear; color.clearColor=MTLClearColorMake(samples==1,samples==2,samples==4,1);
+        color.storeAction=samples==1?MTLStoreActionStore:MTLStoreActionMultisampleResolve;
+        MTLSamplePosition positions[4];
+        [device getDefaultSamplePositions:positions count:samples];
+        // Metal.framework accepts count 0, 2 or 4 for this selector.
+        [pass setSamplePositions:samples==1?nullptr:positions count:samples==1?0:samples];
+        auto cb=[queue commandBuffer];auto valid=[cb renderCommandEncoderWithDescriptor:pass];
+        if(!valid)return false;
+        [valid endEncoding];if(!completed(cb))return false;
+        uint8_t pixel[4];const uint8_t expected[]={uint8_t(samples==1?255:0),uint8_t(samples==2?255:0),uint8_t(samples==4?255:0),255};
+        [result getBytes:pixel bytesPerRow:4 fromRegion:MTLRegionMake2D(0,0,1,1) mipmapLevel:0];
+        if(memcmp(pixel,expected,sizeof(expected)))return false;
+        if(samples==1)continue;
+        const auto first=positions[0];positions[0]=positions[1];positions[1]=first;
+        [pass setSamplePositions:positions count:samples];
+        auto invalid=[queue commandBuffer];
+        if([invalid renderCommandEncoderWithDescriptor:pass])return false;
+        [invalid commit];[invalid waitUntilCompleted];
+        if(invalid.status!=MTLCommandBufferStatusError ||
+            ![invalid.error.localizedDescription containsString:@"sample-positions"])return false;
+    }
+    return true;
+}
+
 static int metalIOS13EncoderTest(id<MTLDevice> device) {
+    if(!metalIOS13FixedSamplePositions(device)) {
+        fputs("iOS 13 fixed sample positions mismatch\n",stderr);return 1;
+    }
     if(!metalIOS13SparseCapabilities(device)) {
         fputs("iOS 13 sparse, imageblock or texture access counter behavior mismatch\n",stderr);
         return 1;

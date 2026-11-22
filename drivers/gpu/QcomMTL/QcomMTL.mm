@@ -7234,7 +7234,7 @@ bool snapshotICB(NSArray *resources,NSRange range,const uint32_t *indirect,std::
     _buffer=buffer;_scope=[[QcomMTLEncoderScope alloc] initWithBuffer:buffer];
     if(buffer->_queue->_owner->_metalTimingEnabled)_encodingBegin=mach_absolute_time();
     _passStart=buffer->_operations.count;
-    if(!d || d.rasterizationRateMap || d.renderTargetArrayLength>1 || [d getSamplePositions:nullptr count:0])return reject(@"descriptor");
+    if(!d || d.rasterizationRateMap || d.renderTargetArrayLength>1)return reject(@"descriptor");
     if(d.visibilityResultBuffer) {
         auto *result=[d.visibilityResultBuffer isKindOfClass:[QcomMTLBuffer class]]?(QcomMTLBuffer *)d.visibilityResultBuffer:nil;
         if(!buffer->_queue->_owner->_visibilityQueries || !result || result.device!=self.device || result.length<GPU::Visibility::ResultBytes)
@@ -7250,12 +7250,24 @@ bool snapshotICB(NSArray *resources,NSRange range,const uint32_t *indirect,std::
     for(unsigned i=0;i<QGPU_COLOR_TARGET_COUNT;++i)attachments[i]=d.colorAttachments[i];
     attachments[QGPU_COLOR_TARGET_COUNT]=d.depthAttachment;attachments[QGPU_COLOR_TARGET_COUNT+1]=d.stencilAttachment;
     unsigned frame=count;
+    const NSUInteger samplePositions=[d getSamplePositions:nullptr count:0];
     for(unsigned i=0;i<count;++i) {
         auto attachment=attachments[i];if(!attachment.texture)continue;
         if(![attachment.texture isKindOfClass:[QcomMTLTexture class]] || attachment.texture.device!=self.device ||
             (attachment.texture.usage && !(attachment.texture.usage&MTLTextureUsageRenderTarget)) ||
             attachment.level>=attachment.texture.mipmapLevelCount || attachment.slice>=textureSliceCount(attachment.texture) || attachment.depthPlane>=MAX(NSUInteger(1),attachment.texture.depth>>attachment.level) ||
             attachment.loadAction>MTLLoadActionClear || attachment.storeActionOptions)return reject(@"attachment");
+        if(frame==count && samplePositions) {
+            // A540's measured fixed pattern matches the advertised Metal
+            // positions. Explicitly supplying this pattern needs no GPU state.
+            MTLSamplePosition positions[4],defaults[4];
+            if(samplePositions!=attachment.texture.sampleCount ||
+                (samplePositions!=2 && samplePositions!=4) ||
+                [d getSamplePositions:positions count:samplePositions]!=samplePositions)return reject(@"sample-positions");
+            [self.device getDefaultSamplePositions:defaults count:samplePositions];
+            for(NSUInteger j=0;j<samplePositions;++j)
+                if(positions[j].x!=defaults[j].x || positions[j].y!=defaults[j].y)return reject(@"sample-positions");
+        }
         const auto action=attachment.storeAction;
         if(action>MTLStoreActionUnknown)return reject(@"store-action");
         if(resolvesStoreAction(action) && !attachment.resolveTexture)return reject(@"resolve-action");
