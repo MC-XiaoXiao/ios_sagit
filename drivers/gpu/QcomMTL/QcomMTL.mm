@@ -3998,6 +3998,11 @@ bool bindArgumentsAtCommit(QcomMTLOperation *operation,NSMutableArray *commitRes
 - (void)setSamplerStates:(const id<MTLSamplerState>[])samplers withRange:(NSRange)range {
     [self setResources:samplers offsets:nullptr range:range kind:ArgumentResource::Sampler];
 }
+- (id<MTLArgumentEncoder>)newArgumentEncoderForBufferAtIndex:(NSUInteger)index {
+    // A flat Tier 1 layout has no child argument buffer at any resource index.
+    (void)index;
+    return nil;
+}
 - (void *)constantDataAtIndex:(NSUInteger)index {
     @synchronized(self) {
         for(const auto &field:_layout.members)

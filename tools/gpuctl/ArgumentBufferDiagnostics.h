@@ -43,7 +43,9 @@ static bool runShader(id<MTLDevice> device,id<MTLLibrary> library,NSString *name
         countField.offset!=20 || countField.argumentIndex!=3 || countField.dataType!=MTLDataTypeUInt)return false;
 #pragma clang diagnostic pop
     if(!reflected || reflected.encodedLength!=24 || reflected.alignment!=8 ||
-        [cachedFunction newArgumentEncoderWithBufferIndex:1]) {
+        [cachedFunction newArgumentEncoderWithBufferIndex:1] ||
+        [reflected newArgumentEncoderForBufferAtIndex:0] ||
+        [reflected newArgumentEncoderForBufferAtIndex:64]) {
         fprintf(stderr,"%s: unexpected reflected argument layout\n",name.UTF8String);
         return false;
     }
