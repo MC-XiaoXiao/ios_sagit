@@ -13,11 +13,12 @@ struct Plan {
         uintptr_t source=0;
         uint32_t resource=0,indexSize=0,count=0,primitive=0,offset=0;
         int32_t baseVertex=0;
-        bool ready=false;
+        bool ready=false,restartEnabled=false;
         bool matches(const Shader::Draw &d) const {
             return resource==d.indices.resource && sourceOffset==d.indices.offset &&
                 sourceBytes==d.indices.bytes && indexSize==d.indexSize &&
-                count==d.count && primitive==d.primitive && baseVertex==d.baseVertex;
+                count==d.count && primitive==d.primitive && baseVertex==d.baseVertex &&
+                restartEnabled==Shader::primitiveRestartEnabled(d);
         }
     } entries[Native::MaxBatchCommands]{};
     unsigned count=0;
@@ -34,6 +35,7 @@ struct Plan {
         auto &e=entries[count];e.sourceOffset=d.indices.offset;e.sourceBytes=d.indices.bytes;
         e.resource=d.indices.resource;e.indexSize=d.indexSize;e.count=d.count;
         e.primitive=d.primitive;e.baseVertex=d.baseVertex;e.offset=next;
+        e.restartEnabled=Shader::primitiveRestartEnabled(d);
         offset=next;slot=count++;bytes=total;return true;
     }
     enum Result {Missing,Prepared,Stale};

@@ -1657,7 +1657,7 @@ private:
         rr(REG_A5XX_VFD_CONTROL_2,vertexControl);
         r(REG_A5XX_PC_RESTART_INDEX,d.indexSize == 2 ? 0xffff : UINT32_MAX);
         r(REG_A5XX_PC_PRIMITIVE_CNTL,A5XX_PC_PRIMITIVE_CNTL_STRIDE_IN_VPC(linkage.stride)|
-            ((d.indexSize && d.primitive == 4) ? A5XX_PC_PRIMITIVE_CNTL_PRIMITIVE_RESTART : 0)|
+            (GPU::Shader::primitiveRestartEnabled(d)?A5XX_PC_PRIMITIVE_CNTL_PRIMITIVE_RESTART:0)|
             ((d.rasterOptions&GPU::Shader::RasterProvokingVertexLast)?A5XX_PC_PRIMITIVE_CNTL_PROVOKING_VTX_LAST:0));
         const auto &state = d.state;
         // FRONT_CW describes window winding; the negative Y viewport scale

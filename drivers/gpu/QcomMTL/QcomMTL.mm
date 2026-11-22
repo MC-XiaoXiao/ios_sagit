@@ -1113,7 +1113,7 @@ static bool visibleTableMatches(QcomMTLBuffer *,QcomMTLFunction *);
     GPU::Shader::RenderState _state; BOOL _emptyViewport;
     MTLViewport _viewport;
     GPU::Shader::DepthStencilState _depthStencil;
-    uint32_t _depthBiasBits[3],_lineHalfWidth;
+    uint32_t _depthBiasBits[3],_lineHalfWidth,_primitiveRestart;
     BOOL _provokingVertexLast;
     MetalLifetime::Reference<QcomMTLBuffer *> _visibility;
     MTLVisibilityResultMode _visibilityMode;NSUInteger _visibilityOffset;
@@ -8440,6 +8440,10 @@ bool snapshotICB(NSArray *resources,NSRange range,const uint32_t *indirect,std::
 - (void)setStencilFrontReferenceValue:(uint32_t)front backReferenceValue:(uint32_t)back {
     checkEncoder(_ended);_depthStencil.frontReference=front&255;_depthStencil.backReference=back&255;
 }
+- (void)setPrimitiveRestartEnabled:(BOOL)enabled {
+    checkEncoder(_ended);
+    _primitiveRestart=enabled?GPU::Shader::RasterPrimitiveRestartEnabled:GPU::Shader::RasterPrimitiveRestartDisabled;
+}
 - (void)setProvokingVertexMode:(NSUInteger)mode {
     checkEncoder(_ended);
     // Metal defaults to the first vertex. The system GL renderer uses mode 1.
@@ -8483,6 +8487,7 @@ bool snapshotICB(NSArray *resources,NSRange range,const uint32_t *indirect,std::
     child->_samples=_samples;child->_scissor=_scissor;child->_state=_state;child->_viewport=_viewport;
     child->_emptyViewport=_emptyViewport;child->_lineHalfWidth=_lineHalfWidth;child->_depthStencil=_depthStencil;
     child->_depthClamp=_depthClamp;child->_provokingVertexLast=_provokingVertexLast;
+    child->_primitiveRestart=_primitiveRestart;
     child->_visibility=_visibility;child->_visibilityMode=_visibilityMode;child->_visibilityOffset=_visibilityOffset;
     child->_width=_width;child->_height=_height;
     return child;
@@ -8604,7 +8609,7 @@ bool snapshotICB(NSArray *resources,NSRange range,const uint32_t *indirect,std::
     for(unsigned i=1;i<QGPU_COLOR_TARGET_COUNT;++i)if(_targets[i].get()){draw.colorTargets[i-1]=_attachments[i];draw.colorStates[i-1]=_pipeline.get()->_colorStates[i];}
     draw.depthStencil=_depthStencil;
     draw.depthBiasConstant=_depthBiasBits[0];draw.depthBiasSlope=_depthBiasBits[1];draw.depthBiasClamp=_depthBiasBits[2];
-    draw.rasterOptions=_lineHalfWidth|(_provokingVertexLast?GPU::Shader::RasterProvokingVertexLast:0);
+    draw.rasterOptions=_lineHalfWidth|_primitiveRestart|(_provokingVertexLast?GPU::Shader::RasterProvokingVertexLast:0);
     if(_depthClamp) {
         draw.rasterOptions|=GPU::Shader::RasterDepthClamp;
         const float farDepth=_viewport.zfar<=0 ? 0.0f : float(_viewport.zfar);

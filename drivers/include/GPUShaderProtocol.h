@@ -236,7 +236,11 @@ struct DispatchIndirect {
     Dispatch dispatch;
     Binding arguments; // exactly three GPU-produced uint32_t workgroup counts
 };
-enum : uint32_t { RasterLineHalfWidthMask=127, RasterDepthClamp=1u<<8, RasterProvokingVertexLast=1u<<9 };
+enum : uint32_t {
+    RasterLineHalfWidthMask=127, RasterDepthClamp=1u<<8, RasterProvokingVertexLast=1u<<9,
+    RasterPrimitiveRestartEnabled=1u<<10, RasterPrimitiveRestartDisabled=1u<<11,
+    RasterPrimitiveRestartMask=RasterPrimitiveRestartEnabled|RasterPrimitiveRestartDisabled
+};
 struct Draw {
     uint64_t registry;
     uint32_t version, vertex, fragment, primitive, start, count;
@@ -270,8 +274,15 @@ inline ColorState colorState(const Draw &d,unsigned slot) {return slot?d.colorSt
 inline uint32_t colorTargetMask(const Draw &d) {
     uint32_t mask=0;for(unsigned i=0;i<QGPU_COLOR_TARGET_COUNT;++i)if(colorTarget(d,i).resource)mask|=1u<<i;return mask;
 }
+inline bool primitiveRestartEnabled(const Draw &d) {
+    if(!d.indexSize)return false;
+    const auto mode=d.rasterOptions&RasterPrimitiveRestartMask;
+    // Public Metal draws retain their indexed triangle strip default.
+    return mode?mode==RasterPrimitiveRestartEnabled:d.primitive==4;
+}
 inline bool validDraw(const Draw &d) {
-    if((d.rasterOptions&~(RasterLineHalfWidthMask|RasterDepthClamp|RasterProvokingVertexLast)) ||
+    if((d.rasterOptions&~(RasterLineHalfWidthMask|RasterDepthClamp|RasterProvokingVertexLast|RasterPrimitiveRestartMask)) ||
+        (d.rasterOptions&RasterPrimitiveRestartMask)==RasterPrimitiveRestartMask ||
         ((d.rasterOptions&RasterDepthClamp) && d.depthClampFar>0x3f800000) ||
         !Visibility::valid(d.visibilityMode,d.visibility.resource,d.visibility.offset,d.visibility.bytes,d.visibility.reserved))return false;
     const uint32_t depthBias[]={d.depthBiasConstant,d.depthBiasSlope,d.depthBiasClamp};
@@ -293,18 +304,19 @@ inline bool validDraw(const Draw &d) {
 // Scan only the immutable kernel copy. When staging in cached CPU memory,
 // publish these exact validated bytes to the private CP buffer without reading
 // the caller's index memory again.
-// Strip restart is enabled for indexed Metal triangle strips; restart markers
-// do not fetch a vertex and therefore do not contribute to buffer bounds.
+// An active restart marker breaks assembly without fetching a vertex.
+// With restart disabled, the same value contributes to buffer bounds.
 template<unsigned IndexSize>
 inline bool indexFootprintScan(const Draw &d, const void *snapshot, uint64_t &elements) {
     const auto *bytes = static_cast<const uint8_t *>(snapshot);
     const uint32_t restart = IndexSize == 2 ? 0xffffu : UINT32_MAX;
+    const bool restartEnabled=primitiveRestartEnabled(d);
     for (uint32_t i=0;i<d.count;++i,bytes+=IndexSize) {
         // Fixed-width little-endian reads fold to one ARM64 load, including
         // an unaligned cached snapshot, without a byte loop for every index.
         uint32_t value = uint32_t(bytes[0]) | (uint32_t(bytes[1])<<8);
         if constexpr(IndexSize == 4) value |= (uint32_t(bytes[2])<<16) | (uint32_t(bytes[3])<<24);
-        if (d.primitive == 4 && value == restart) continue;
+        if (restartEnabled && value == restart) continue;
         int64_t vertex = int64_t(value)+d.baseVertex;
         if (vertex < 0 || vertex > UINT32_MAX) return false;
         if (uint64_t(vertex)+1 > elements) elements = uint64_t(vertex)+1;
