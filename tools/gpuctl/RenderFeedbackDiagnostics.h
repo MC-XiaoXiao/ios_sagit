@@ -64,6 +64,15 @@ vertex OrderedVertex ordered_vertex(uint vertexID [[vertex_id]], uint instanceID
     result.tag = float(vertexID / 3u + instanceID);
     return result;
 }
+vertex OrderedVertex ordered_line_vertex(uint vertexID [[vertex_id]], uint instanceID [[instance_id]]) {
+    OrderedVertex result;
+    // The 96x48 viewport maps these endpoints to (3,11.25) and
+    // (93,11.25). Endpoints are outside the scissor and no row is at
+    // the half-pixel coverage boundary of the one-pixel wide line.
+    result.position = float4(((vertexID & 1u) != 0u) ? 0.9375f : -0.9375f, 0.53125f, 0.0f, 1.0f);
+    result.tag = float((vertexID >> 1u) + instanceID);
+    return result;
+}
 fragment float4 ordered_fragment(OrderedVertex input [[stage_in]], float4 previous [[color(0)]]) {
     uint tag = uint(input.tag);
     uint r = uint(previous.r * 128.0f + 0.5f);
@@ -78,7 +87,7 @@ fragment float4 ordered_fragment(OrderedVertex input [[stage_in]], float4 previo
 }
 fragment float4 ordered_marker() { return float4(0.125f, 0.25f, 0.375f, 0.75f); }
 )MSL";
-    enum DrawMode { Indexed, Instances, Split, Strip, Mixed };
+    enum DrawMode { Indexed, Instances, Split, Strip, Mixed, LineDirect, LineIndexed, LineInstances };
     struct TestCase { const char *name; DrawMode mode; unsigned count; bool wide; };
     constexpr TestCase tests[]={
         {"one", Indexed, 1, false},
@@ -90,9 +99,19 @@ fragment float4 ordered_marker() { return float4(0.125f, 0.25f, 0.375f, 0.75f); 
         {"mixed", Mixed, 5, true},
         {"indexed-long", Indexed, 769, false},
         {"instances-long", Instances, 769, false},
+        {"line-one", LineDirect, 1, true},
+        {"line-direct", LineDirect, 5, true},
+        {"line-indexed", LineIndexed, 5, true},
+        {"line-instances", LineInstances, 5, true},
+        {"line-direct-long", LineDirect, 503, false},
+        {"line-indexed-long", LineIndexed, 503, false},
     };
-    bool selected=!selection;
-    for(const auto &test:tests) selected|=selection && !strcmp(selection,test.name);
+    bool selected=false, testTriangles=false, testLines=false;
+    for(const auto &test:tests) {
+        if(selection && strcmp(selection,test.name))continue;
+        selected=true;
+        if(test.mode>=LineDirect)testLines=true;else testTriangles=true;
+    }
     if(!selected) { fprintf(stderr,"Unknown framebuffer-order case: %s\n",selection);return 64; }
 
     // Store multiples of 1/128. These are exact in fp16 and survive a
@@ -128,29 +147,41 @@ fragment float4 ordered_marker() { return float4(0.125f, 0.25f, 0.375f, 0.75f); 
     printf("FRAMEBUFFER_ORDER device=%s\n",class_getName([device class]));
     unsigned cases=0, failed=0;
     for(bool half:{false,true}) {
-        constexpr NSUInteger width=96,height=48,offset=256;
+        constexpr NSUInteger width=96,height=48,offset=256,lineRow=11;
         const NSUInteger cpp=half?8:4, pitch=width*cpp+256, bytes=offset+height*pitch+256;
         const auto format=half?MTLPixelFormatRGBA16Float:MTLPixelFormatBGRA8Unorm;
         const char *formatName=half?"rgba16f":"bgra8";
         auto pd=[MTLRenderPipelineDescriptor new];
-        pd.vertexFunction=[library newFunctionWithName:@"ordered_vertex"];
-        pd.fragmentFunction=[library newFunctionWithName:@"ordered_fragment"];
         pd.colorAttachments[0].pixelFormat=format;
-        auto pipeline=[device newRenderPipelineStateWithDescriptor:pd error:&error];
-        pd.fragmentFunction=[library newFunctionWithName:@"ordered_marker"];
-        auto marker=[device newRenderPipelineStateWithDescriptor:pd error:&error];
+        id<MTLRenderPipelineState> pipeline=nil, marker=nil, linePipeline=nil;
+        auto fragment=[library newFunctionWithName:@"ordered_fragment"];
+        if(testTriangles) {
+            pd.vertexFunction=[library newFunctionWithName:@"ordered_vertex"];
+            pd.fragmentFunction=fragment;
+            pipeline=[device newRenderPipelineStateWithDescriptor:pd error:&error];
+            pd.fragmentFunction=[library newFunctionWithName:@"ordered_marker"];
+            marker=[device newRenderPipelineStateWithDescriptor:pd error:&error];
+        }
+        if(testLines) {
+            pd.vertexFunction=[library newFunctionWithName:@"ordered_line_vertex"];
+            pd.fragmentFunction=fragment;
+            linePipeline=[device newRenderPipelineStateWithDescriptor:pd error:&error];
+        }
         auto descriptor=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format width:width height:height mipmapped:NO];
         descriptor.storageMode=MTLStorageModeShared;
         descriptor.usage=MTLTextureUsageRenderTarget|MTLTextureUsageShaderRead;
         auto backing=[device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
         auto target=[backing newTextureWithDescriptor:descriptor offset:offset bytesPerRow:pitch];
-        if(!pipeline || !marker || !target || !backing.contents) {
+        if((testTriangles && (!pipeline || !marker)) || (testLines && !linePipeline) || !target || !backing.contents) {
             fprintf(stderr,"Framebuffer order %s setup: %s\n",formatName,error.localizedDescription.UTF8String ?: "no target");return 1;
         }
         for(const auto &test:tests) @autoreleasepool {
             if(selection && strcmp(selection,test.name))continue;
-            // The indexed draw uses a permutation, so vertex ID and raster
-            // order differ. An instanced draw reuses the first three indices.
+            // Each indexed draw uses a nontrivial permutation. In an
+            // instanced draw the first primitive's indices are reused.
+            const bool line=test.mode>=LineDirect,direct=test.mode==LineDirect;
+            const bool instanced=test.mode==Instances || test.mode==LineInstances;
+            const unsigned vertices=line?2:3;
             std::vector<unsigned> tags(test.count), indices;
             if(test.mode==Strip) {
                 // A-B-C-A gives two coincident triangles with opposite
@@ -158,20 +189,27 @@ fragment float4 ordered_marker() { return float4(0.125f, 0.25f, 0.375f, 0.75f); 
                 tags={0,1};indices={0,4,8,9};
             } else {
                 for(unsigned i=0;i<test.count;++i) {
-                    const unsigned tag=test.mode==Instances?i:(i*3)%test.count;
+                    const unsigned tag=direct || instanced?i:(i*3)%test.count;
                     tags[i]=tag;
-                    if(test.mode!=Instances || !i)indices.insert(indices.end(),{tag*3,tag*3+1,tag*3+2});
+                    if(!direct && (!instanced || !i))
+                        for(unsigned vertex=0;vertex<vertices;++vertex)indices.push_back(tag*vertices+vertex);
                 }
             }
-            auto indexBuffer=[device newBufferWithBytes:indices.data() length:indices.size()*sizeof(unsigned)
-                                               options:MTLResourceStorageModeShared];
+            id<MTLBuffer> indexBuffer=nil;
+            if(!direct)indexBuffer=[device newBufferWithBytes:indices.data() length:indices.size()*sizeof(unsigned)
+                                                      options:MTLResourceStorageModeShared];
             auto *actual=static_cast<uint8_t *>(backing.contents);
             memset(actual,0xa5,bytes);
             for(NSUInteger y=0;y<height;++y)for(NSUInteger x=0;x<width;++x)
                 store(actual+offset+y*pitch+x*cpp,seed(x,y),half);
-            const MTLScissorRect scissor=test.wide?MTLScissorRect{5,3,width-11,height-9}:MTLScissorRect{31,7,1,1};
+            const auto triangleScissor=test.wide?MTLScissorRect{5,3,width-11,height-9}:MTLScissorRect{31,7,1,1};
+            const auto lineScissor=test.wide?MTLScissorRect{5,9,86,6}:MTLScissorRect{31,9,8,6};
+            const auto scissor=line?lineScissor:triangleScissor;
+            // Both neighboring rows are inside the scissor. The complete
+            // backing compare also checks scissored pixels and row padding.
+            const auto covered=line?MTLScissorRect{scissor.x,lineRow,scissor.width,1}:scissor;
             std::vector<uint8_t> expected(actual,actual+bytes);
-            for(NSUInteger y=scissor.y;y<scissor.y+scissor.height;++y)for(NSUInteger x=scissor.x;x<scissor.x+scissor.width;++x) {
+            for(NSUInteger y=covered.y;y<covered.y+covered.height;++y)for(NSUInteger x=covered.x;x<covered.x+covered.width;++x) {
                 auto value=seed(x,y);
                 for(auto tag:tags)value=update(value,tag);
                 store(expected.data()+offset+y*pitch+x*cpp,value,half);
@@ -179,8 +217,11 @@ fragment float4 ordered_marker() { return float4(0.125f, 0.25f, 0.375f, 0.75f); 
             const MTLScissorRect markerPixel{width-1,7,1,1};
             if(test.mode==Mixed)
                 store(expected.data()+offset+markerPixel.y*pitch+markerPixel.x*cpp,{16,32,48,96},half);
-            const auto probe=offset+scissor.y*pitch+scissor.x*cpp;
-            const auto initial=seed(scissor.x,scissor.y);
+            const auto probe=offset+covered.y*pitch+covered.x*cpp;
+            const auto initial=seed(covered.x,covered.y);
+            if(line && !memcmp(actual+probe,expected.data()+probe,cpp)) {
+                fprintf(stderr,"Framebuffer order %s reference does not distinguish an untouched pixel\n",test.name);return 1;
+            }
             auto reversed=initial;
             for(auto tag=tags.rbegin();tag!=tags.rend();++tag)reversed=update(reversed,*tag);
             uint8_t stale[8], reverse[8];
@@ -196,18 +237,20 @@ fragment float4 ordered_marker() { return float4(0.125f, 0.25f, 0.375f, 0.75f); 
             auto command=[queue commandBuffer];
             command.label=[NSString stringWithFormat:@"framebuffer order %s %s",test.name,formatName];
             auto render=[command renderCommandEncoderWithDescriptor:pass];
-            if(!indexBuffer || !render)return 1;
-            [render setRenderPipelineState:pipeline];
+            if((!direct && !indexBuffer) || !render)return 1;
+            [render setRenderPipelineState:line?linePipeline:pipeline];
             [render setScissorRect:scissor];
-            if(test.mode==Split) {
+            if(direct) {
+                [render drawPrimitives:MTLPrimitiveTypeLine vertexStart:0 vertexCount:test.count*vertices];
+            } else if(test.mode==Split) {
                 [render drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:6 indexType:MTLIndexTypeUInt32
                                    indexBuffer:indexBuffer indexBufferOffset:0];
                 [render drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:3*(test.count-2) indexType:MTLIndexTypeUInt32
                                    indexBuffer:indexBuffer indexBufferOffset:6*sizeof(unsigned)];
             } else {
-                const auto primitive=test.mode==Strip?MTLPrimitiveTypeTriangleStrip:MTLPrimitiveTypeTriangle;
+                const auto primitive=line?MTLPrimitiveTypeLine:(test.mode==Strip?MTLPrimitiveTypeTriangleStrip:MTLPrimitiveTypeTriangle);
                 [render drawIndexedPrimitives:primitive indexCount:indices.size() indexType:MTLIndexTypeUInt32
-                                   indexBuffer:indexBuffer indexBufferOffset:0 instanceCount:test.mode==Instances?test.count:1];
+                                   indexBuffer:indexBuffer indexBufferOffset:0 instanceCount:instanced?test.count:1];
             }
             if(test.mode==Mixed) {
                 [render setRenderPipelineState:marker];[render setScissorRect:markerPixel];
@@ -215,7 +258,7 @@ fragment float4 ordered_marker() { return float4(0.125f, 0.25f, 0.375f, 0.75f); 
             }
             [render endEncoding];
             printf("FRAMEBUFFER_ORDER case=%s format=%s draws=%u primitives=%u pixels=%lu begin\n",test.name,formatName,
-                   test.mode==Split || test.mode==Mixed?2u:1u,test.count,(unsigned long)(scissor.width*scissor.height));fflush(stdout);
+                   test.mode==Split || test.mode==Mixed?2u:1u,test.count,(unsigned long)(covered.width*covered.height));fflush(stdout);
             if(!completed(command)) { ++failed;++cases;continue; }
             unsigned bad=0;
             size_t first=0;
@@ -225,6 +268,12 @@ fragment float4 ordered_marker() { return float4(0.125f, 0.25f, 0.375f, 0.75f); 
             }
             printf("FRAMEBUFFER_ORDER case=%s format=%s bad_bytes=%u probe_stale=%u probe_reversed=%u\n",test.name,formatName,bad,
                    test.count>1 && !memcmp(actual+probe,stale,cpp),test.count>1 && !memcmp(actual+probe,reverse,cpp));
+            if(line) {
+                unsigned badCovered=0;
+                for(size_t i=probe;i<probe+covered.width*cpp;++i)badCovered+=actual[i]!=expected[i];
+                printf("FRAMEBUFFER_LINE case=%s format=%s row=%lu covered_bad_bytes=%u guard_bad_bytes=%u\n",
+                       test.name,formatName,(unsigned long)lineRow,badCovered,bad-badCovered);
+            }
             if(bad) {
                 fprintf(stderr,"Framebuffer order %s %s byte %zu actual=%02x expected=%02x\n",
                         test.name,formatName,first,actual[first],expected[first]);
