@@ -2485,7 +2485,7 @@ IOReturn QcomGPU::submitNative(QcomGPUCommandQueue *queue, IOGPUDevice *device,
                 vertex->stage != GPU::Shader::Vertex || fragment->stage != GPU::Shader::Fragment ||
                 !GPU::Shader::validAttachments(d,width,height) ||
                 !colorTargetsValid || (d.target.resource && !target) || (d.depth.resource && !depth) || (d.stencil.resource && !stencil) ||
-                d.reserved || !GPU::Shader::validDraw(d) ||
+                !GPU::Shader::validDraw(d) ||
                 !d.scissor[2] || !d.scissor[3] ||
                 !GPU::Shader::validRenderState(d.state) ||
                 !GPU::range(width,d.scissor[0],d.scissor[2]) || !GPU::range(height,d.scissor[1],d.scissor[3]) ||

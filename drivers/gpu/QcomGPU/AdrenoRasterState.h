@@ -10,7 +10,7 @@ namespace Adreno {
 // This is an encoding lookup, not an admission limit. All other registers
 // always emit normally. The owner invalidates it at IB and pipeline changes.
 class RasterStateShadow {
-    static constexpr unsigned Count=121;
+    static constexpr unsigned Count=124;
     uint32_t values_[Count]{};
     uint32_t valid_[(Count+31)/32]{};
     static int slot(uint32_t reg) {
@@ -34,6 +34,8 @@ class RasterStateShadow {
             return 110+reg-REG_A5XX_RB_RAS_MSAA_CNTL;
         if(reg>=REG_A5XX_TPL1_TP_RAS_MSAA_CNTL && reg<REG_A5XX_TPL1_TP_RAS_MSAA_CNTL+2)
             return 112+reg-REG_A5XX_TPL1_TP_RAS_MSAA_CNTL;
+        if(reg>=REG_A5XX_GRAS_SU_POLY_OFFSET_SCALE && reg<=REG_A5XX_GRAS_SU_POLY_OFFSET_OFFSET_CLAMP)
+            return 121+reg-REG_A5XX_GRAS_SU_POLY_OFFSET_SCALE;
         switch(reg) {
             case REG_A5XX_GRAS_SU_CNTL:return 114;
             case REG_A5XX_RB_RENDER_COMPONENTS:return 115;

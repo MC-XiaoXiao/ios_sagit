@@ -237,7 +237,7 @@ struct Draw {
     uint32_t version, vertex, fragment, primitive, start, count;
     Texture target, textures[QGPU_STAGE_TEXTURE_COUNT];
     Sampler samplers[QGPU_STAGE_SAMPLER_COUNT];
-    uint32_t scissor[4], reserved;
+    uint32_t scissor[4], depthBiasConstant=0;
     Binding buffers[MaxBindings];
     RenderState state;
     Binding indices; // resource/offset/bytes; copied into job-private storage
@@ -250,12 +250,13 @@ struct Draw {
     Binding fragmentBuffers[MaxBindings];
     Texture vertexTextures[QGPU_STAGE_TEXTURE_COUNT];
     Sampler vertexSamplers[QGPU_STAGE_SAMPLER_COUNT];
-    uint32_t vertexReserved=0,textureReserved=0;
+    // Previously zeroed words. IEEE-754 values preserve the draw packet size.
+    uint32_t depthBiasSlope=0,depthBiasClamp=0;
     Texture colorTargets[QGPU_COLOR_TARGET_COUNT-1];
     ColorState colorStates[QGPU_COLOR_TARGET_COUNT-1];
     uint32_t rasterSamples=0,alphaToCoverage=0;
     Binding visibility{};
-    uint32_t visibilityMode=0,visibilityReserved=0;
+    uint32_t visibilityMode=0,lineHalfWidth=0; // In units of a quarter pixel; zero selects the default.
 };
 inline const Texture &colorTarget(const Draw &d,unsigned slot) {return slot?d.colorTargets[slot-1]:d.target;}
 inline ColorState colorState(const Draw &d,unsigned slot) {return slot?d.colorStates[slot-1]:copyColorState(d.state);}
@@ -263,8 +264,10 @@ inline uint32_t colorTargetMask(const Draw &d) {
     uint32_t mask=0;for(unsigned i=0;i<QGPU_COLOR_TARGET_COUNT;++i)if(colorTarget(d,i).resource)mask|=1u<<i;return mask;
 }
 inline bool validDraw(const Draw &d) {
-    if(d.visibilityReserved || !Visibility::valid(d.visibilityMode,d.visibility.resource,d.visibility.offset,d.visibility.bytes,d.visibility.reserved))return false;
-    if ((d.primitive!=1 && d.primitive!=3 && d.primitive!=4) || d.reserved || d.vertexReserved || d.textureReserved || !validSamples(d.rasterSamples) || d.alphaToCoverage>1 || !d.count || d.count > MaxDrawVertices || !d.instances || d.instances > MaxDrawInstances ||
+    if(d.lineHalfWidth>127 || !Visibility::valid(d.visibilityMode,d.visibility.resource,d.visibility.offset,d.visibility.bytes,d.visibility.reserved))return false;
+    const uint32_t depthBias[]={d.depthBiasConstant,d.depthBiasSlope,d.depthBiasClamp};
+    for(uint32_t value:depthBias)if((value&0x7f800000)==0x7f800000)return false;
+    if ((d.primitive!=1 && d.primitive!=3 && d.primitive!=4) || !validSamples(d.rasterSamples) || d.alphaToCoverage>1 || !d.count || d.count > MaxDrawVertices || !d.instances || d.instances > MaxDrawInstances ||
         uint64_t(d.count)*d.instances > MaxDrawInvocations ||
         uint64_t(d.baseInstance)+d.instances > UINT32_MAX || !validRenderState(d.state)) return false;
     for(unsigned i=1;i<QGPU_COLOR_TARGET_COUNT;++i) {

@@ -65,6 +65,13 @@ NSError *transportError(kern_return_t status) {
 bool validRange(NSUInteger capacity, NSUInteger offset, NSUInteger bytes) {
     return offset <= capacity && bytes <= capacity - offset;
 }
+uint64_t metalTraceObjectID(uint64_t &identity) {
+    static uint64_t nextIdentity=1;
+    auto existing=__atomic_load_n(&identity,__ATOMIC_RELAXED);
+    if(existing)return existing;
+    const auto candidate=__atomic_fetch_add(&nextIdentity,uint64_t(1),__ATOMIC_RELAXED);
+    return __atomic_compare_exchange_n(&identity,&existing,candidate,false,__ATOMIC_RELAXED,__ATOMIC_RELAXED)?candidate:existing;
+}
 bool resourceOptions(MTLResourceOptions options,MTLHazardTrackingMode defaultHazards,MTLResourceOptions &normalized) {
     constexpr NSUInteger allowed=MTLResourceCPUCacheModeMask|MTLResourceStorageModeMask|MTLResourceHazardTrackingModeMask;
     auto storage=(options&MTLResourceStorageModeMask)>>MTLResourceStorageModeShift;
@@ -445,6 +452,7 @@ public:
 @property (nonatomic) uint32_t wordValue, wordHigh, shaderOpcode;
 @property (nonatomic) BOOL shaderBufferWrites, immutableFill, gmemEligible, framebufferReads;
 @property (nonatomic) BOOL discardedClear; // CPU resource validation/lifetime only
+@property (nonatomic) BOOL residencyOnly;
 @property (nonatomic, copy) NSData *renderPass;
 @property (nonatomic) NSUInteger renderPassDraws;
 @property (nonatomic, copy) NSData *shaderPayload;
@@ -611,6 +619,7 @@ public:
     uint64_t _eventWakeups,_eventRetired,_watchdogRetired,_nextCompletionReport;
     uint64_t _admissionPressureSince;
     dispatch_queue_t _worker, _callbacks, _cleanup, _progress;
+    dispatch_queue_t _submissionTarget, _completionTarget;
     MetalRetirement::Budget _cleanupBudget;
     uint64_t _cleanupRuns,_cleanupNanos,_cleanupMaxNanos,_cleanupQueueNanos,_cleanupWaits,_cleanupExclusiveRuns;
     NSRecursiveLock *_orderLock;
@@ -623,6 +632,7 @@ public:
     dispatch_semaphore_t _capacity;
     BOOL _hasSubmitted,_drainScheduled,_finishScheduled;
     NSUInteger _priority,_backgroundPriority;
+    NSUInteger _maxCommandBufferCount;
     __weak QcomMTLCommandBuffer *_executing;
     __weak QcomMTLCommandBuffer *_presentationBarrier;
 }
@@ -669,6 +679,7 @@ public:
     MTLCommandBufferStatus _status;
     NSError *_error;
     NSMutableArray<QcomMTLOperation *> *_operations;
+    NSMutableArray<QcomMTLOperation *> *_resourceDeclarations;
     NSMutableArray<QcomMTLPresentation *> *_presentations;
     NSMutableArray *_scheduledHandlers, *_completedHandlers;
     NSUInteger _scheduledCallbacks,_completedCallbacks;
@@ -684,6 +695,9 @@ public:
     MetalExecutionTiming::Interval *_gpuTiming;
     uint64_t _localEventDeadline;
     NSUInteger _nextOperation;
+    NSUInteger _listIndex;
+    uint64_t _traceIdentity;
+    NSMutableDictionary *_userDictionary;
     NSData *_executionResponsibleTasks;
     kern_return_t _eventResult;
 }
@@ -703,6 +717,7 @@ public:
 - (kern_return_t)waitLocalEvent:(QcomMTLOperation *)operation paused:(BOOL *)paused;
 - (NSArray *)copyResourcesAndResolveFences;
 - (void)recordBarrierWithResources:(NSArray *)resources;
+- (void)declareResources:(NSArray *)resources;
 - (void)markScheduled;
 - (void)markNativeAdmitted;
 - (BOOL)nativeAdmitted;
@@ -728,6 +743,19 @@ public:
     bytes:(NSUInteger)bytes rows:(NSUInteger)rows;
 - (BOOL)copyPlane:(const GPU::Plane::CopyPlan *)plan source:(QcomMTLBuffer *)source
     destination:(QcomMTLBuffer *)destination owners:(NSArray *)owners;
+- (void)copyFromTexture:(id<MTLTexture>)source sourceSlice:(NSUInteger)sourceSlice sourceLevel:(NSUInteger)sourceLevel
+    sourceOrigin:(MTLOrigin)sourceOrigin sourceSize:(MTLSize)size toTexture:(id<MTLTexture>)destination
+    destinationSlice:(NSUInteger)destinationSlice destinationLevel:(NSUInteger)destinationLevel
+    destinationOrigin:(MTLOrigin)destinationOrigin options:(MTLBlitOption)options;
+@end
+
+@interface QcomMTLResourceStateEncoder : QcomMTLObject <MTLResourceStateCommandEncoder> {
+    QcomMTLCommandBuffer *_buffer;
+    QcomMTLEncoderScope *_scope;
+    BOOL _ended;
+}
+@property (atomic, copy) NSString *label;
+- (instancetype)initWithBuffer:(QcomMTLCommandBuffer *)buffer;
 @end
 
 @interface QcomMTLTexture : QcomMTLObject <MTLTexture> {
@@ -839,8 +867,10 @@ static bool visibleTableMatches(QcomMTLBuffer *,QcomMTLFunction *);
 
 @interface QcomMTLComputePipeline : QcomMTLObject <MTLComputePipelineState> {
 @public QcomMTLFunction *_function; NSUInteger _maxThreads; BOOL _threadgroupMultiple;
+    uint64_t _traceIdentity;
 }
 @property (atomic, strong) NSString *label;
+@property (atomic) NSUInteger resourceIndex;
 - (instancetype)initWithFunction:(QcomMTLFunction *)function;
 @end
 
@@ -853,8 +883,10 @@ static bool visibleTableMatches(QcomMTLBuffer *,QcomMTLFunction *);
     GPU::Shader::RenderState _state;
     GPU::Shader::Draw _vertexInput;
     uint64_t _vertexBufferBindings;
+    uint64_t _traceIdentity;
 }
 @property (atomic, strong) NSString *label;
+@property (atomic) NSUInteger resourceIndex;
 - (instancetype)initWithDevice:(QcomMTLDevice *)device descriptor:(MTLRenderPipelineDescriptor *)descriptor;
 - (instancetype)initWithDevice:(QcomMTLDevice *)device tileDescriptor:(MTLTileRenderPipelineDescriptor *)descriptor;
 @end
@@ -911,6 +943,8 @@ static bool visibleTableMatches(QcomMTLBuffer *,QcomMTLFunction *);
     GPU::Shader::Sampler _samplerStates[2][QGPU_STAGE_SAMPLER_COUNT];
     GPU::Shader::Texture _attachments[QGPU_COLOR_TARGET_COUNT+2],_resolvePlanes[QGPU_COLOR_TARGET_COUNT+2];
     MetalLifetime::Reference<QcomMTLTexture *> _resolveTargets[QGPU_COLOR_TARGET_COUNT+2];
+    MTLStoreAction _storeActions[QGPU_COLOR_TARGET_COUNT+2];
+    uint32_t _memorylessAttachments;
     GPU::Shader::DepthStencilResolvePlan _planeResolve[2];
     QcomMTLBuffer *_resolveParameters[2];
     const GPU::Shader::Program *_planeResolvePrograms[2];
@@ -921,6 +955,7 @@ static bool visibleTableMatches(QcomMTLBuffer *,QcomMTLFunction *);
     GPU::Shader::RenderState _state; BOOL _emptyViewport;
     MTLViewport _viewport;
     GPU::Shader::DepthStencilState _depthStencil;
+    uint32_t _depthBiasBits[3],_lineHalfWidth;
     MetalLifetime::Reference<QcomMTLBuffer *> _visibility;
     MTLVisibilityResultMode _visibilityMode;NSUInteger _visibilityOffset;
     std::set<NSUInteger> _visibilityOffsets; // one enabled use per8-byte offset/pass
@@ -3947,7 +3982,16 @@ static bool visibleTableMatches(QcomMTLBuffer *buffer,QcomMTLFunction *function)
 - (BOOL)supportIndirectCommandBuffers { return NO; }
 - (MTLShaderValidation)shaderValidation { return MTLShaderValidationDisabled; }
 - (MTLResourceID)gpuResourceID { return {_function->_program->id}; }
-- (NSUInteger)imageblockMemoryLengthForDimensions:(MTLSize)dimensions { (void)dimensions; return 0; }
+- (uint64_t)uniqueIdentifier {return metalTraceObjectID(_traceIdentity);}
+- (uint32_t)getComputeKernelTelemetryID {return _function->_program->id;}
+- (id)debugInstrumentationData {return nil;}
+- (NSUInteger)imageblockMemoryLengthForDimensions:(MTLSize)dimensions {
+    return [self imageBlockMemoryLengthForDimensions:dimensions];
+}
+- (NSUInteger)imageBlockMemoryLengthForDimensions:(MTLSize)dimensions {
+    if(!dimensions.width || dimensions.width>32 || !dimensions.height || dimensions.height>32 || dimensions.depth!=1)return 0;
+    return _function->_program->imageblockSampleBytes*dimensions.width*dimensions.height;
+}
 - (id<MTLFunctionHandle>)functionHandleWithFunction:(id<MTLFunction>)function {return visibleFunctionHandle(_function,function);}
 - (id<MTLVisibleFunctionTable>)newVisibleFunctionTableWithDescriptor:(MTLVisibleFunctionTableDescriptor *)descriptor {
     return [[QcomMTLVisibleFunctionTable alloc] initWithFunction:_function descriptor:descriptor];
@@ -4107,6 +4151,13 @@ static bool visibleTableMatches(QcomMTLBuffer *buffer,QcomMTLFunction *function)
 - (MTLShaderValidation)shaderValidation { return MTLShaderValidationDisabled; }
 - (BOOL)threadgroupSizeMatchesTileSize { return _tileMatches; }
 - (NSUInteger)imageblockSampleLength { return _tile?_tile->_program->imageblockSampleBytes:0; }
+- (NSUInteger)imageblockMemoryLengthForDimensions:(MTLSize)dimensions {
+    if(!dimensions.width || dimensions.width>32 || !dimensions.height || dimensions.height>32 || dimensions.depth!=1)return 0;
+    return self.imageblockSampleLength*dimensions.width*dimensions.height*_samples;
+}
+- (NSUInteger)imageBlockMemoryLengthForDimensions:(MTLSize)dimensions {return [self imageblockMemoryLengthForDimensions:dimensions];}
+- (NSUInteger)imageBlockSampleLength {return self.imageblockSampleLength;}
+- (NSUInteger)staticThreadgroupMemoryLength {return _tile?_tile->_program->sharedBytes:0;}
 - (QcomMTLFunction *)visibleStage:(MTLRenderStages)stage {
     return stage==MTLRenderStageVertex?_vertex:stage==MTLRenderStageFragment?_fragment:stage==MTLRenderStageTile?_tile:nil;
 }
@@ -4134,6 +4185,11 @@ static bool visibleTableMatches(QcomMTLBuffer *buffer,QcomMTLFunction *function)
 }
 - (BOOL)supportIndirectCommandBuffers { return NO; }
 - (MTLResourceID)gpuResourceID { return {_tile?_tile->_program->id:(uint64_t(_vertex->_program->id)<<32)|_fragment->_program->id}; }
+- (uint64_t)uniqueIdentifier {return metalTraceObjectID(_traceIdentity);}
+- (uint32_t)getVertexShaderTelemetryID {return _vertex?_vertex->_program->id:0;}
+- (uint32_t)getFragmentShaderTelemetryID {return _fragment?_fragment->_program->id:0;}
+- (id)vertexDebugInstrumentationData {return nil;}
+- (id)fragmentDebugInstrumentationData {return nil;}
 @end
 
 static bool makeBlitDispatch(const GPU::Blit::ComputePlan &plan,GPU::Shader::Dispatch &dispatch) {
@@ -4185,7 +4241,7 @@ static bool makeBlitDispatch(const GPU::Blit::ComputePlan &plan,GPU::Shader::Dis
     // short progress path independent of caller-supplied submission targets.
     _progress = dispatch_queue_create("QcomMTL.progress",
         dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_CONCURRENT,QOS_CLASS_USER_INITIATED,0));
-    _capacity = dispatch_semaphore_create(capacity);
+    _maxCommandBufferCount=capacity;_capacity = dispatch_semaphore_create(capacity);
     [device->_transportLock lock];
     auto status = device->_submissionError;
     const char *stage="device-submission-state";
@@ -4245,6 +4301,31 @@ static bool makeBlitDispatch(const GPU::Blit::ComputePlan &plan,GPU::Shader::Dis
     [_owner->_transportLock unlock];
 }
 - (id<MTLDevice>)device { return _owner; }
+- (NSUInteger)maxCommandBufferCount {return _maxCommandBufferCount;}
+- (dispatch_queue_t)commitQueue {
+    [_orderLock lock];dispatch_queue_t queue=_submissionTarget?:_worker;[_orderLock unlock];return queue;
+}
+- (dispatch_queue_t)completionQueue {
+    [_orderLock lock];dispatch_queue_t queue=_completionTarget?:_callbacks;[_orderLock unlock];return queue;
+}
+- (BOOL)commitSynchronously {return NO;}
+- (BOOL)disableCrossQueueHazardTracking {return NO;}
+- (void)finish {
+    [_orderLock lock];
+    QcomMTLCommandBuffer *last=nil;
+    for(QcomMTLQueueEntry *entry in _pending.reverseObjectEnumerator) {
+        if(entry.submitted){last=entry.submitted;break;}
+    }
+    if(!last)last=_ready.lastObject?:_retiring.lastObject;
+    [_orderLock unlock];
+    if(!last)return;
+    [last flushDirectDrawable];
+    // Queue finish waits for native completion, including prior buffers in
+    // FIFO order. Completion handlers may call finish on their own queue.
+    [last->_condition lock];
+    while(last->_status<MTLCommandBufferStatusCompleted)[last->_condition wait];
+    [last->_condition unlock];
+}
 - (id<MTLCommandBuffer>)commandBufferWithRetainedReferences:(BOOL)retained {
     // Nonblocking bring-up quota; never hold the native connection while waiting.
     if (dispatch_semaphore_wait(_capacity, DISPATCH_TIME_NOW)) return nil;
@@ -4290,7 +4371,7 @@ static bool makeBlitDispatch(const GPU::Blit::ComputePlan &plan,GPU::Shader::Dis
     // when its target is concurrent; configure the target before activation.
     auto worker=dispatch_queue_create("QcomMTL.submit",dispatch_queue_attr_make_initially_inactive(DISPATCH_QUEUE_SERIAL));
     if(queue)dispatch_set_target_queue(worker,queue);
-    dispatch_activate(worker);_worker=worker;[_orderLock unlock];
+    dispatch_activate(worker);_worker=worker;_submissionTarget=queue;[_orderLock unlock];
 }
 - (void)setCompletionQueue:(dispatch_queue_t)queue {
     [_orderLock lock];
@@ -4299,7 +4380,7 @@ static bool makeBlitDispatch(const GPU::Blit::ComputePlan &plan,GPU::Shader::Dis
     }
     auto callbacks=dispatch_queue_create("QcomMTL.callbacks",dispatch_queue_attr_make_initially_inactive(DISPATCH_QUEUE_SERIAL));
     if(queue)dispatch_set_target_queue(callbacks,queue);
-    dispatch_activate(callbacks);_callbacks=callbacks;[_orderLock unlock];
+    dispatch_activate(callbacks);_callbacks=callbacks;_completionTarget=queue;[_orderLock unlock];
 }
 - (BOOL)qcomObserveCompletion {
     // Project workload only. Freeze before submission; no reporting queue,
@@ -4337,6 +4418,10 @@ static bool makeBlitDispatch(const GPU::Blit::ComputePlan &plan,GPU::Shader::Dis
     if (commit) {
         _hasSubmitted=YES;
         if (buffer->_encoderActive && !buffer->_error) buffer->_error = failure(@"endEncoding must precede commit");
+        if(buffer->_resourceDeclarations) {
+            [buffer->_operations addObjectsFromArray:buffer->_resourceDeclarations];
+            buffer->_resourceDeclarations=nil;
+        }
         commitResources=[buffer copyResourcesAndResolveFences];
         buffer->_status = MTLCommandBufferStatusCommitted;
         for (QcomMTLQueueEntry *entry in _pending) if (entry.buffer == buffer) { entry.submitted = buffer; break; }
@@ -4845,6 +4930,13 @@ static bool makeBlitDispatch(const GPU::Blit::ComputePlan &plan,GPU::Shader::Dis
 - (id<MTLDevice>)device { return _queue.device; }
 - (id<MTLCommandQueue>)commandQueue { return _queue; }
 - (BOOL)retainedReferences { return _retainedReferences; }
+- (NSUInteger)getListIndex {[_condition lock];NSUInteger index=_listIndex;[_condition unlock];return index;}
+- (void)setListIndex:(NSUInteger)index {[_condition lock];_listIndex=index;[_condition unlock];}
+- (uint64_t)globalTraceObjectID {return metalTraceObjectID(_traceIdentity);}
+- (NSMutableDictionary *)userDictionary {
+    [_condition lock];if(!_userDictionary)_userDictionary=[NSMutableDictionary new];
+    NSMutableDictionary *dictionary=_userDictionary;[_condition unlock];return dictionary;
+}
 - (MTLCommandBufferErrorOption)errorOptions { return MTLCommandBufferErrorOptionNone; }
 - (NSUInteger)protectionOptions { return 0; }
 - (void)setProtectionOptions:(NSUInteger)options {
@@ -4986,6 +5078,17 @@ static bool makeBlitDispatch(const GPU::Blit::ComputePlan &plan,GPU::Shader::Dis
     }
     auto operation=[QcomMTLOperation new];operation.barrier=YES;operation.resources=resources;[self record:operation];
 }
+- (void)declareResources:(NSArray *)resources {
+    if(!resources.count)return;
+    auto operation=[QcomMTLOperation new];operation.residencyOnly=YES;operation.resources=resources;
+    [operation configureRetainedReferences:_retainedReferences];
+    [_condition lock];
+    if(!_error && _status<MTLCommandBufferStatusCommitted && _encoderActive) {
+        if(!_resourceDeclarations)_resourceDeclarations=[NSMutableArray new];
+        [_resourceDeclarations addObject:operation];
+    }
+    [_condition unlock];
+}
 - (NSArray *)copyResourcesAndResolveFences {
     // Called with _condition held at commit. Capture individual producer
     // points in device commit order, never an encoding-time maximum value.
@@ -4993,7 +5096,10 @@ static bool makeBlitDispatch(const GPU::Blit::ComputePlan &plan,GPU::Shader::Dis
     for(QcomMTLOperation *operation in _operations) {
         BOOL valid=NO;NSArray *live=[operation copyLiveResourcesWithValidity:&valid];[commitResources addObjectsFromArray:live];
         if(!valid){if(!_error)_error=failure(@"An unretained command resource expired before commit",MTLCommandBufferErrorInvalidResource);continue;}
-        for (id resource in live) if ([resource isKindOfClass:[QcomMTLBuffer class]] || [resource isKindOfClass:[QcomMTLTexture class]]) {
+        NSArray *validate=operation.residencyOnly && _retainedReferences?operation.resources:live;
+        for (id declared in validate) {
+            id resource=[declared isKindOfClass:[QcomMTLHeap class]]?((QcomMTLHeap *)declared)->_backing:declared;
+            if(![resource isKindOfClass:[QcomMTLBuffer class]] && ![resource isKindOfClass:[QcomMTLTexture class]])continue;
             if (![resource nativeNonVolatile] && !_error)
                 _error=failure(@"A command resource is volatile or empty at commit",MTLCommandBufferErrorInvalidResource);
         }
@@ -5277,14 +5383,14 @@ static bool makeBlitDispatch(const GPU::Blit::ComputePlan &plan,GPU::Shader::Dis
                 QcomMTLOperation *operation=_operations[_nextOperation];
                 BOOL valid=NO;NSArray *live=[operation copyLiveResourcesWithValidity:&valid];[cpuResources addObjectsFromArray:live];
                 if(!valid){status=kIOReturnBadArgument;break;}
-                if(operation.discardedClear) {
+                if(operation.discardedClear || operation.residencyOnly) {
                     // Resource validation above remains mandatory. Preserve
                     // actual FIFO admission/completion for a clear-only CB,
                     // including attribution preceding its first operation.
                     if(!self.nativeAdmitted) {
                         bool marker=true;
                         for(NSUInteger i=_nextOperation+1;i<_operations.count;++i) {
-                            auto next=_operations[i];if(next.discardedClear || next.responsibleTaskIDs)continue;
+                            auto next=_operations[i];if(next.discardedClear || next.residencyOnly || next.responsibleTaskIDs)continue;
                             marker=next.event || next.fence;break;
                         }
                         if(marker) {
@@ -5410,7 +5516,7 @@ static bool makeBlitDispatch(const GPU::Blit::ComputePlan &plan,GPU::Shader::Dis
                     const bool mixed=_queue->_owner->_mixedBatchShaders && batchableShader(operation);
                     for(NSUInteger next=_nextOperation+1;planned && (mixed || operation.shaderOpcode==GPU::ShaderDraw) && _queue->_owner->_batchShaders && next<_operations.count && batch.count<_queue->_owner->_batchCommandLimit;++next) {
                         auto candidate=_operations[next];
-                        if(candidate.discardedClear || candidate.renderPass || candidate.event || candidate.fence || candidate.barrier || candidate.responsibleTaskIDs) {timing.record.detail+=uint64_t(1)<<32;break;}
+                        if(candidate.discardedClear || candidate.residencyOnly || candidate.renderPass || candidate.event || candidate.fence || candidate.barrier || candidate.responsibleTaskIDs) {timing.record.detail+=uint64_t(1)<<32;break;}
                         if(mixed?!batchableShader(candidate):candidate.shaderOpcode!=operation.shaderOpcode) {timing.record.detail+=uint64_t(1)<<32;break;}
                         BOOL nextValid=NO;NSArray *nextLive=[candidate copyLiveResourcesWithValidity:&nextValid];
                         [cpuResources addObjectsFromArray:nextLive];
@@ -5636,11 +5742,23 @@ static bool makeBlitDispatch(const GPU::Blit::ComputePlan &plan,GPU::Shader::Dis
     _encoderActive = YES; [_condition unlock]; return [[QcomMTLComputeEncoder alloc] initWithBuffer:self];
 }
 - (id<MTLComputeCommandEncoder>)computeCommandEncoderWithDescriptor:(MTLComputePassDescriptor *)descriptor {
-    if (descriptor.dispatchType != MTLDispatchTypeSerial) { [self fail:failure(@"Concurrent compute is not implemented")]; return nil; }
     for (NSUInteger i = 0; i < 4; ++i) if (descriptor.sampleBufferAttachments[i].sampleBuffer) {
         [self fail:failure(@"Compute counter attachments are not implemented")]; return nil;
     }
-    return [self computeCommandEncoder];
+    return [self computeCommandEncoderWithDispatchType:descriptor.dispatchType];
+}
+- (id<MTLComputeCommandEncoder>)computeCommandEncoderWithDispatchType:(MTLDispatchType)dispatchType {
+    if(dispatchType==MTLDispatchTypeSerial)return [self computeCommandEncoder];
+    [self fail:failure(@"Only serial compute dispatch is supported")];return nil;
+}
+- (id<MTLResourceStateCommandEncoder>)resourceStateCommandEncoder {
+    [_condition lock];
+    if(_encoderActive || _status>=MTLCommandBufferStatusCommitted || _error) {
+        if(!_error && _status<MTLCommandBufferStatusCommitted)_error=failure(@"Only one command encoder may be active");
+        [_condition unlock];return nil;
+    }
+    _encoderActive=YES;[_condition unlock];
+    return [[QcomMTLResourceStateEncoder alloc] initWithBuffer:self];
 }
 - (void)forwardInvocation:(NSInvocation *)invocation {
     if (self.status >= MTLCommandBufferStatusCommitted) { [super forwardInvocation:invocation]; return; }
@@ -5678,7 +5796,74 @@ void resourceBarrier(QcomMTLCommandBuffer *buffer,const id<MTLResource> resource
     for(NSUInteger i=0;i<count;++i){if(!resources[i]){[buffer fail:failure(@"Nil barrier resource",MTLCommandBufferErrorInvalidResource)];return;}[retained addObject:resources[i]];}
     [buffer recordBarrierWithResources:retained];
 }
+bool nativeMetalResource(id<MTLResource> resource,id<MTLDevice> device) {
+    return ([(id)resource isKindOfClass:[QcomMTLBuffer class]] ||
+        ([(id)resource isKindOfClass:[QcomMTLTexture class]] && resource.storageMode!=MTLStorageModeMemoryless)) &&
+        resource.device==device;
 }
+void useResources(QcomMTLCommandBuffer *buffer,const id<MTLResource> resources[],NSUInteger count,MTLResourceUsage usage) {
+    constexpr NSUInteger supported=MTLResourceUsageRead|MTLResourceUsageWrite|(1u<<2); // iOS 13 sample bit
+    if((count && !resources) || !usage || (usage&~supported)) {
+        [buffer fail:failure(@"Invalid Metal resource declaration",MTLCommandBufferErrorInvalidResource)];return;
+    }
+    NSMutableArray *declaration=[NSMutableArray new];
+    for(NSUInteger i=0;i<count;++i) {
+        if(!nativeMetalResource(resources[i],buffer.device)) {
+            [buffer fail:failure(@"Invalid Metal resource declaration",MTLCommandBufferErrorInvalidResource)];return;
+        }
+        [declaration addObject:resources[i]];
+    }
+    // A540 allocations are resident for their native lifetime. Actual reads
+    // and writes still carry explicit bindings for native hazard tracking.
+    [buffer declareResources:declaration];
+}
+void useHeaps(QcomMTLCommandBuffer *buffer,const id<MTLHeap> heaps[],NSUInteger count) {
+    if(count && !heaps) {
+        [buffer fail:failure(@"Missing Metal heap declaration",MTLCommandBufferErrorInvalidResource)];return;
+    }
+    NSMutableArray *declaration=[NSMutableArray new];
+    for(NSUInteger i=0;i<count;++i) {
+        if(![(id)heaps[i] isKindOfClass:[QcomMTLHeap class]] || heaps[i].device!=buffer.device) {
+            [buffer fail:failure(@"Invalid Metal heap declaration",MTLCommandBufferErrorInvalidResource)];return;
+        }
+        [declaration addObject:heaps[i]];
+    }
+    [buffer declareResources:declaration];
+}
+bool resolvesStoreAction(MTLStoreAction action) {
+    return action==MTLStoreActionMultisampleResolve || action==MTLStoreActionStoreAndMultisampleResolve;
+}
+}
+
+@implementation QcomMTLResourceStateEncoder
++ (Protocol *)metalProtocol {return @protocol(MTLResourceStateCommandEncoder);}
+- (instancetype)initWithBuffer:(QcomMTLCommandBuffer *)buffer {
+    if((self=[super init])){_buffer=buffer;_scope=[[QcomMTLEncoderScope alloc] initWithBuffer:buffer];}
+    return self;
+}
+- (id<MTLDevice>)device {return _buffer.device;}
+- (void)updateFence:(id<MTLFence>)fence {checkEncoder(_ended);[_scope fence:fence signal:YES];}
+- (void)waitForFence:(id<MTLFence>)fence {checkEncoder(_ended);[_scope fence:fence signal:NO];}
+- (void)endEncoding {checkEncoder(_ended);[_scope finish];finishEncoder(_buffer,_ended);}
+- (void)insertDebugSignpost:(NSString *)string {(void)string;checkEncoder(_ended);}
+- (void)pushDebugGroup:(NSString *)string {(void)string;checkEncoder(_ended);}
+- (void)popDebugGroup {checkEncoder(_ended);}
+// A8 exposes these selectors with empty implementations when sparse mapping
+// is unavailable. No page tables or resource contents change on A540 either.
+- (void)updateTextureMapping:(id<MTLTexture>)texture mode:(MTLSparseTextureMappingMode)mode
+    region:(MTLRegion)region mipLevel:(NSUInteger)mipLevel slice:(NSUInteger)slice {
+    (void)texture;(void)mode;(void)region;(void)mipLevel;(void)slice;checkEncoder(_ended);
+}
+- (void)updateTextureMappings:(id<MTLTexture>)texture mode:(MTLSparseTextureMappingMode)mode
+    regions:(const MTLRegion[])regions mipLevels:(const NSUInteger[])levels slices:(const NSUInteger[])slices
+    numRegions:(NSUInteger)count {
+    (void)texture;(void)mode;(void)regions;(void)levels;(void)slices;(void)count;checkEncoder(_ended);
+}
+- (void)updateTextureMapping:(id<MTLTexture>)texture mode:(MTLSparseTextureMappingMode)mode
+    indirectBuffer:(id<MTLBuffer>)indirectBuffer indirectBufferOffset:(NSUInteger)offset {
+    (void)texture;(void)mode;(void)indirectBuffer;(void)offset;checkEncoder(_ended);
+}
+@end
 
 @implementation QcomMTLComputeEncoder
 - (void)clearBindings {
@@ -5708,6 +5893,18 @@ void resourceBarrier(QcomMTLCommandBuffer *buffer,const id<MTLResource> resource
 - (void)waitForFence:(id<MTLFence>)fence { checkEncoder(_ended);[_scope fence:fence signal:NO]; }
 - (void)memoryBarrierWithScope:(MTLBarrierScope)scope {checkEncoder(_ended);scopeBarrier(_buffer,scope);}
 - (void)memoryBarrierWithResources:(const id<MTLResource>[])resources count:(NSUInteger)count {checkEncoder(_ended);resourceBarrier(_buffer,resources,count);}
+- (void)useResource:(id<MTLResource>)resource usage:(MTLResourceUsage)usage {
+    const id<MTLResource> resources[]={resource};[self useResources:resources count:1 usage:usage];
+}
+- (void)useResources:(const id<MTLResource>[])resources count:(NSUInteger)count usage:(MTLResourceUsage)usage {
+    checkEncoder(_ended);useResources(_buffer,resources,count,usage);
+}
+- (void)useHeap:(id<MTLHeap>)heap {
+    const id<MTLHeap> heaps[]={heap};[self useHeaps:heaps count:1];
+}
+- (void)useHeaps:(const id<MTLHeap>[])heaps count:(NSUInteger)count {
+    checkEncoder(_ended);useHeaps(_buffer,heaps,count);
+}
 - (void)setComputePipelineState:(id<MTLComputePipelineState>)state {
     checkEncoder(_ended);
     if (![state isKindOfClass:[QcomMTLComputePipeline class]] || state.device != self.device) {
@@ -6011,15 +6208,17 @@ void resourceBarrier(QcomMTLCommandBuffer *buffer,const id<MTLResource> resource
             (attachment.texture.usage && !(attachment.texture.usage&MTLTextureUsageRenderTarget)) ||
             attachment.level>=attachment.texture.mipmapLevelCount || attachment.slice>=textureSliceCount(attachment.texture) || attachment.depthPlane>=MAX(NSUInteger(1),attachment.texture.depth>>attachment.level) ||
             attachment.loadAction>MTLLoadActionClear || attachment.storeActionOptions)return reject(@"attachment");
-        bool resolve=attachment.storeAction==MTLStoreActionMultisampleResolve || attachment.storeAction==MTLStoreActionStoreAndMultisampleResolve;
-        if(!resolve && attachment.storeAction!=MTLStoreActionStore && attachment.storeAction!=MTLStoreActionDontCare)return reject(@"store-action");
-        if(bool(attachment.resolveTexture)!=resolve || (resolve && attachment.texture.sampleCount==1))return reject(@"resolve-action");
+        const auto action=attachment.storeAction;
+        if(action>MTLStoreActionUnknown)return reject(@"store-action");
+        if(resolvesStoreAction(action) && !attachment.resolveTexture)return reject(@"resolve-action");
+        _storeActions[i]=action;
         auto format=attachment.texture.pixelFormat;
         if(i<QGPU_COLOR_TARGET_COUNT?!renderableColorFormat(format):i==QGPU_COLOR_TARGET_COUNT?!depthFormat(format):!stencilFormat(format))return reject(@"format");
         planes[i]=(QcomMTLTexture *)attachment.texture;
         if(planes[i]->_memoryless) {
-            if(attachment.loadAction==MTLLoadActionLoad || attachment.storeAction!=MTLStoreActionDontCare)return reject(@"memoryless-action");
+            if(attachment.loadAction==MTLLoadActionLoad || (action!=MTLStoreActionDontCare && action!=MTLStoreActionUnknown))return reject(@"memoryless-action");
             for(unsigned j=0;j<i;++j)if(attachments[j].texture==attachment.texture)return reject(@"memoryless-alias");
+            _memorylessAttachments|=1u<<i;
             planes[i]=[planes[i] newPassBackingForQueue:buffer->_queue];if(!planes[i])return reject(@"memoryless-allocation");
             // Internal pass storage survives unretained client encoders too.
             [_buffer retainInternalResource:planes[i]];
@@ -6032,9 +6231,9 @@ void resourceBarrier(QcomMTLCommandBuffer *buffer,const id<MTLResource> resource
             _attachments[i]=selected;
         }
         if(!_attachments[i].resource)return reject(@"native-plane");
-        if(resolve) {
+        if(attachment.resolveTexture) {
             auto target=attachment.resolveTexture;
-            if(![target isKindOfClass:[QcomMTLTexture class]] || target.device!=self.device || target.sampleCount!=1 ||
+            if(attachment.texture.sampleCount==1 || ![target isKindOfClass:[QcomMTLTexture class]] || target.device!=self.device || target.sampleCount!=1 ||
                 target.pixelFormat!=format || (target.usage && !(target.usage&MTLTextureUsageRenderTarget)) || attachment.resolveDepthPlane ||
                 attachment.resolveLevel>=target.mipmapLevelCount || attachment.resolveSlice>=textureSliceCount(target))return reject(@"resolve-target");
             _resolveTargets[i].set((QcomMTLTexture *)target,_buffer.retainedReferences);
@@ -6133,7 +6332,7 @@ void resourceBarrier(QcomMTLCommandBuffer *buffer,const id<MTLResource> resource
     _gmemCandidate=device->_gmemSupported && _gmemMode!=QcomGMEMBypass && !_visibility.assigned() && !_depth.get() && !_stencil.get() && _samples==1;
     for(unsigned i=0;i<QGPU_COLOR_TARGET_COUNT;++i)if(planes[i]) {
         auto &a=_renderPass.colors[i];a.texture=_attachments[i];_renderPass.colorMask|=1u<<i;
-        a.load=uint32_t(attachments[i].loadAction);a.store=uint32_t(attachments[i].storeAction);
+        a.load=uint32_t(attachments[i].loadAction);a.store=uint32_t(_storeActions[i]==MTLStoreActionUnknown?MTLStoreActionDontCare:_storeActions[i]);
         if(a.load==GPU::RenderPass::Clear) {
             a.clear[0]=clearValues[i];a.clear[1]=clearHigh[i];
             // FAST_CLEAR packs the color before the MRT's channel swap.
@@ -6324,11 +6523,15 @@ void resourceBarrier(QcomMTLCommandBuffer *buffer,const id<MTLResource> resource
         [_buffer fail:failure(@"An unretained render binding expired",MTLCommandBufferErrorInvalidResource)];
         [_scope finish];finishEncoder(_buffer,_ended);[self clearBindings];return;
     }
+    for(auto action:_storeActions)if(action==MTLStoreActionUnknown) {
+        [_buffer fail:failure(@"Select a concrete store action before ending the render pass")];
+        [_scope finish];finishEncoder(_buffer,_ended);[self clearBindings];return;
+    }
     uint64_t elided=0;
     auto *device=_buffer->_queue->_owner;
     if(__atomic_load_n(&device->_emptyDiscardElisionEnabled,__ATOMIC_RELAXED)) {
         uint32_t resolves=0;
-        for(unsigned i=0;i<QGPU_COLOR_TARGET_COUNT;++i)if(_resolveTargets[i].assigned())resolves|=1u<<i;
+        for(unsigned i=0;i<QGPU_COLOR_TARGET_COUNT;++i)if(resolvesStoreAction(_storeActions[i]))resolves|=1u<<i;
         [_buffer->_condition lock];
         if(!_buffer->_error)elided=MetalClearElision::emptyDiscardPrefix(_renderPass,_passStart,_passDrawStart,
             _buffer->_operations.count,_depth.assigned() || _stencil.assigned(),resolves);
@@ -6351,7 +6554,7 @@ void resourceBarrier(QcomMTLCommandBuffer *buffer,const id<MTLResource> resource
     if(!elided)[self preserveGMEMPass];
     const GPU::Shader::Program *program=nullptr;
     for(const auto &p:GPUPrograms::Programs)if(!strcmp(p.name,"resolve_color")){program=&p;break;}
-    for(unsigned i=0;i<QGPU_COLOR_TARGET_COUNT;++i)if(_resolveTargets[i].get()) {
+    for(unsigned i=0;i<QGPU_COLOR_TARGET_COUNT;++i)if(resolvesStoreAction(_storeActions[i])) {
         if(!program){[_buffer fail:failure(@"Missing native color resolve program")];break;}
         GPU::Shader::Dispatch dispatch{};dispatch.registry=GPUPrograms::Registry;dispatch.version=GPU::Shader::Version;dispatch.program=program->id;
         dispatch.local[0]=dispatch.local[1]=8;dispatch.local[2]=1;
@@ -6364,7 +6567,7 @@ void resourceBarrier(QcomMTLCommandBuffer *buffer,const id<MTLResource> resource
         operation.shaderPayload=[NSData dataWithBytes:&dispatch length:sizeof(dispatch)];operation.resources=@[_targets[i].get(),_resolveTargets[i].get()];
         [_buffer record:operation];
     }
-    for(unsigned i=0;i<2;++i)if(_resolveTargets[QGPU_COLOR_TARGET_COUNT+i].get()) {
+    for(unsigned i=0;i<2;++i)if(resolvesStoreAction(_storeActions[QGPU_COLOR_TARGET_COUNT+i])) {
         const auto &plan=_planeResolve[i];const auto *p=_planeResolvePrograms[i];auto parameters=_resolveParameters[i];
         GPU::Shader::Dispatch dispatch{};dispatch.registry=GPUPrograms::Registry;dispatch.version=GPU::Shader::Version;dispatch.program=p->id;
         dispatch.local[0]=dispatch.local[1]=8;dispatch.local[2]=1;
@@ -6381,6 +6584,35 @@ void resourceBarrier(QcomMTLCommandBuffer *buffer,const id<MTLResource> resource
     }
     [_scope finish];finishEncoder(_buffer,_ended);[self clearBindings];
 }
+- (void)setStoreAction:(MTLStoreAction)action attachment:(NSUInteger)index {
+    checkEncoder(_ended);
+    if(index>=QGPU_COLOR_TARGET_COUNT+2 || action>=MTLStoreActionUnknown ||
+        (action!=MTLStoreActionDontCare && (!_attachments[index].resource || (_memorylessAttachments&(1u<<index)))) ||
+        (resolvesStoreAction(action) && !_resolveTargets[index].assigned())) {
+        [_buffer fail:failure(@"Invalid render attachment store action",MTLCommandBufferErrorInvalidResource)];return;
+    }
+    _storeActions[index]=action;
+    if(index<QGPU_COLOR_TARGET_COUNT)_renderPass.colors[index].store=uint32_t(action);
+}
+- (void)setColorStoreAction:(MTLStoreAction)action atIndex:(NSUInteger)index {
+    [self setStoreAction:action attachment:index<QGPU_COLOR_TARGET_COUNT?index:NSUIntegerMax];
+}
+- (void)setDepthStoreAction:(MTLStoreAction)action {[self setStoreAction:action attachment:QGPU_COLOR_TARGET_COUNT];}
+- (void)setStencilStoreAction:(MTLStoreAction)action {[self setStoreAction:action attachment:QGPU_COLOR_TARGET_COUNT+1];}
+- (void)setColorStoreActionOptions:(MTLStoreActionOptions)options atIndex:(NSUInteger)index {
+    checkEncoder(_ended);
+    if(options || index>=QGPU_COLOR_TARGET_COUNT)
+        [_buffer fail:failure(@"Unsupported color attachment store options",MTLCommandBufferErrorInvalidResource)];
+}
+- (void)setDepthStoreActionOptions:(MTLStoreActionOptions)options {
+    checkEncoder(_ended);
+    if(options)[_buffer fail:failure(@"Unsupported depth attachment store options",MTLCommandBufferErrorInvalidResource)];
+}
+- (void)setStencilStoreActionOptions:(MTLStoreActionOptions)options {
+    checkEncoder(_ended);
+    if(options)[_buffer fail:failure(@"Unsupported stencil attachment store options",MTLCommandBufferErrorInvalidResource)];
+}
+- (BOOL)isMemorylessRender {return _memorylessAttachments!=0;}
 - (void)updateFence:(id<MTLFence>)fence afterStages:(MTLRenderStages)stages {
     checkEncoder(_ended);if(renderFenceStages(_buffer,stages))[_scope fence:fence signal:YES];
 }
@@ -6392,6 +6624,40 @@ void resourceBarrier(QcomMTLCommandBuffer *buffer,const id<MTLResource> resource
 }
 - (void)memoryBarrierWithResources:(const id<MTLResource>[])resources count:(NSUInteger)count afterStages:(MTLRenderStages)after beforeStages:(MTLRenderStages)before {
     checkEncoder(_ended);if(renderFenceStages(_buffer,after) && renderFenceStages(_buffer,before))resourceBarrier(_buffer,resources,count);
+}
+- (void)textureBarrier {
+    checkEncoder(_ended);_gmemCandidate=NO;[_buffer recordBarrierWithResources:nil];
+}
+- (void)useResource:(id<MTLResource>)resource usage:(MTLResourceUsage)usage {
+    const id<MTLResource> resources[]={resource};
+    [self useResources:resources count:1 usage:usage stages:MTLRenderStageVertex|MTLRenderStageFragment];
+}
+- (void)useResources:(const id<MTLResource>[])resources count:(NSUInteger)count usage:(MTLResourceUsage)usage {
+    [self useResources:resources count:count usage:usage stages:MTLRenderStageVertex|MTLRenderStageFragment];
+}
+- (void)useResource:(id<MTLResource>)resource usage:(MTLResourceUsage)usage stages:(MTLRenderStages)stages {
+    const id<MTLResource> resources[]={resource};[self useResources:resources count:1 usage:usage stages:stages];
+}
+- (void)useResources:(const id<MTLResource>[])resources count:(NSUInteger)count usage:(MTLResourceUsage)usage stages:(MTLRenderStages)stages {
+    checkEncoder(_ended);
+    constexpr NSUInteger supported=MTLRenderStageVertex|MTLRenderStageFragment|MTLRenderStageTile;
+    if(!stages || (stages&~supported)){[_buffer fail:failure(@"Unsupported resource declaration stages")];return;}
+    useResources(_buffer,resources,count,usage);
+}
+- (void)useHeap:(id<MTLHeap>)heap {
+    const id<MTLHeap> heaps[]={heap};[self useHeaps:heaps count:1 stages:MTLRenderStageVertex|MTLRenderStageFragment];
+}
+- (void)useHeaps:(const id<MTLHeap>[])heaps count:(NSUInteger)count {
+    [self useHeaps:heaps count:count stages:MTLRenderStageVertex|MTLRenderStageFragment];
+}
+- (void)useHeap:(id<MTLHeap>)heap stages:(MTLRenderStages)stages {
+    const id<MTLHeap> heaps[]={heap};[self useHeaps:heaps count:1 stages:stages];
+}
+- (void)useHeaps:(const id<MTLHeap>[])heaps count:(NSUInteger)count stages:(MTLRenderStages)stages {
+    checkEncoder(_ended);
+    constexpr NSUInteger supported=MTLRenderStageVertex|MTLRenderStageFragment|MTLRenderStageTile;
+    if(!stages || (stages&~supported)){[_buffer fail:failure(@"Unsupported heap declaration stages")];return;}
+    useHeaps(_buffer,heaps,count);
 }
 - (void)setRenderPipelineState:(id<MTLRenderPipelineState>)state {
     checkEncoder(_ended);
@@ -6602,6 +6868,11 @@ void resourceBarrier(QcomMTLCommandBuffer *buffer,const id<MTLResource> resource
 - (void)setFragmentTexture:(id<MTLTexture>)texture atIndex:(NSUInteger)index {
     [self bindTexture:texture atIndex:index stage:1];
 }
+- (void)setFragmentTexture:(id<MTLTexture>)texture atTextureIndex:(NSUInteger)textureIndex
+    samplerState:(id<MTLSamplerState>)sampler atSamplerIndex:(NSUInteger)samplerIndex {
+    [self setFragmentTexture:texture atIndex:textureIndex];
+    [self setFragmentSamplerState:sampler atIndex:samplerIndex];
+}
 - (void)setFragmentTextures:(id<MTLTexture> const __unsafe_unretained *)textures withRange:(NSRange)range {
     [self bindTextures:textures withRange:range stage:1];
 }
@@ -6658,6 +6929,25 @@ void resourceBarrier(QcomMTLCommandBuffer *buffer,const id<MTLResource> resource
 - (void)setCullMode:(MTLCullMode)mode {
     checkEncoder(_ended); if (mode > MTLCullModeBack) { [_buffer fail:failure(@"Invalid cull mode")]; return; }
     _state.cull = uint32_t(mode);
+}
+- (void)setDepthBias:(float)bias slopeScale:(float)slope clamp:(float)clamp {
+    checkEncoder(_ended);
+    if(!std::isfinite(bias) || !std::isfinite(slope) || !std::isfinite(clamp)) {
+        [_buffer fail:failure(@"Depth bias must be finite")];return;
+    }
+    const float values[]={bias,slope,clamp};memcpy(_depthBiasBits,values,sizeof(values));
+}
+- (void)setDepthClipMode:(MTLDepthClipMode)mode {
+    checkEncoder(_ended);
+    if(mode!=MTLDepthClipModeClip)[_buffer fail:failure(@"A540 depth clamping is unsupported")];
+}
+- (void)setDepthClipModeSPI:(MTLDepthClipMode)mode {[self setDepthClipMode:mode];}
+- (void)setLineWidth:(float)width {
+    checkEncoder(_ended);
+    if(!std::isfinite(width) || width<0.5f || width>63.5f) {
+        [_buffer fail:failure(@"Line width must be in the A540 range of 0.5 to 63.5 pixels")];return;
+    }
+    _lineHalfWidth=uint32_t(std::lround(width*2.0f));
 }
 - (void)setDepthStencilState:(id<MTLDepthStencilState>)state {
     checkEncoder(_ended);
@@ -6727,6 +7017,8 @@ void resourceBarrier(QcomMTLCommandBuffer *buffer,const id<MTLResource> resource
     draw.target=_attachments[0];draw.depth=_attachments[QGPU_COLOR_TARGET_COUNT];draw.stencil=_attachments[QGPU_COLOR_TARGET_COUNT+1];
     for(unsigned i=1;i<QGPU_COLOR_TARGET_COUNT;++i)if(_targets[i].get()){draw.colorTargets[i-1]=_attachments[i];draw.colorStates[i-1]=_pipeline.get()->_colorStates[i];}
     draw.depthStencil=_depthStencil;
+    draw.depthBiasConstant=_depthBiasBits[0];draw.depthBiasSlope=_depthBiasBits[1];draw.depthBiasClamp=_depthBiasBits[2];
+    draw.lineHalfWidth=_lineHalfWidth;
     memcpy(draw.attributes,_pipeline.get()->_vertexInput.attributes,sizeof(draw.attributes));
     memcpy(draw.layouts,_pipeline.get()->_vertexInput.layouts,sizeof(draw.layouts));
     draw.state = _pipeline.get()->_state;draw.rasterSamples=_samples>1?_samples:0;draw.alphaToCoverage=_pipeline.get()->_alphaToCoverage;
@@ -6889,6 +7181,39 @@ void resourceBarrier(QcomMTLCommandBuffer *buffer,const id<MTLResource> resource
     if ((self = [super init])) {_buffer = buffer;_scope=[[QcomMTLEncoderScope alloc] initWithBuffer:buffer];} return self;
 }
 - (id<MTLDevice>)device { return _buffer.device; }
+- (void)synchronizeResource:(id<MTLResource>)resource {
+    checkEncoder(_ended);
+    if(!nativeMetalResource(resource,self.device)) {
+        [_buffer fail:failure(@"Invalid blit synchronization resource",MTLCommandBufferErrorInvalidResource)];return;
+    }
+    [_buffer recordBarrierWithResources:@[resource]];
+}
+- (void)encodeAccessForTexture:(id<MTLTexture>)texture slice:(NSUInteger)slice level:(NSUInteger)level
+    all:(BOOL)all synchronize:(BOOL)synchronize {
+    checkEncoder(_ended);
+    if(![texture isKindOfClass:[QcomMTLTexture class]] || !nativeMetalResource(texture,self.device) ||
+        (!all && (slice>=textureSliceCount(texture) || level>=texture.mipmapLevelCount))) {
+        [_buffer fail:failure(@"Invalid blit texture or subresource",MTLCommandBufferErrorInvalidResource)];return;
+    }
+    // Shared mappings are coherent. Access hints keep the allocation's
+    // existing layout and preserve the texture's ordinary command lifetime.
+    if(synchronize)[_buffer recordBarrierWithResources:@[texture]];else [_buffer declareResources:@[texture]];
+}
+- (void)synchronizeTexture:(id<MTLTexture>)texture slice:(NSUInteger)slice level:(NSUInteger)level {
+    [self encodeAccessForTexture:texture slice:slice level:level all:NO synchronize:YES];
+}
+- (void)optimizeContentsForCPUAccess:(id<MTLTexture>)texture {
+    [self encodeAccessForTexture:texture slice:0 level:0 all:YES synchronize:NO];
+}
+- (void)optimizeContentsForCPUAccess:(id<MTLTexture>)texture slice:(NSUInteger)slice level:(NSUInteger)level {
+    [self encodeAccessForTexture:texture slice:slice level:level all:NO synchronize:NO];
+}
+- (void)optimizeContentsForGPUAccess:(id<MTLTexture>)texture {
+    [self encodeAccessForTexture:texture slice:0 level:0 all:YES synchronize:NO];
+}
+- (void)optimizeContentsForGPUAccess:(id<MTLTexture>)texture slice:(NSUInteger)slice level:(NSUInteger)level {
+    [self encodeAccessForTexture:texture slice:slice level:level all:NO synchronize:NO];
+}
 - (void)endEncoding {
     checkEncoder(_ended);[_scope finish];finishEncoder(_buffer,_ended);
 }
@@ -7059,22 +7384,35 @@ void resourceBarrier(QcomMTLCommandBuffer *buffer,const id<MTLResource> resource
 - (void)copyFromTexture:(id<MTLTexture>)sourceTexture sourceSlice:(NSUInteger)sourceSlice sourceLevel:(NSUInteger)sourceLevel
     sourceOrigin:(MTLOrigin)sourceOrigin sourceSize:(MTLSize)size toTexture:(id<MTLTexture>)destinationTexture
     destinationSlice:(NSUInteger)destinationSlice destinationLevel:(NSUInteger)destinationLevel destinationOrigin:(MTLOrigin)destinationOrigin {
+    [self copyFromTexture:sourceTexture sourceSlice:sourceSlice sourceLevel:sourceLevel sourceOrigin:sourceOrigin sourceSize:size
+        toTexture:destinationTexture destinationSlice:destinationSlice destinationLevel:destinationLevel destinationOrigin:destinationOrigin
+        options:MTLBlitOptionNone];
+}
+- (void)copyFromTexture:(id<MTLTexture>)sourceTexture sourceSlice:(NSUInteger)sourceSlice sourceLevel:(NSUInteger)sourceLevel
+    sourceOrigin:(MTLOrigin)sourceOrigin sourceSize:(MTLSize)size toTexture:(id<MTLTexture>)destinationTexture
+    destinationSlice:(NSUInteger)destinationSlice destinationLevel:(NSUInteger)destinationLevel
+    destinationOrigin:(MTLOrigin)destinationOrigin options:(MTLBlitOption)options {
     checkEncoder(_ended);
     QcomMTLTexture *source=[sourceTexture isKindOfClass:[QcomMTLTexture class]] ? (QcomMTLTexture *)sourceTexture : nil;
     QcomMTLTexture *destination=[destinationTexture isKindOfClass:[QcomMTLTexture class]] ? (QcomMTLTexture *)destinationTexture : nil;
+    const bool sourceCombined=source.pixelFormat==MTLPixelFormatDepth32Float_Stencil8;
+    const bool destinationCombined=destination.pixelFormat==MTLPixelFormatDepth32Float_Stencil8;
+    const bool selectPlane=options==MTLBlitOptionDepthFromDepthStencil || options==MTLBlitOptionStencilFromDepthStencil;
     if (!source || !destination || source.device!=self.device || destination.device!=self.device ||
-        source.pixelFormat!=destination.pixelFormat || source.sampleCount!=destination.sampleCount || sourceSlice>=textureSliceCount(source) || sourceLevel>=source.mipmapLevelCount || destinationSlice>=textureSliceCount(destination) || destinationLevel>=destination.mipmapLevelCount ||
+        (options==MTLBlitOptionNone?source.pixelFormat!=destination.pixelFormat:!selectPlane || (!sourceCombined && !destinationCombined)) ||
+        source.sampleCount!=destination.sampleCount || sourceSlice>=textureSliceCount(source) || sourceLevel>=source.mipmapLevelCount || destinationSlice>=textureSliceCount(destination) || destinationLevel>=destination.mipmapLevelCount ||
         !validRange(MAX(NSUInteger(1),source.depth>>sourceLevel),sourceOrigin.z,size.depth) || !validRange(MAX(NSUInteger(1),destination.depth>>destinationLevel),destinationOrigin.z,size.depth) ||
         !validRange(MAX(NSUInteger(1),source.width>>sourceLevel),sourceOrigin.x,size.width) || !validRange(MAX(NSUInteger(1),source.height>>sourceLevel),sourceOrigin.y,size.height) ||
         !validRange(MAX(NSUInteger(1),destination.width>>destinationLevel),destinationOrigin.x,size.width) || !validRange(MAX(NSUInteger(1),destination.height>>destinationLevel),destinationOrigin.y,size.height)) {
         [_buffer fail:failure(@"Invalid texture copy or overlap",MTLCommandBufferErrorInvalidResource)];return;
     }
-    BOOL combined=source.pixelFormat==MTLPixelFormatDepth32Float_Stencil8;
-    for (unsigned aspect=0;aspect<(combined?2u:1u);++aspect) {
-        MTLBlitOption option=combined ? (aspect?MTLBlitOptionStencilFromDepthStencil:MTLBlitOptionDepthFromDepthStencil) : MTLBlitOptionNone;
+    const bool copyBoth=sourceCombined && !selectPlane;
+    for (unsigned aspect=0;aspect<(copyBoth?2u:1u);++aspect) {
+        const auto option=copyBoth?(aspect?MTLBlitOptionStencilFromDepthStencil:MTLBlitOptionDepthFromDepthStencil):options;
         GPU::Shader::Texture from{},to{};
-        if (![source blitPlane:option level:sourceLevel slice:sourceSlice descriptor:&from] ||
-            ![destination blitPlane:option level:destinationLevel slice:destinationSlice descriptor:&to]) {[_buffer fail:failure(@"Invalid texture mip plane")];return;}
+        if (![source blitPlane:sourceCombined?option:MTLBlitOptionNone level:sourceLevel slice:sourceSlice descriptor:&from] ||
+            ![destination blitPlane:destinationCombined?option:MTLBlitOptionNone level:destinationLevel slice:destinationSlice descriptor:&to] ||
+            from.format!=to.format) {[_buffer fail:failure(@"Invalid texture mip plane")];return;}
         GPU::Shader::TextureTransfer read,write;
         if(!GPU::Plane::transferGeometry(from,sourceOrigin.x,sourceOrigin.y,sourceOrigin.z,size.width,size.height,size.depth,from.pitch,uint64_t(from.pitch)*from.height,read) ||
             !GPU::Plane::transferGeometry(to,destinationOrigin.x,destinationOrigin.y,destinationOrigin.z,size.width,size.height,size.depth,to.pitch,uint64_t(to.pitch)*to.height,write) ||

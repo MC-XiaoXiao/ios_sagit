@@ -1734,7 +1734,14 @@ private:
         r(REG_A5XX_VFD_INDEX_OFFSET,vertexParams[1]);r(REG_A5XX_VFD_INSTANCE_START_OFFSET,d.baseInstance);
         // Triangle-strip expansion changes winding; instance and vertex
         // starts also change. These registers are never part of the reuse.
-        r(REG_A5XX_GRAS_SU_CNTL,(d.primitive==1 ? (2u<<3) : 0) |
+        const bool offsetDepth=depth && d.primitive!=1 && ((d.depthBiasConstant|d.depthBiasSlope)&0x7fffffff);
+        if(offsetDepth) {
+            const uint32_t offset[]={d.depthBiasSlope,d.depthBiasConstant,d.depthBiasClamp};
+            rr(REG_A5XX_GRAS_SU_POLY_OFFSET_SCALE,offset);
+        }
+        const uint32_t halfWidth=d.lineHalfWidth;
+        r(REG_A5XX_GRAS_SU_CNTL,(d.primitive==1 ? (halfWidth?halfWidth:2)<<A5XX_GRAS_SU_CNTL_LINEHALFWIDTH__SHIFT : 0) |
+            (offsetDepth ? A5XX_GRAS_SU_CNTL_POLY_OFFSET : 0) |
             (d.state.cull == GPU::Shader::CullFront ? A5XX_GRAS_SU_CNTL_CULL_FRONT : 0) |
             (d.state.cull == GPU::Shader::CullBack ? A5XX_GRAS_SU_CNTL_CULL_BACK : 0) |
             (d.state.winding == GPU::Shader::Clockwise ? A5XX_GRAS_SU_CNTL_FRONT_CW : 0));
