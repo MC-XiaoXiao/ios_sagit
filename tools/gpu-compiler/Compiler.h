@@ -9,7 +9,22 @@ namespace GPU { namespace Compiler {
 struct Entry {
     std::string name, glsl;
     QGPUProgramDescription reflection{};
+    unsigned stageRegionBinding=UINT32_MAX;
 };
+enum class StageInputType { Float, Int, Uint };
+enum class StageInputStep { Constant, X, Y, IndexedX, IndexedY };
+struct StageInputAttribute {
+    unsigned location, buffer, offset, stride, components;
+    StageInputType type;
+    StageInputStep step;
+};
+struct StageInputLayout {
+    std::vector<StageInputAttribute> attributes;
+    unsigned indexBuffer=UINT32_MAX, indexBytes=0;
+};
+bool lowerAIRStageInput(const void *,size_t,std::vector<Entry> &,std::string &,const std::string &,
+    const std::vector<FunctionConstantValue> &,const StageInputLayout &);
+bool inspectAIRStageInput(const void *,size_t,const std::string &,bool &,std::string &);
 enum class ArgumentResource : uint8_t { Constant, Buffer, Texture, Sampler };
 struct ArgumentBufferMember {
     unsigned index=0,offset=0,bytes=0;

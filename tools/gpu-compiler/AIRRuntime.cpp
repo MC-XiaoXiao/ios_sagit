@@ -115,6 +115,90 @@ class Lower {
     std::set<std::string> emittedHelpers;
     bool system=false,instance=false;
     std::vector<std::string> outputTargets;
+    const StageInputLayout *stageInput=nullptr;
+    std::map<unsigned,const StageInputAttribute *> stageAttributes;
+    std::string stageInputCode;
+    uint32_t stageStorageMask=0, ordinaryStorageMask=0;
+
+    void reserveStageInputs(Shader::BufferBindingMap &bufferSlots,const std::vector<LLVMValueRef> &arguments) {
+        bool indexed=false;
+        for(auto md:arguments) {
+            if(!AIRSpecialization::enabled(md) || !has(md,"air.stage_in"))continue;
+            if(stage || !stageInput)fail("compute stage-in requires a pipeline input layout");
+            const unsigned location=number(field(md,"air.location_index"));
+            const auto attribute=std::find_if(stageInput->attributes.begin(),stageInput->attributes.end(),
+                [&](const auto &candidate){return candidate.location==location;});
+            if(attribute==stageInput->attributes.end() || !stageAttributes.emplace(location,&*attribute).second)
+                fail("missing or duplicate compute stage-in attribute");
+            if(attribute->components<1 || attribute->components>4 || (attribute->stride&3) || (attribute->offset&3) ||
+                attribute->stride>GPU::MaxBufferBytes || attribute->offset>GPU::MaxBufferBytes-4*attribute->components ||
+                (attribute->step!=StageInputStep::Constant &&
+                    (!attribute->stride || attribute->stride<4*attribute->components)))
+                fail("invalid compute stage-in attribute span");
+            if(bufferSlots.add(attribute->buffer)>=Shader::MaxBindings)
+                fail("compute stage-in buffers exceed the A540 binding profile");
+            indexed|=attribute->step==StageInputStep::IndexedX || attribute->step==StageInputStep::IndexedY;
+        }
+        if(stageAttributes.empty()) {
+            if(stageInput)fail("input layout requires active compute stage-in attributes");
+            return;
+        }
+        if(indexed && ((stageInput->indexBytes!=2 && stageInput->indexBytes!=4) ||
+            bufferSlots.add(stageInput->indexBuffer)>=Shader::MaxBindings))
+            fail("invalid compute stage-in index buffer");
+        for(unsigned binding=QGPU_METAL_BUFFER_BINDING_COUNT;binding--;) {
+            if(bufferSlots.physical(binding)!=Shader::MaxBindings)continue;
+            if(bufferSlots.add(binding)>=Shader::MaxBindings)break;
+            e.stageRegionBinding=binding;
+            return;
+        }
+        fail("compute stage-in requires a free region buffer binding");
+    }
+
+    std::string stageAttribute(LLVMTypeRef type,unsigned location,const Shader::BufferBindingMap &slots) {
+        const auto &attribute=*stageAttributes.at(location);
+        const unsigned components=attribute.components;
+        const bool fp=attribute.type==StageInputType::Float;
+        const bool sign=attribute.type==StageInputType::Int;
+        if(lanes(type)!=components || (fp?LLVMGetTypeKind(scalar(type))!=LLVMFloatTypeKind:!integer(scalar(type),32)))
+            fail("compute stage-in format disagrees with AIR argument type");
+        const unsigned buffer=slots.physical(attribute.buffer),region=slots.physical(e.stageRegionBinding);
+        stageStorageMask|=(1u<<buffer)|(1u<<region);
+        const std::string function="_q_stage_attribute"+std::to_string(location);
+        const std::string resultType=fp?airFloatType(false,components):components==1?(sign?"int":"uint"):
+            std::string(sign?"ivec":"uvec")+std::to_string(components);
+        const auto read=[&](unsigned slot,unsigned byte,unsigned words) {
+            return bufferLoad(slot,addressConstant(byte),words);
+        };
+        std::string code=resultType+" "+function+"(){\n"
+            "uvec3 localId=_q_global_id();\n"
+            "uvec3 origin="+read(region,0,3)+";\n"
+            "uvec3 size="+read(region,12,3)+";\n"
+            "if(any(greaterThanEqual(localId,size)) || any(greaterThan(localId,uvec3(0xffffffffu)-origin)))return "+resultType+"(0);\n";
+        std::string index="0u";
+        if(attribute.step!=StageInputStep::Constant) {
+            const bool x=attribute.step==StageInputStep::X || attribute.step==StageInputStep::IndexedX;
+            const std::string axis=x?".x":".y";
+            code+="uint coordinate=localId"+axis+"+origin"+axis+";\n";
+            index="coordinate";
+            if(attribute.step==StageInputStep::IndexedX || attribute.step==StageInputStep::IndexedY) {
+                const unsigned indices=slots.physical(stageInput->indexBuffer);
+                stageStorageMask|=1u<<indices;
+                const auto address="_q_addr_mul(uvec2(coordinate,0u),"+
+                    std::to_string(stageInput->indexBytes)+"u)";
+                const auto raw=stageInput->indexBytes==2?
+                    narrowBufferLoad("_qbuffer"+std::to_string(indices)+".data",address,16,1):
+                    bufferLoad(indices,address,1);
+                code+="uint index="+raw+";\n";index="index";
+            }
+        }
+        const auto address="_q_addr_add(_q_addr_mul(uvec2("+index+",0u),"+std::to_string(attribute.stride)+"u),"+
+            addressConstant(attribute.offset)+")";
+        const auto readValue=bufferLoad(buffer,address,components);
+        code+="return "+std::string(fp?"uintBitsToFloat(":resultType+"(")+readValue+");\n}\n";
+        stageInputCode+=code;
+        return function+"()";
+    }
     std::string varying(LLVMValueRef metadata,LLVMTypeRef t,bool output) {
         auto kind=text(field(metadata,"air.arg_type_name"));unsigned width=lanes(t);
         if (!floating(t) || width>4 || !width || kind!=airFloatName(half(t),width)) fail("stage varying must be float16/float32 scalar/vector");
@@ -878,7 +962,8 @@ class Lower {
         body=prologue+globals+lowered;
     }
 public:
-    Lower(LLVMValueRef function,unsigned kind,LLVMTargetDataRef data):f(function),layout(data),stage(kind) { e.name=name(f);e.reflection.stage=stage; }
+    Lower(LLVMValueRef function,unsigned kind,LLVMTargetDataRef data,const StageInputLayout *inputs):
+        f(function),layout(data),stage(kind),stageInput(inputs) { e.name=name(f);e.reflection.stage=stage; }
     Entry run(LLVMValueRef metadata) {
         auto blockCount=LLVMCountBasicBlocks(f);
         if (!blockCount || blockCount>512 || e.name.empty() || e.name.size()>=96) fail("entry must be a named function with at most 512 basic blocks");
@@ -926,7 +1011,8 @@ public:
             if (stage==1 && !position) fail("missing position output");
         }
         const auto arguments=node(desc[2]);
-        const auto bufferSlots=airBufferBindings(f,arguments);
+        auto bufferSlots=airBufferBindings(f,arguments);
+        reserveStageInputs(bufferSlots,arguments);
         std::set<unsigned> seen,threadgroupSlots,attributeSlots;
         std::set<std::string> computeInputs;
         GraphicsTextureBindings textureSlots;
@@ -959,7 +1045,11 @@ public:
                 bindings[arg]={(unsigned)slot,stride,readonly,valueType};
                 if (space==3) bindings[arg].dynamicSlot=(unsigned)slot;else e.reflection.strides[slot]=stride;
                 v.kind=Value::Pointer;v.root=arg;v.text="uvec2(0u)";
-                if (space!=3) header+="layout(std430,binding="+std::to_string(slot)+") "+(readonly?"readonly ":"")+"buffer QBuffer"+std::to_string(slot)+" { uint data[]; } _qbuffer"+std::to_string(slot)+";\n";
+                if (space!=3) {
+                    ordinaryStorageMask|=1u<<slot;
+                    header+="layout(std430,binding="+std::to_string(slot)+") "+(readonly?"readonly ":"")+
+                        "buffer QBuffer"+std::to_string(slot)+" { uint data[]; } _qbuffer"+std::to_string(slot)+";\n";
+                }
             } else if (has(md,"air.texture")) {
                 auto slot=number(field(md,"air.location_index"));auto kind=has(md,"air.visible_function_table")?std::string("uint"):text(field(md,"air.arg_type_name"));
                 if(stage)slot=textureSlots.physical(unsigned(slot));
@@ -1013,6 +1103,9 @@ public:
                 v.text=id?"uint(gl_SampleID)":"uint(gl_SampleMaskIn[0])";
             } else if (stage==2 && has(md,"air.fragment_input")) {
                 v.text=varying(md,t,false);
+            } else if(has(md,"air.stage_in")) {
+                const unsigned attribute=number(field(md,"air.location_index"));
+                v.text=stageAttribute(t,attribute,bufferSlots);
             } else if (stage==0 && !computeInputSemantic([&](const char *s) { return has(md,std::string("air.")+s); }).empty()) {
                 const auto input=computeInputSemantic([&](const char *s) { return has(md,std::string("air.")+s); });
                 const auto value=computeSystemValue(input);if(input.find("simdgroup")!=std::string::npos)usesSIMD=true;
@@ -1035,7 +1128,15 @@ public:
             values[arg]=v;
         }
         if (seen.size()!=LLVMCountParams(f)) fail("incomplete AIR interface");
-        header=bufferHeader()+(usesHalf?halfBufferHeader():std::string())+header;
+        for(unsigned slot=0;slot<Shader::MaxBindings;++slot)if(stageStorageMask&(1u<<slot)) {
+            e.reflection.bufferMask|=1u<<slot;
+            if(!(ordinaryStorageMask&(1u<<slot))) {
+                e.reflection.strides[slot]=4;
+                const auto n=std::to_string(slot);
+                header+="layout(std430,binding="+n+") readonly buffer QBuffer"+n+" { uint data[]; } _qbuffer"+n+";\n";
+            }
+        }
+        header=bufferHeader()+(usesHalf?halfBufferHeader():std::string())+header+stageInputCode;
         if (!stage) header=computeHeader()+header;
         if(stage!=2)body="uint _qindex = "+std::string(stage==0?"_q_global_id().x":"uint(gl_VertexID)")+";\n";
         if (instance) body+="uint _qinstance = uint(gl_InstanceID);\n";
@@ -1165,7 +1266,27 @@ bool inspectAIRConstants(const void *bytes,size_t length,const std::string &sele
         if(stage==UINT32_MAX)fail("selected entry is absent");return true;
     }catch(const std::exception &e){error=e.what();out.clear();return false;}
 }
-bool lowerAIR(const void *bytes,size_t length,std::vector<Entry> &out,std::string &error,const std::string &selected,const std::vector<FunctionConstantValue> &constants) {
+bool inspectAIRStageInput(const void *bytes,size_t length,const std::string &nameOfEntry,bool &present,std::string &error) {
+    present=false;
+    try {
+        Module m;initializeModule(bytes,length,m);
+        const unsigned count=LLVMGetNamedMetadataNumOperands(m.module,"air.kernel");
+        if(count>64)fail("AIR entry limit exceeded");
+        std::vector<LLVMValueRef> entries(count);
+        LLVMGetNamedMetadataOperands(m.module,"air.kernel",entries.data());
+        for(auto entry:entries) {
+            const auto md=node(entry);
+            if(md.size()!=3 || !LLVMIsAFunction(md[0]))fail("invalid AIR stage entry");
+            if(name(md[0])!=nameOfEntry)continue;
+            for(auto arg:node(md[2]))present|=has(arg,"air.stage_in");
+            break;
+        }
+        return true;
+    } catch(const std::exception &exception) { error=exception.what();return false; }
+}
+
+static bool lowerAIRWithInputs(const void *bytes,size_t length,std::vector<Entry> &out,std::string &error,
+    const std::string &selected,const std::vector<FunctionConstantValue> &constants,const StageInputLayout *layout) {
     out.clear();
     try {
         Module m;initializeModule(bytes,length,m);
@@ -1182,11 +1303,21 @@ bool lowerAIR(const void *bytes,size_t length,std::vector<Entry> &out,std::strin
                 auto n=name(md[0]);if (!names.insert(n).second) fail("duplicate AIR stage entry");
                 if(!selected.empty() && n!=selected)continue;
                 if(out.size()==64)fail("AIR entry limit exceeded");
-                try { out.push_back(Lower(md[0],stage,m.layout).run(entry)); }
+                try { out.push_back(Lower(md[0],stage,m.layout,layout).run(entry)); }
                 catch (const std::exception &e) { throw std::runtime_error(n+": "+e.what()); }
             }
         }
         if (out.empty()) fail(selected.empty()?"no supported AIR stage entries":"selected AIR stage entry is absent");return true;
     } catch (const std::exception &e) { error=e.what();out.clear();return false; }
+}
+
+bool lowerAIR(const void *bytes,size_t length,std::vector<Entry> &out,std::string &error,
+    const std::string &selected,const std::vector<FunctionConstantValue> &constants) {
+    return lowerAIRWithInputs(bytes,length,out,error,selected,constants,nullptr);
+}
+
+bool lowerAIRStageInput(const void *bytes,size_t length,std::vector<Entry> &out,std::string &error,
+    const std::string &entry,const std::vector<FunctionConstantValue> &constants,const StageInputLayout &layout) {
+    return lowerAIRWithInputs(bytes,length,out,error,entry,constants,&layout);
 }
 } }

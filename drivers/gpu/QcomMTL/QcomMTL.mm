@@ -204,6 +204,39 @@ bool arrayTextureType(MTLTextureType type) {return type==MTLTextureType2DArray |
 bool multisampleTextureType(MTLTextureType type) {return type==MTLTextureType2DMultisample || type==MTLTextureType2DMultisampleArray;}
 bool colorTextureType(MTLTextureType type) {return type==MTLTextureType3D || type==MTLTextureType2D || multisampleTextureType(type) || arrayTextureType(type) || type==MTLTextureTypeCube;}
 NSUInteger textureSliceCount(id<MTLTexture> texture) {return texture.arrayLength*(cubeTextureType(texture.textureType)?6:1);}
+bool computeStageLayout(MTLStageInputOutputDescriptor *descriptor,GPU::Compiler::StageInputLayout &output) {
+    using namespace GPU::Compiler;
+    if(!descriptor)return false;
+    for(unsigned index=0;index<QGPU_METAL_BUFFER_BINDING_COUNT;++index) {
+        auto attribute=descriptor.attributes[index];
+        const auto format=attribute.format;
+        if(format==MTLAttributeFormatInvalid)continue;
+        if(attribute.bufferIndex>=QGPU_METAL_BUFFER_BINDING_COUNT || attribute.offset>GPU::MaxBufferBytes ||
+            format<MTLAttributeFormatFloat || format>MTLAttributeFormatUInt4)return false;
+        auto layout=descriptor.layouts[attribute.bufferIndex];
+        if(layout.stride>GPU::MaxBufferBytes || (layout.stepFunction!=MTLStepFunctionConstant && layout.stepRate!=1))return false;
+        StageInputStep step;
+        switch(layout.stepFunction) {
+            case MTLStepFunctionConstant:step=StageInputStep::Constant;break;
+            case MTLStepFunctionThreadPositionInGridX:step=StageInputStep::X;break;
+            case MTLStepFunctionThreadPositionInGridY:step=StageInputStep::Y;break;
+            case MTLStepFunctionThreadPositionInGridXIndexed:step=StageInputStep::IndexedX;break;
+            case MTLStepFunctionThreadPositionInGridYIndexed:step=StageInputStep::IndexedY;break;
+            default:return false;
+        }
+        const unsigned packed=unsigned(format-MTLAttributeFormatFloat);
+        const auto type=packed<4?StageInputType::Float:packed<8?StageInputType::Int:StageInputType::Uint;
+        output.attributes.push_back({index,unsigned(attribute.bufferIndex),unsigned(attribute.offset),
+            unsigned(layout.stride),packed%4+1,type,step});
+        if(step==StageInputStep::IndexedX || step==StageInputStep::IndexedY) {
+            if(descriptor.indexBufferIndex>=QGPU_METAL_BUFFER_BINDING_COUNT ||
+               descriptor.indexType!=MTLIndexTypeUInt32)return false;
+            output.indexBuffer=unsigned(descriptor.indexBufferIndex);
+            output.indexBytes=4;
+        }
+    }
+    return !output.attributes.empty();
+}
 bool colorTilingEligible(MTLTextureDescriptor *d) {
     const auto format=d?nativeColorFormat(d.pixelFormat):0;
     return d && d.storageMode==MTLStorageModePrivate && d.sampleCount==1 && d.textureType!=MTLTextureType3D &&
@@ -882,6 +915,7 @@ struct QcomMTLArgumentDispatch {
 @public QcomMTLDevice *_owner; const GPU::Shader::Program *_program; id _dynamicProgram; NSUInteger _maxThreads;
     NSString *_declaredName;NSDictionary *_constantInfo;unsigned _reflectedStage;
     NSData *_air;std::vector<GPU::Compiler::FunctionConstantValue> _airConstants;
+    BOOL _usesStageInput;
     NSArray<QcomMTLFunction *> *_linkedTargets;
     MTLFunctionOptions _options;
     NSData *_binaryKey;
@@ -950,6 +984,7 @@ static bool visibleTableMatches(QcomMTLBuffer *,QcomMTLFunction *);
 
 @interface QcomMTLComputePipeline : QcomMTLObject <MTLComputePipelineState> {
 @public QcomMTLFunction *_function; NSUInteger _maxThreads; BOOL _threadgroupMultiple;
+    unsigned _stageRegionBinding;
     uint64_t _traceIdentity;
     BOOL _supportsICB;
 }
@@ -1006,6 +1041,10 @@ static bool visibleTableMatches(QcomMTLBuffer *,QcomMTLFunction *);
     QcomMTLEncoderScope *_scope;
     MetalLifetime::Reference<QcomMTLBuffer *> _buffers[QGPU_METAL_BUFFER_BINDING_COUNT]; NSUInteger _offsets[QGPU_METAL_BUFFER_BINDING_COUNT];
     uint32_t _threadgroupLengths[GPU::Shader::MaxBindings];
+    MTLStageInRegionIndirectArguments _stageRegion;
+    MetalLifetime::Reference<QcomMTLBuffer *> _stageRegionBuffer;
+    NSUInteger _stageRegionOffset;
+    BOOL _stageRegionIndirect;
     MetalLifetime::Reference<QcomMTLTexture *> _textures[QGPU_COMPUTE_IMAGE_COUNT];
     MetalLifetime::Reference<QcomMTLSampler *> _samplers[QGPU_COMPUTE_IMAGE_COUNT];
     GPU::Shader::Sampler _samplerStates[QGPU_COMPUTE_IMAGE_COUNT];
@@ -2073,6 +2112,7 @@ QcomMTLLibrary *compileLibrary(QcomMTLDevice *device, NSData *data, BOOL msl, NS
     (void)textureType;(void)format;(void)samples;
     return MTLSizeMake(0,0,0);
 }
+- (BOOL)supportsIndirectStageInRegion { return _jit; }
 - (NSUInteger)sparseTileSizeInBytes { return 0; }
 #define QCOM_FALSE_QUERY(name) - (BOOL)name { return NO; }
 QCOM_FALSE_QUERY(isLowPower)
@@ -2482,14 +2522,41 @@ QCOM_FALSE_QUERY(supportsPrimitiveMotionBlur)
     }
     descriptor=[descriptor copy];id<MTLFunction> function=descriptor.computeFunction;
     QcomMTLFunction *native=[function isKindOfClass:[QcomMTLFunction class]]?(QcomMTLFunction *)function:nil;
-    native=linkedAIRFunction(self,native,descriptor.linkedFunctions,error);
+    unsigned regionBinding=UINT32_MAX;
+    auto stageInput=descriptor.stageInputDescriptor;
+    const bool stageLayout=stageInput && ![stageInput isEqual:[MTLStageInputOutputDescriptor stageInputOutputDescriptor]];
+    if(native && native->_usesStageInput && native->_owner==self) {
+        if(!native->_air.length) {*error=shaderFailure(@"Stage-in function constants must be specialized");return nil;}
+        GPU::Compiler::StageInputLayout layout;
+        if(!stageLayout || !computeStageLayout(stageInput,layout) || descriptor.supportIndirectCommandBuffers ||
+            !emptyLinkedFunctions(descriptor.linkedFunctions) || !_jit) {
+            *error=shaderFailure(@"Unsupported or missing A540 compute stage-in layout",MTLLibraryErrorUnsupported);
+            return nil;
+        }
+        std::vector<GPU::Compiler::Entry> entries;
+        std::vector<QGPUProgramImage> images;
+        std::string diagnostic;
+        [_compilerLock lock];
+        const bool compiled=GPU::Compiler::lowerAIRStageInput(native->_air.bytes,native->_air.length,entries,diagnostic,
+            native.name.UTF8String,native->_airConstants,layout) && GPU::Compiler::compile(entries,GPUPrograms::Registry,images,diagnostic);
+        [_compilerLock unlock];
+        if(!compiled || entries.size()!=1 || images.size()!=1) {
+            *error=shaderFailure([NSString stringWithUTF8String:diagnostic.c_str()] ?: @"A540 compute stage-in compilation failed");
+            return nil;
+        }
+        auto owner=[[QcomMTLProgram alloc] initWithDevice:self image:images[0] error:error];
+        if(!owner)return nil;
+        const auto identity=archiveHash(entries[0].glsl.data(),entries[0].glsl.size());
+        auto key=functionBinaryKey(keyData(identity),native.name,native->_maxThreads);
+        auto specialized=[[QcomMTLFunction alloc] initWithDevice:self program:&owner->program binaryKey:key];
+        if(!specialized)return nil;
+        specialized->_dynamicProgram=owner;specialized->_maxThreads=MIN(native->_maxThreads,specialized->_maxThreads);
+        native=specialized;regionBinding=entries[0].stageRegionBinding;
+    } else native=linkedAIRFunction(self,native,descriptor.linkedFunctions,error);
     if(!native || !native->_program || native->_owner!=self || native->_program->stage!=GPU::Shader::Compute || (native->_program->flags&QGPU_TILE_SHADER)) {
         if(error)*error=shaderFailure(@"Expected a registered A540 kernel function from this device");return nil;
     }
-    // The native getter lazily constructs an empty descriptor. Compare its
-    // actual state using Apple's implementation, not its object presence.
-    auto stageInput=descriptor.stageInputDescriptor;
-    if((stageInput && ![stageInput isEqual:[MTLStageInputOutputDescriptor stageInputOutputDescriptor]]) ||
+    if((stageLayout && regionBinding==UINT32_MAX) ||
         descriptor.preloadedLibraries.count || descriptor.maxCallStackDepth>64 ||
         descriptor.shaderValidation==MTLShaderValidationEnabled || descriptor.maxTotalThreadsPerThreadgroup>GPU::Shader::MaxComputeThreads) {
         if(error)*error=shaderFailure(@"Unsupported A540 compute pipeline descriptor features",MTLLibraryErrorUnsupported);return nil;
@@ -2503,6 +2570,7 @@ QCOM_FALSE_QUERY(supportsPrimitiveMotionBlur)
     if(!pipeline) {if(error)*error=shaderFailure(@"Could not allocate a compute pipeline",MTLLibraryErrorInternal);return nil;}
     pipeline->_maxThreads=MIN(limit,native->_maxThreads);pipeline->_threadgroupMultiple=descriptor.threadGroupSizeIsMultipleOfThreadExecutionWidth;
     pipeline->_supportsICB=descriptor.supportIndirectCommandBuffers;
+    pipeline->_stageRegionBinding=regionBinding;
     pipeline.label=descriptor.label;
     if(!pipelineArchiveLookup(descriptor.binaryArchives,self,pipeline,options,error))return nil;return pipeline;
 }
@@ -4307,8 +4375,17 @@ static MTLArgument *reflectArgumentBuffer(const GPU::Compiler::ArgumentBufferLay
         }
         unsigned expectedLinkage=selected->type==4?3:selected->type==0?1:selected->type==1?2:0;
         if(linkageStage!=expectedLinkage) {[_entryLock unlock];if(error)*error=shaderFailure(@"MTLB TYPE disagrees with AIR linkage stage");return nil;}
-        if(!linkage)_linkageCache[name]=@{@"stage":@(linkageStage),@"tables":@(hasTables),@"argumentBuffers":@(hasArgumentBuffers)};
-        if(linkageStage==3 || hasTables) {
+        bool stageInput=[linkage[@"stageInput"] boolValue];
+        if(!linkage) {
+            if(!linkageStage && !hasTables && !hasArgumentBuffers && (!system || !system->variantCount)) {
+                std::string diagnostic;
+                if(!GPU::Compiler::inspectAIRStageInput(airBytes,selected->size,selected->name,stageInput,diagnostic)) {
+                    [_entryLock unlock];*error=shaderFailure([NSString stringWithUTF8String:diagnostic.c_str()]);return nil;
+                }
+            }
+            _linkageCache[name]=@{@"stage":@(linkageStage),@"tables":@(hasTables),@"argumentBuffers":@(hasArgumentBuffers),@"stageInput":@(stageInput)};
+        }
+        if(linkageStage==3 || hasTables || stageInput) {
             NSData *sourceAIR=[NSData dataWithBytes:airBytes length:selected->size];
             std::vector<GPU::Compiler::FunctionConstant> declarations;unsigned stage;std::string diagnostic;
             if(!GPU::Compiler::inspectAIRConstants(sourceAIR.bytes,sourceAIR.length,selected->name,declarations,stage,diagnostic)) {
@@ -4329,7 +4406,12 @@ static MTLArgument *reflectArgumentBuffer(const GPU::Compiler::ArgumentBufferLay
                 }
             }
             auto function=[[QcomMTLFunction alloc] initWithDevice:_owner name:name stage:stage constants:info];
-            function->_air=sourceAIR;function->_airConstants=effective;function->_maxThreads=MIN(function->_maxThreads,_maxThreads);
+            if(stageInput && fail) {
+                [_entryLock unlock];*error=archiveFailure(@"Stage-in specialization requires a compute pipeline descriptor");return nil;
+            }
+            if(!stageInput || specialized || declarations.empty())function->_air=sourceAIR;
+            function->_usesStageInput=stageInput;function->_airConstants=effective;
+            function->_maxThreads=MIN(function->_maxThreads,_maxThreads);
             function->_binaryKey=functionBinaryKey(_binaryIdentity,constantCacheKey(name,effective),_maxThreads);
             [_entryLock unlock];return function;
         }
@@ -4627,7 +4709,7 @@ static bool visibleTableMatches(QcomMTLBuffer *buffer,QcomMTLFunction *function)
 @implementation QcomMTLComputePipeline
 + (Protocol *)metalProtocol { return @protocol(MTLComputePipelineState); }
 - (instancetype)initWithFunction:(QcomMTLFunction *)function {
-    if ((self = [super init])) {_function=function;_maxThreads=function->_maxThreads;} return self;
+    if ((self = [super init])) {_function=function;_maxThreads=function->_maxThreads;_stageRegionBinding=UINT32_MAX;} return self;
 }
 - (id<MTLDevice>)device { return _function.device; }
 - (NSUInteger)maxTotalThreadsPerThreadgroup { return _maxThreads; }
@@ -6677,6 +6759,29 @@ bool snapshotICB(NSArray *resources,NSRange range,const uint32_t *indirect,std::
 @end
 
 @implementation QcomMTLComputeEncoder
+- (void)setStageInRegion:(MTLRegion)region {
+    checkEncoder(_ended);
+    const NSUInteger origin[]={region.origin.x,region.origin.y,region.origin.z};
+    const NSUInteger size[]={region.size.width,region.size.height,region.size.depth};
+    for(unsigned axis=0;axis<3;++axis)if(origin[axis]>UINT32_MAX || size[axis]>UINT32_MAX ||
+        (size[axis] && size[axis]-1>UINT32_MAX-origin[axis])) {
+        [_buffer fail:failure(@"Invalid direct compute stage-in region",MTLCommandBufferErrorInvalidResource)];return;
+    }
+    for(unsigned axis=0;axis<3;++axis) {
+        _stageRegion.stageInOrigin[axis]=uint32_t(origin[axis]);_stageRegion.stageInSize[axis]=uint32_t(size[axis]);
+    }
+    _stageRegionIndirect=NO;_stageRegionBuffer.set(nil,false);
+}
+- (void)setStageInRegionWithIndirectBuffer:(id<MTLBuffer>)buffer indirectBufferOffset:(NSUInteger)offset {
+    checkEncoder(_ended);
+    auto *nativeBuffer=[buffer isKindOfClass:[QcomMTLBuffer class]]?(QcomMTLBuffer *)buffer:nil;
+    if(!nativeBuffer || nativeBuffer.device!=self.device || ((nativeBuffer->_nativeOffset+offset)&3) ||
+       !validRange(nativeBuffer.length,offset,sizeof(_stageRegion))) {
+        [_buffer fail:failure(@"Invalid indirect compute stage-in region",MTLCommandBufferErrorInvalidResource)];return;
+    }
+    _stageRegionIndirect=YES;_stageRegionOffset=offset;
+    _stageRegionBuffer.set(nativeBuffer,_buffer.retainedReferences);
+}
 - (void)setImageblockWidth:(NSUInteger)width height:(NSUInteger)height {
     (void)width;(void)height;
     checkEncoder(_ended);
@@ -6685,6 +6790,7 @@ bool snapshotICB(NSArray *resources,NSRange range,const uint32_t *indirect,std::
 }
 - (void)clearBindings {
     _pipeline.set(nil,false);
+    _stageRegionBuffer.set(nil,false);
     for(auto &reference:_buffers)reference.set(nil,false);
     for(auto &reference:_textures)reference.set(nil,false);
     for(auto &reference:_tileTargets)reference.set(nil,false);
@@ -6693,6 +6799,7 @@ bool snapshotICB(NSArray *resources,NSRange range,const uint32_t *indirect,std::
 - (NSArray *)copyLiveBindings {
     if(_buffer.retainedReferences)return @[];
     NSMutableArray *live=[NSMutableArray new];if(!captureReference(_pipeline,live))return nil;
+    if(!captureReference(_stageRegionBuffer,live))return nil;
     for(const auto &reference:_buffers)if(!captureReference(reference,live))return nil;
     for(const auto &reference:_textures)if(!captureReference(reference,live))return nil;
     for(const auto &reference:_tileTargets)if(!captureReference(reference,live))return nil;
@@ -6701,7 +6808,11 @@ bool snapshotICB(NSArray *resources,NSRange range,const uint32_t *indirect,std::
 }
 + (Protocol *)metalProtocol { return @protocol(MTLComputeCommandEncoder); }
 - (instancetype)initWithBuffer:(QcomMTLCommandBuffer *)buffer {
-    if ((self = [super init])) {_buffer = buffer;_scope=[[QcomMTLEncoderScope alloc] initWithBuffer:buffer];} return self;
+    if ((self = [super init])) {
+        _buffer = buffer;_scope=[[QcomMTLEncoderScope alloc] initWithBuffer:buffer];
+        for(auto &size:_stageRegion.stageInSize)size=UINT32_MAX;
+    }
+    return self;
 }
 - (id<MTLDevice>)device { return _buffer.device; }
 - (MTLDispatchType)dispatchType { return MTLDispatchTypeSerial; }
@@ -7025,6 +7136,15 @@ bool snapshotICB(NSArray *resources,NSRange range,const uint32_t *indirect,std::
         if(argumentBufferMask&(1u<<logical)) {
             argumentDispatch->slots.push_back({unsigned(i),logical,required});
             continue;
+        }
+        if(logical==_pipeline.get()->_stageRegionBinding) {
+            auto region=_stageRegionIndirect?_stageRegionBuffer.get():[_buffer newInlineSnapshot:&_stageRegion length:sizeof(_stageRegion)];
+            const NSUInteger offset=_stageRegionIndirect?_stageRegionOffset:0;
+            if(!region || !validRange(region.length,offset,sizeof(_stageRegion))) {
+                [_buffer fail:failure(@"Compute stage-in region is unavailable",MTLCommandBufferErrorInvalidResource)];return;
+            }
+            dispatch.buffers[i]={region->_resource.id,uint32_t(region->_nativeOffset+offset),uint32_t(sizeof(_stageRegion)),0};
+            [retained addObject:region];continue;
         }
         QcomMTLBuffer *buffer=_buffers[logical].get();NSUInteger offset=_offsets[logical];
         if (!buffer || !validRange(buffer.length,offset,required)) {
