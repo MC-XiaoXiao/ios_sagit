@@ -784,6 +784,14 @@ def generate_gpu_registers(mesa, generated):
     (generated / 'A5xxRegs.h').write_text('\n'.join(output)+'\n')
 
 
+def set_metal_bundle_modes(bundle: Path):
+    # HFS and APFS preserve the staging modes. backboardd loads this bundle
+    # as mobile, even when the build was run with a private host umask.
+    bundle.chmod(0o755)
+    for path in bundle.iterdir():
+        path.chmod(0o755 if path.is_dir() or path.name in ('QcomMTLDriver', 'QcomGPUCompiler.dylib') else 0o644)
+
+
 def build_gpu_metal():
     from project.build import clients as _component_clients, native as _component_native
     source = build_state.ROOT / 'drivers/gpu/QcomMTL'
@@ -842,6 +850,7 @@ def build_gpu_metal():
     for name in json.loads((generated / 'shaders.json').read_text()).get('air_libraries',[]):
         shutil.copyfile(generated / name,bundle / name)
     shutil.copyfile(build_state.BUILD / 'obj/gpu-compiler/NOTICE.Mesa.txt', bundle / 'NOTICE.Mesa.txt')
+    set_metal_bundle_modes(bundle)
     build_metal_client()
     # A filesystem overlay is a reviewable build product, never an installer.
     # Metal.framework derives this exact bundle path from MetalPluginName.
