@@ -741,7 +741,7 @@ public:
     GPU::Shader::TextureLayout _layout;
     MTLPixelFormat _format;
     MTLTextureUsage _usage;
-    BOOL _framebufferOnly,_isDrawable,_bufferBacked,_memoryless;
+    BOOL _framebufferOnly,_isDrawable,_bufferBacked,_memoryless,_shareable;
     QcomMTLDevice *_memorylessDevice;
     NSLock *_passBackingLock;
     NSMapTable<QcomMTLCommandQueue *,QcomMTLTexture *> *_passBackings;
@@ -2026,6 +2026,17 @@ QCOM_FALSE_QUERY(supportsPrimitiveMotionBlur)
             (unsigned long)descriptor.sampleCount,(unsigned long)descriptor.usage,(unsigned long)descriptor.storageMode],MTLCommandBufferErrorInvalidResource)];
     return texture;
 }
+- (id<MTLTexture>)newTextureWithBytesNoCopy:(void *)bytes length:(NSUInteger)length
+    descriptor:(MTLTextureDescriptor *)descriptor deallocator:(void (^)(void *, NSUInteger))deallocator {
+    if(descriptor.storageMode!=MTLStorageModeShared)return nil;
+    auto texture=[[QcomMTLTexture alloc] initLayoutWithDescriptor:descriptor];
+    if(!texture || texture->_framebufferOnly || length<texture->_storageBytes)return nil;
+    // Validate the complete texture layout before importing so rejected
+    // descriptors leave the caller's memory and deallocator untouched.
+    texture->_backing=(QcomMTLBuffer *)[self newBufferWithBytesNoCopy:bytes length:length
+        options:descriptor.resourceOptions deallocator:deallocator];
+    return texture->_backing?texture:nil;
+}
 - (id<QcomNativeTextureLayout>)newTextureLayoutWithDescriptor:(MTLTextureDescriptor *)descriptor
     isHeapOrBufferBacked:(BOOL)heapOrBufferBacked {
     auto layout=[[QcomMTLTextureLayout alloc] initWithDevice:self descriptor:descriptor
@@ -2048,6 +2059,44 @@ QCOM_FALSE_QUERY(supportsPrimitiveMotionBlur)
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor iosurface:(IOSurfaceRef)surface
     plane:(NSUInteger)plane slice:(NSUInteger)slice {
     return slice ? nil : [self newTextureWithDescriptor:descriptor iosurface:surface plane:plane];
+}
+- (id<MTLBuffer>)newBufferWithIOSurface:(IOSurfaceRef)surface {
+    return [[QcomMTLBuffer alloc] initWithDevice:self surface:surface plane:0 options:MTLResourceStorageModeShared];
+}
+- (NSMutableDictionary *)copyIOSurfaceSharedTextureProperties:(MTLTextureDescriptor *)d {
+    // The superclass adds Metal's descriptor metadata and registry ID. Give
+    // it a single-plane linear IOSurface layout that our importer can reopen.
+    if(!textureDescriptor(d) || d.textureType!=MTLTextureType2D || d.mipmapLevelCount!=1 ||
+        (d.storageMode!=MTLStorageModeShared && d.storageMode!=MTLStorageModePrivate) ||
+        d.cpuCacheMode!=MTLCPUCacheModeDefaultCache || d.hazardTrackingMode>MTLHazardTrackingModeTracked ||
+        ([d respondsToSelector:@selector(isDrawable)] && d.isDrawable) ||
+        ([d respondsToSelector:@selector(framebufferOnly)] && d.framebufferOnly))return nil;
+    uint32_t pixelFormat;
+    switch(d.pixelFormat) {
+    case MTLPixelFormatR8Unorm: pixelFormat=GPU::Surface::R8;break;
+    case MTLPixelFormatRG8Unorm: pixelFormat=GPU::Surface::RG8;break;
+    case MTLPixelFormatBGRA8Unorm:
+    case MTLPixelFormatBGRA8Unorm_sRGB: pixelFormat=GPU::Surface::BGRA;break;
+    case MTLPixelFormatRGBA8Unorm:
+    case MTLPixelFormatRGBA8Unorm_sRGB:
+    case MTLPixelFormatR32Uint: pixelFormat=GPU::Surface::RGBA;break;
+    default: return nil;
+    }
+    const auto elementBytes=GPU::Surface::elementBytes(pixelFormat);
+    const NSUInteger rowBytes=(d.width*elementBytes+63)&~NSUInteger(63);
+    const NSUInteger size=rowBytes*d.height;
+    if(size>self.maxBufferLength)return nil;
+    return [@{(__bridge NSString *)kIOSurfaceWidth:@(d.width),(__bridge NSString *)kIOSurfaceHeight:@(d.height),
+        (__bridge NSString *)kIOSurfaceBytesPerElement:@(elementBytes),(__bridge NSString *)kIOSurfaceBytesPerRow:@(rowBytes),
+        (__bridge NSString *)kIOSurfaceAllocSize:@(size),(__bridge NSString *)kIOSurfacePixelFormat:@(pixelFormat)} mutableCopy];
+}
+- (id<MTLTexture>)newSharedTextureWithHandle:(MTLSharedTextureHandle *)handle {
+    if(![handle isKindOfClass:[MTLSharedTextureHandle class]] || handle.device.registryID!=self.registryID)return nil;
+    // Metal reads and validates its creation properties before calling our
+    // IOSurface factory. New shared textures also enter through this method.
+    QcomMTLTexture *texture=(QcomMTLTexture *)[super newSharedTextureWithHandle:handle];
+    if(texture)texture->_shareable=YES;
+    return texture;
 }
 - (id<MTLSamplerState>)newSamplerStateWithDescriptor:(MTLSamplerDescriptor *)descriptor {
     return [[QcomMTLSampler alloc] initWithDevice:self descriptor:descriptor];
@@ -2482,6 +2531,9 @@ static void reportUnsupportedMetalCall(id object,SEL selector) {
 - (id<MTLBuffer>)newBufferWithLength:(NSUInteger)length options:(MTLResourceOptions)options offset:(NSUInteger)offset {
     return [self bufferWithLength:length options:options offset:offset placement:YES];
 }
+- (id<MTLBuffer>)newBufferWithLength:(NSUInteger)length options:(MTLResourceOptions)options atOffset:(NSUInteger)offset {
+    return [self newBufferWithLength:length options:options offset:offset];
+}
 - (id<MTLTexture>)textureWithDescriptor:(MTLTextureDescriptor *)d offset:(NSUInteger)offset placement:(BOOL)placement {
     if(placement!=(_type==MTLHeapTypePlacement))return nil;MTLResourceOptions effective=0;
     if(!d || ![self options:d.resourceOptions effective:&effective])return nil;
@@ -2498,6 +2550,9 @@ static void reportUnsupportedMetalCall(id object,SEL selector) {
 }
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor offset:(NSUInteger)offset {
     return [self textureWithDescriptor:descriptor offset:offset placement:YES];
+}
+- (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor atOffset:(NSUInteger)offset {
+    return [self newTextureWithDescriptor:descriptor offset:offset];
 }
 @end
 
@@ -2697,6 +2752,7 @@ static void reportUnsupportedMetalCall(id object,SEL selector) {
 }
 - (id<MTLDevice>)device { return _owner; }
 - (NSUInteger)length { return _length; }
+- (IOSurfaceRef)iosurface { return _surface; }
 - (NSUInteger)allocatedSize { return _heapAllocation?NSUInteger(_heapAllocation->_range.bytes):_resource.bytes; }
 - (void *)contents {
     return self.storageMode == MTLStorageModeShared ? (void *)(uintptr_t)(_resource.cpuAddress+_nativeOffset) : nullptr;
@@ -3126,7 +3182,7 @@ static void reportUnsupportedMetalCall(id object,SEL selector) {
 - (id<MTLBuffer>)buffer { return _bufferBacked?_backing:nil; }
 - (NSUInteger)bufferOffset { return _bufferBacked?_offset-_backing->_nativeOffset:0; }
 - (NSUInteger)bufferBytesPerRow { return _bufferBacked?_pitch:0; }
-- (IOSurfaceRef)iosurface { return _backing->_surface; }
+- (IOSurfaceRef)iosurface { return _shareable?nullptr:_backing.iosurface; }
 - (NSUInteger)iosurfacePlane { return 0; }
 - (MTLTextureType)textureType { return _type; }
 - (MTLPixelFormat)pixelFormat { return _format; }
@@ -3137,7 +3193,10 @@ static void reportUnsupportedMetalCall(id object,SEL selector) {
 - (NSUInteger)sampleCount { return _samples; }
 - (NSUInteger)arrayLength { return _layers; }
 - (MTLTextureUsage)usage { return _usage; }
-- (BOOL)isShareable { return _backing->_surface!=nullptr; }
+- (BOOL)isShareable { return _shareable; }
+- (MTLSharedTextureHandle *)newSharedTextureHandle {
+    return _shareable?[[MTLSharedTextureHandle alloc] initWithIOSurface:_backing.iosurface label:self.label]:nil;
+}
 - (BOOL)isFramebufferOnly { return _framebufferOnly; }
 - (BOOL)isDrawable { return _isDrawable; }
 - (NSUInteger)firstMipmapInTail { return _levels; }

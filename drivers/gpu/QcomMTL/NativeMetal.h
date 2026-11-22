@@ -72,6 +72,12 @@ typedef struct { uint64_t words[2]; } QcomNativeTextureLayoutWatermark;
     isHeapOrBufferBacked:(BOOL)heapOrBufferBacked;
 @end
 
+// Metal.framework serializes the standard shared-texture descriptor into
+// the IOSurface and recreates it through the IOSurface texture factory.
+@interface MTLSharedTextureHandle (QcomNativeShare)
+- (instancetype)initWithIOSurface:(IOSurfaceRef)surface label:(NSString *)label;
+@end
+
 // CAMetalLayer in22H374 sets these existing descriptor properties before
 // newTextureWithDescriptor:iosurface:plane:. Only zero rotation is supported.
 // This category declares selectors; it does not replace their implementation.
