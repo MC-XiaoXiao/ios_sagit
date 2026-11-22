@@ -95,7 +95,6 @@ AIRArgumentBufferPlan airArgumentBufferPlan(LLVMValueRef function,LLVMTargetData
     std::vector<LLVMValueRef> arguments;
     for(auto metadata:declarations) {
         if(!has(metadata,"air.indirect_buffer") || !AIRSpecialization::enabled(metadata))continue;
-        if(stage!=Shader::Compute)fail("argument buffers require a compute entry");
         const auto position=number(node(metadata).at(0));
         const auto binding=number(field(metadata,"air.location_index"));
         const auto length=number(field(metadata,"air.arg_type_size"));
@@ -143,7 +142,7 @@ AIRArgumentBufferPlan airArgumentBufferPlan(LLVMValueRef function,LLVMTargetData
                 if(has(description,"air.texture")) {
                     AIRTextureBinding texture;
                     if(!airTextureMetadata(text(field(description,"air.arg_type_name")),texture) ||
-                        (texture.access!=1 && texture.access!=4))
+                        (texture.access!=1 && texture.access!=4) || (stage!=Shader::Compute && texture.unsignedInteger))
                         fail("argument-buffer texture must be read-only");
                     member.kind=ArgumentResource::Texture;
                     member.textureShape=texture.shape;member.textureAccess=texture.access;
@@ -162,6 +161,7 @@ AIRArgumentBufferPlan airArgumentBufferPlan(LLVMValueRef function,LLVMTargetData
                         (resourceAlignment&(resourceAlignment-1)))fail("argument-buffer buffer layout");
                     member.kind=ArgumentResource::Buffer;member.readOnly=has(description,"air.read");
                     member.bufferAccess=member.readOnly?0u:has(description,"air.read_write")?1u:2u;
+                    if(stage==Shader::Vertex && !member.readOnly)fail("vertex argument buffers require read-only storage");
                     if(has(description,"air.struct_type_info"))member.metalDataType=1; // MTLDataTypeStruct
                     member.stride=unsigned(stride);member.bufferAlignment=unsigned(resourceAlignment);
                 }

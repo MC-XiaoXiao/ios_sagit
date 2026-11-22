@@ -1233,7 +1233,7 @@ bool inspectAIRArgumentBuffers(const void *bytes,size_t size,const std::string &
             out=airArgumentBufferPlan(desc[0],m.layout,declarations,stage,slots).layouts;
             return true;
         }
-        fail("argument-buffer compute entry absent");
+        fail("argument-buffer shader entry absent");
     } catch(const std::exception &e) {error=e.what();return false;}
 }
 bool inspectAIREntries(const void *bytes,size_t length,std::vector<std::string> &out,std::string &error) {

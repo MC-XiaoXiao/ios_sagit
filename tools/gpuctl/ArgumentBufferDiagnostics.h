@@ -271,4 +271,140 @@ declare {<4 x float>, i8} @air.sample_texture_2d.v4f32(ptr addrspace(1), ptr add
     puts("ARGUMENT_TEXTURE readback=pass precommit_rebind=pass sampler_flag=pass missing_texture=reject");
     return true;
 }
+static bool runRenderTest(id<MTLDevice> device) {
+    NSError *error=nil;
+    static const char rawAIR[]=R"AIR(
+source_filename = "qcom_argument_render_readback"
+target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-n8:16:32"
+target triple = "air64-apple-ios13.7.0"
+
+%VertexResource = type { ptr addrspace(2) }
+%FragmentResources = type { ptr addrspace(1), ptr addrspace(2), float, [4 x i8] }
+
+define <4 x float> @argument_render_vertex(ptr addrspace(2) readonly %resources, i32 %vertex) {
+entry:
+  %array = load ptr addrspace(2), ptr addrspace(2) %resources, align 8
+  %wide = zext i32 %vertex to i64
+  %coord = getelementptr <4 x float>, ptr addrspace(2) %array, i64 %wide
+  %position = load <4 x float>, ptr addrspace(2) %coord, align 16
+  ret <4 x float> %position
+}
+define <4 x float> @argument_render_fragment(ptr addrspace(2) readonly %resources) {
+entry:
+  %textureAddress = getelementptr %FragmentResources, ptr addrspace(2) %resources, i64 0, i32 0
+  %texture = load ptr addrspace(1), ptr addrspace(2) %textureAddress, align 8
+  %samplerAddress = getelementptr %FragmentResources, ptr addrspace(2) %resources, i64 0, i32 1
+  %sampler = load ptr addrspace(2), ptr addrspace(2) %samplerAddress, align 8
+  %xAddress = getelementptr %FragmentResources, ptr addrspace(2) %resources, i64 0, i32 2
+  %x = load float, ptr addrspace(2) %xAddress, align 4
+  %coord = insertelement <2 x float> <float 0.0, float 0.5>, float %x, i32 0
+  %sample = call {<4 x float>, i8} @air.sample_texture_2d.v4f32(ptr addrspace(1) %texture, ptr addrspace(2) %sampler, <2 x float> %coord, i1 false, <2 x i32> zeroinitializer, i1 true, float 0.0, float 0.0, i32 0)
+  %texels = extractvalue {<4 x float>, i8} %sample, 0
+  ret <4 x float> %texels
+}
+declare {<4 x float>, i8} @air.sample_texture_2d.v4f32(ptr addrspace(1), ptr addrspace(2), <2 x float>, i1, <2 x i32>, i1, float, float, i32)
+
+!air.vertex = !{!0}
+!air.fragment = !{!10}
+!air.version = !{!20}
+!air.language_version = !{!21}
+
+!0 = !{ptr @argument_render_vertex, !1, !3}
+!1 = !{!2}
+!2 = !{!"air.position", !"air.arg_type_name", !"float4"}
+!3 = !{!4,!7}
+!4 = !{i32 0, !"air.indirect_buffer", !"air.buffer_size", i32 8, !"air.location_index", i32 2, i32 1, !"air.read", !"air.address_space", i32 2, !"air.struct_type_info", !5, !"air.arg_type_size", i32 8, !"air.arg_type_align_size", i32 8, !"air.arg_type_name", !"VertexResource", !"air.arg_name", !"resource"}
+!5 = !{i32 0, i32 8, i32 0, !"float4", !"positions", !"air.indirect_argument", !6}
+!6 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.arg_type_name", !"float4", !"air.arg_type_size", i32 16, !"air.arg_type_align_size", i32 16, !"air.arg_name", !"positions"}
+!7 = !{i32 1, !"air.vertex_id", !"air.arg_type_name", !"uint", !"air.arg_name", !"vertex"}
+!10 = !{ptr @argument_render_fragment, !11, !13}
+!11 = !{!12}
+!12 = !{!"air.render_target", i32 0, i32 0, !"air.arg_type_name", !"float4"}
+!13 = !{!14}
+!14 = !{i32 0, !"air.indirect_buffer", !"air.buffer_size", i32 24, !"air.location_index", i32 1, i32 1, !"air.read", !"air.address_space", i32 2, !"air.struct_type_info", !15, !"air.arg_type_size", i32 24, !"air.arg_type_align_size", i32 8, !"air.arg_type_name", !"FragmentResources", !"air.arg_name", !"resource"}
+!15 = !{i32 0, i32 8, i32 0, !"texture2d<float, sample>", !"image", !"air.indirect_argument", !16, i32 8, i32 8, i32 0, !"sampler", !"filter", !"air.indirect_argument", !17, i32 16, i32 4, i32 0, !"float", !"x", !"air.indirect_argument", !18}
+!16 = !{i32 0, !"air.texture", !"air.location_index", i32 100, i32 1, !"air.sample", !"air.arg_type_name", !"texture2d<float, sample>", !"air.arg_name", !"image"}
+!17 = !{i32 1, !"air.sampler", !"air.location_index", i32 101, i32 1, !"air.arg_type_name", !"sampler", !"air.arg_name", !"filter"}
+!18 = !{i32 2, !"air.indirect_constant", !"air.location_index", i32 102, i32 1, !"air.arg_type_name", !"float", !"air.arg_name", !"x"}
+!20 = !{i32 2, i32 2, i32 0}
+!21 = !{!"Metal", i32 2, i32 1, i32 0}
+)AIR";
+    auto archive=dispatch_data_create(rawAIR,sizeof(rawAIR)-1,dispatch_get_global_queue(0,0),^{});
+    auto library=[device newLibraryWithData:archive error:&error];
+    auto vertex=[library newFunctionWithName:@"argument_render_vertex"];
+    auto fragment=[library newFunctionWithName:@"argument_render_fragment"];
+    auto vd=[MTLRenderPipelineDescriptor new];
+    vd.vertexFunction=vertex;vd.fragmentFunction=fragment;
+    vd.colorAttachments[0].pixelFormat=MTLPixelFormatRGBA8Unorm;
+    auto pipeline=vertex && fragment?[device newRenderPipelineStateWithDescriptor:vd error:&error]:nil;
+    auto ve=[vertex newArgumentEncoderWithBufferIndex:2];
+    auto fe=[fragment newArgumentEncoderWithBufferIndex:1];
+    if(!pipeline || !ve || ve.encodedLength!=8 || !fe || fe.encodedLength!=24) {
+        fprintf(stderr,"ARGUMENT_RENDER pipeline/layout: %s\n",error.localizedDescription.UTF8String);
+        return false;
+    }
+    const float vertices[]={-1,-1,0,1, 3,-1,0,1, -1,3,0,1},degenerate[12]={};
+    auto good=[device newBufferWithBytes:vertices length:sizeof(vertices) options:MTLResourceStorageModeShared];
+    auto bad=[device newBufferWithBytes:degenerate length:sizeof(degenerate) options:MTLResourceStorageModeShared];
+    auto arguments=[device newBufferWithLength:128 options:MTLResourceStorageModeShared];
+    auto td=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:2 height:1 mipmapped:NO];
+    td.storageMode=MTLStorageModeShared;td.usage=MTLTextureUsageShaderRead;
+    auto red=[device newTextureWithDescriptor:td],blue=[device newTextureWithDescriptor:td];
+    td.width=td.height=32;td.usage=MTLTextureUsageRenderTarget|MTLTextureUsageShaderRead;
+    auto output=[device newTextureWithDescriptor:td];
+    auto sd=[MTLSamplerDescriptor new];
+    sd.supportArgumentBuffers=YES;
+    auto nearest=[device newSamplerStateWithDescriptor:sd];
+    sd.minFilter=sd.magFilter=MTLSamplerMinMagFilterLinear;
+    auto linear=[device newSamplerStateWithDescriptor:sd];
+    auto queue=[device newCommandQueue];
+    if(!good || !bad || !arguments || !red || !blue || !output || !nearest || !linear || !queue)return false;
+    const uint8_t rowA[]={255,0,0,255,0,255,0,255},rowB[]={0,0,255,255,0,255,0,255};
+    [red replaceRegion:MTLRegionMake2D(0,0,2,1) mipmapLevel:0 withBytes:rowA bytesPerRow:sizeof(rowA)];
+    [blue replaceRegion:MTLRegionMake2D(0,0,2,1) mipmapLevel:0 withBytes:rowB bytesPerRow:sizeof(rowB)];
+    [ve setArgumentBuffer:arguments offset:16];
+    [fe setArgumentBuffer:arguments offset:64];
+    [ve setBuffer:bad offset:0 atIndex:0];
+    [fe setTexture:red atIndex:100];
+    [fe setSamplerState:nearest atIndex:101];
+    *static_cast<float *>([fe constantDataAtIndex:102])=0.375f;
+    auto pass=[MTLRenderPassDescriptor renderPassDescriptor];
+    pass.colorAttachments[0].texture=output;
+    pass.colorAttachments[0].loadAction=MTLLoadActionClear;
+    pass.colorAttachments[0].clearColor=MTLClearColorMake(0,0,0,1);
+    pass.colorAttachments[0].storeAction=MTLStoreActionStore;
+    auto record=[&] {
+        auto commands=[queue commandBuffer];
+        auto encoder=[commands renderCommandEncoderWithDescriptor:pass];
+        [encoder setRenderPipelineState:pipeline];
+        [encoder setVertexBuffer:arguments offset:16 atIndex:2];
+        [encoder setFragmentBuffer:arguments offset:64 atIndex:1];
+        [encoder useResource:good usage:MTLResourceUsageRead stages:MTLRenderStageVertex];
+        [encoder useResource:bad usage:MTLResourceUsageRead stages:MTLRenderStageVertex];
+        [encoder useResource:red usage:MTLResourceUsageRead stages:MTLRenderStageFragment];
+        [encoder useResource:blue usage:MTLResourceUsageRead stages:MTLRenderStageFragment];
+        [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        [encoder endEncoding];
+        return commands;
+    };
+    auto commands=record();
+    [ve setBuffer:good offset:0 atIndex:0];
+    [fe setTexture:blue atIndex:100];
+    [fe setSamplerState:linear atIndex:101];
+    if(!completed(commands))return false;
+    uint8_t pixels[32*32*4]={};
+    [output getBytes:pixels bytesPerRow:32*4 fromRegion:MTLRegionMake2D(0,0,32,32) mipmapLevel:0];
+    for(unsigned i=0;i<32*32;++i)if(pixels[i*4] || abs(int(pixels[i*4+1])-64)>1 ||
+        abs(int(pixels[i*4+2])-191)>1 || pixels[i*4+3]!=255) {
+        fprintf(stderr,"ARGUMENT_RENDER pixel=%u rgba=%u,%u,%u,%u\n",i,pixels[i*4],pixels[i*4+1],pixels[i*4+2],pixels[i*4+3]);
+        return false;
+    }
+    auto alias=record();
+    [fe setTexture:output atIndex:100];
+    [alias commit];[alias waitUntilCompleted];
+    if(alias.status!=MTLCommandBufferStatusError || alias.error.code!=MTLCommandBufferErrorInvalidResource)
+        return false;
+    puts("ARGUMENT_RENDER vertex_buffer=pass fragment_sample=pass precommit_rebind=pass feedback_alias=reject pixels=1024");
+    return true;
+}
 }

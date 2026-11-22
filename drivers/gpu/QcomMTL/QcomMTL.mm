@@ -501,6 +501,7 @@ struct QcomMTLArgumentDispatch {
     std::vector<GPU::Shader::Texture> stagedImages;
     const GPU::Shader::Program *program=nullptr;
     uint32_t buffers=0,textures=0,samplers=0;
+    uint32_t indirectBuffers=0,indirectTextures=0,indirectSamplers=0;
     bool uses(const GPU::Compiler::ArgumentBufferMember &field) const {
         if(field.slot==UINT32_MAX)return false;
         uint32_t mask=0;
@@ -514,6 +515,12 @@ struct QcomMTLArgumentDispatch {
     }
 };
 
+struct QcomMTLDrawArguments {
+    struct Attachment {GPU::Shader::Texture plane;IOSurfaceID surface;};
+    std::vector<Attachment> attachments;
+    std::unique_ptr<QcomMTLArgumentDispatch> stages[2];
+};
+
 @interface QcomMTLOperation : NSObject {
 @public
     NSUInteger _nativeRow,_nativeByte;
@@ -525,6 +532,7 @@ struct QcomMTLArgumentDispatch {
     std::vector<MetalLifetime::Reference<id>> _borrowedResources;
     NSArray *_resources;
     std::unique_ptr<QcomMTLArgumentDispatch> _argumentDispatch;
+    std::unique_ptr<QcomMTLDrawArguments> _drawArguments;
 }
 @property (nonatomic, strong) QcomMTLBuffer *source;
 @property (nonatomic, strong) QcomMTLBuffer *destination;
@@ -2141,7 +2149,7 @@ QCOM_FALSE_QUERY(supportsRaytracing)
 QCOM_FALSE_QUERY(supportsRaytracingFromRender)
 QCOM_FALSE_QUERY(supportsPrimitiveMotionBlur)
 #undef QCOM_FALSE_QUERY
-@dynamic argumentBuffersSupport; // The bounded compute profile does not cover a complete Metal tier.
+@dynamic argumentBuffersSupport; // The bounded static profile does not cover a complete Metal tier.
 - (NSUInteger)maxBufferLength { return _memoryLimits.resourceBytes; }
 - (NSUInteger)currentAllocatedSize {
     [_transportLock lock]; NSUInteger bytes = _allocated; [_transportLock unlock]; return bytes;
@@ -3649,6 +3657,46 @@ bool validArgumentMemory(QcomMTLBuffer *buffer,NSUInteger offset,const GPU::Comp
     return !root->_clientBytes && !root->_surface && buffer.contents && [buffer nativeNonVolatile];
 }
 constexpr unsigned ArgumentMetalSlots=QGPU_METAL_BUFFER_BINDING_COUNT;
+using ArgumentBufferRefs=MetalLifetime::Reference<QcomMTLBuffer *>[ArgumentMetalSlots];
+using ArgumentBufferOffsets=NSUInteger[ArgumentMetalSlots];
+
+bool captureArgumentBindings(QcomMTLFunction *function,const GPU::Shader::Program &program,
+    const ArgumentBufferRefs &buffers,const ArgumentBufferOffsets &offsets,BOOL retainedReferences,
+    NSMutableArray *retained,std::unique_ptr<QcomMTLArgumentDispatch> &output) {
+    const auto &layouts=function->_argumentLayouts;
+    if(!layouts || layouts->empty())return true;
+    auto plan=std::make_unique<QcomMTLArgumentDispatch>();
+    plan->layouts=layouts;plan->program=&program;
+    for(unsigned slot=0;slot<GPU::Shader::MaxBindings;++slot)
+        if(program.bufferMask&(1u<<slot))plan->buffers|=1u<<GPU::Shader::bufferBinding(program.bufferBindings,slot);
+    plan->textures=program.stage==GPU::Shader::Compute?program.imageMask|program.sampleMask|program.queryMask:
+        GPU::Shader::graphicsTextureMask(program);
+    plan->samplers=program.samplerMask;
+    for(const auto &layout:*layouts) {
+        bool active=plan->buffers&(1u<<layout.binding);
+        for(const auto &field:layout.members) {
+            if(!plan->uses(field))continue;
+            active=true;
+            switch(field.kind) {
+                case ArgumentResource::Buffer:plan->indirectBuffers|=1u<<field.slot;break;
+                case ArgumentResource::Texture:plan->indirectTextures|=1u<<field.slot;break;
+                case ArgumentResource::Sampler:plan->indirectSamplers|=1u<<field.slot;break;
+                case ArgumentResource::Constant:break;
+            }
+        }
+        if(!active)continue;
+        auto buffer=buffers[layout.binding].get();
+        auto offset=offsets[layout.binding];
+        if(!validArgumentMemory(buffer,offset,layout))return false;
+        QcomMTLArgumentDispatch::Parent parent{{},&layout,offset};
+        parent.buffer.set(buffer,retainedReferences);
+        plan->parents.push_back(std::move(parent));
+        [retained addObject:buffer];
+    }
+    if(!plan->parents.empty())output=std::move(plan);
+    return true;
+}
+
 struct ResolvedArgumentResources {
     QcomMTLBuffer * __strong buffers[ArgumentMetalSlots]={};
     QcomMTLTexture * __strong textures[QGPU_COMPUTE_IMAGE_COUNT]={};
@@ -3712,19 +3760,14 @@ bool snapshotArgumentResources(QcomMTLBuffer *buffer,NSUInteger offset,const GPU
     }
     return true;
 }
-bool bindArgumentsAtCommit(QcomMTLOperation *operation,NSMutableArray *commitResources) {
-    const auto &plan=*operation->_argumentDispatch;
-    ResolvedArgumentResources resources;
+bool resolveArgumentBindings(const QcomMTLArgumentDispatch &plan,ResolvedArgumentResources &resources,
+    GPU::Shader::Binding *bindings,NSMutableArray *commitResources) {
     for(const auto &parent:plan.parents) {
         auto buffer=parent.buffer.get();
         if(buffer)[commitResources addObject:buffer];
         if(!snapshotArgumentResources(buffer,parent.offset,*parent.layout,plan,resources,commitResources))
             return false;
     }
-    GPU::Shader::DispatchIndirect command{};
-    const NSUInteger bytes=operation.shaderOpcode==GPU::ShaderDispatch?sizeof(command.dispatch):sizeof(command);
-    if(operation.shaderPayload.length!=bytes)return false;
-    memcpy(&command,operation.shaderPayload.bytes,bytes);
     for(const auto &slot:plan.slots) {
         QcomMTLBuffer *buffer=resources.buffers[slot.logical];
         const auto offset=resources.offsets[slot.logical];
@@ -3735,8 +3778,26 @@ bool bindArgumentsAtCommit(QcomMTLOperation *operation,NSMutableArray *commitRes
             if(!GPU::Shader::textureBytes(image,imageBytes) || (buffer->_resource.id==image.resource &&
                 absolute<uint64_t(image.offset)+imageBytes && image.offset<uint64_t(absolute)+length))return false;
         }
-        command.dispatch.buffers[slot.physical]={buffer->_resource.id,uint32_t(absolute),uint32_t(length),0};
+        bindings[slot.physical]={buffer->_resource.id,uint32_t(absolute),uint32_t(length),0};
     }
+    return true;
+}
+void keepArgumentBindings(QcomMTLOperation *operation,const QcomMTLArgumentDispatch &plan,
+    const ResolvedArgumentResources &resources) {
+    for(const auto &slot:plan.slots)[operation appendArgumentResource:resources.buffers[slot.logical]];
+    for(unsigned slot=0;slot<QGPU_COMPUTE_IMAGE_COUNT;++slot) {
+        if(resources.textures[slot])[operation appendArgumentResource:resources.textures[slot]];
+        if(resources.samplers[slot])[operation appendArgumentResource:resources.samplers[slot]];
+    }
+}
+bool bindDispatchArgumentsAtCommit(QcomMTLOperation *operation,NSMutableArray *commitResources) {
+    const auto &plan=*operation->_argumentDispatch;
+    GPU::Shader::DispatchIndirect command{};
+    const NSUInteger bytes=operation.shaderOpcode==GPU::ShaderDispatch?sizeof(command.dispatch):sizeof(command);
+    if(operation.shaderPayload.length!=bytes)return false;
+    memcpy(&command,operation.shaderPayload.bytes,bytes);
+    ResolvedArgumentResources resources;
+    if(!resolveArgumentBindings(plan,resources,command.dispatch.buffers,commitResources))return false;
     for(unsigned slot=0;slot<QGPU_COMPUTE_IMAGE_COUNT;++slot) {
         if(resources.textures[slot]) {
             auto texture=[resources.textures[slot] nativeTexture];
@@ -3750,13 +3811,51 @@ bool bindArgumentsAtCommit(QcomMTLOperation *operation,NSMutableArray *commitRes
     uint64_t elements=0;unsigned dimensions=0;
     if(!GPU::Shader::dispatchFootprint(command.dispatch,*plan.program,elements,dimensions))return false;
     operation.shaderPayload=[NSData dataWithBytes:&command length:bytes];
-    for(const auto &slot:plan.slots)[operation appendArgumentResource:resources.buffers[slot.logical]];
-    for(unsigned slot=0;slot<QGPU_COMPUTE_IMAGE_COUNT;++slot) {
-        if(resources.textures[slot])[operation appendArgumentResource:resources.textures[slot]];
-        if(resources.samplers[slot])[operation appendArgumentResource:resources.samplers[slot]];
-    }
+    keepArgumentBindings(operation,plan,resources);
     operation->_argumentDispatch.reset();
     return true;
+}
+bool bindDrawArgumentsAtCommit(QcomMTLOperation *operation,NSMutableArray *commitResources) {
+    if(operation.shaderOpcode!=GPU::ShaderDraw || operation.shaderPayload.length!=sizeof(GPU::Shader::Draw))return false;
+    const auto &drawPlan=*operation->_drawArguments;
+    GPU::Shader::Draw draw;
+    memcpy(&draw,operation.shaderPayload.bytes,sizeof(draw));
+    GPU::Shader::Binding *bindings[]={draw.buffers,draw.fragmentBuffers};
+    GPU::Shader::Texture *textures[]={draw.vertexTextures,draw.textures};
+    GPU::Shader::Sampler *samplers[]={draw.vertexSamplers,draw.samplers};
+    ResolvedArgumentResources resolved[2];
+    for(unsigned stage=0;stage<2;++stage) {
+        if(!drawPlan.stages[stage])continue;
+        const auto &plan=*drawPlan.stages[stage];
+        if(!resolveArgumentBindings(plan,resolved[stage],bindings[stage],commitResources))return false;
+        for(unsigned slot=0;slot<QGPU_STAGE_TEXTURE_COUNT;++slot)if(auto texture=resolved[stage].textures[slot]) {
+            auto plane=[texture nativeTexture];
+            const auto surface=texture->_backing->_surface;
+            for(const auto &attachment:drawPlan.attachments) {
+                if(attachment.plane.resource!=plane.resource &&
+                   (!surface || attachment.surface!=IOSurfaceGetID(surface)))continue;
+                auto a=plane,b=attachment.plane;
+                a.resource=b.resource=1;
+                // Feedback snapshots need an ordered blit before the draw.
+                // Argument textures can change until commit, after the pass
+                // has already been planned. Reject aliases in this profile.
+                if(GPU::Shader::overlap(a,b))return false;
+            }
+            textures[stage][slot]=plane;
+        }
+        for(unsigned slot=0;slot<QGPU_STAGE_SAMPLER_COUNT;++slot)
+            if(auto sampler=resolved[stage].samplers[slot])samplers[stage][slot]=sampler->_state;
+        if(!GPU::Shader::graphicsTextures(*plan.program,textures[stage],samplers[stage]))return false;
+    }
+    operation.shaderPayload=[NSData dataWithBytes:&draw length:sizeof(draw)];
+    for(unsigned stage=0;stage<2;++stage)if(drawPlan.stages[stage])
+        keepArgumentBindings(operation,*drawPlan.stages[stage],resolved[stage]);
+    operation->_drawArguments.reset();
+    return true;
+}
+bool bindArgumentsAtCommit(QcomMTLOperation *operation,NSMutableArray *commitResources) {
+    if(operation->_argumentDispatch)return bindDispatchArgumentsAtCommit(operation,commitResources);
+    return !operation->_drawArguments || bindDrawArgumentsAtCommit(operation,commitResources);
 }
 
 }
@@ -4882,6 +4981,10 @@ static bool visibleTableMatches(QcomMTLBuffer *buffer,QcomMTLFunction *function)
         _vertexInput.attributes[i]={uint32_t(attribute.format),uint32_t(attribute.offset),uint32_t(attribute.bufferIndex),0};
         logicalFetchMask|=1u<<attribute.bufferIndex;
     }
+    if(vertex->_argumentLayouts)for(const auto &layout:*vertex->_argumentLayouts)
+        for(const auto &field:layout.members)
+            if(field.kind==ArgumentResource::Buffer && field.slot!=UINT32_MAX &&
+                (logicalFetchMask&(1u<<field.slot)))return nil;
     GPU::Shader::BufferBindingMap vertexSlots(vp.bufferMask,vp.bufferBindings);
     if(!vertexSlots.addMask(logicalFetchMask))return nil;
     for (unsigned i=0;i<QGPU_MAX_ATTRIBUTES;++i) if (vp.attributeMask&(1u<<i)) {
@@ -5935,7 +6038,7 @@ static bool makeBlitDispatch(const GPU::Blit::ComputePlan &plan,GPU::Shader::Dis
     for(QcomMTLOperation *operation in _operations) {
         BOOL valid=NO;NSArray *live=[operation copyLiveResourcesWithValidity:&valid];[commitResources addObjectsFromArray:live];
         if(!valid){if(!_error)_error=failure(@"An unretained command resource expired before commit",MTLCommandBufferErrorInvalidResource);continue;}
-        if(!_error && operation->_argumentDispatch && !bindArgumentsAtCommit(operation,commitResources))
+        if(!_error && !bindArgumentsAtCommit(operation,commitResources))
             _error=failure(@"Missing or changed argument-buffer resource binding",MTLCommandBufferErrorInvalidResource);
         NSArray *validate=operation.residencyOnly && _retainedReferences?operation.resources:live;
         for (id declared in validate) {
@@ -6346,7 +6449,18 @@ static bool makeBlitDispatch(const GPU::Blit::ComputePlan &plan,GPU::Shader::Dis
                         QcomMTLCommandBuffer *recording=nil;
                         NSError *error=nil;
                         _queue->_executing=nil;publishCPU();[_queue->_owner->_transportLock unlock];
-                        @try {error=operation.icbAction(resources,operation.source?indirectRange:nullptr,&recording);}
+                        @try {
+                            error=operation.icbAction(resources,operation.source?indirectRange:nullptr,&recording);
+                            if(!error && recording) {
+                                auto pins=[NSMutableArray new];
+                                for(QcomMTLOperation *replay in recording->_operations)
+                                    if(!bindArgumentsAtCommit(replay,pins)) {
+                                        error=failure(@"Missing indirect command argument-buffer resource",MTLCommandBufferErrorInvalidResource);
+                                        break;
+                                    }
+                                if(!error)[recording->_ownedResources addObjectsFromArray:pins];
+                            }
+                        }
                         @finally {[_queue->_owner->_transportLock lock];_queue->_executing=self;publishCPU();}
                         error=error?:recording.error;
                         [_condition lock];
@@ -7075,40 +7189,14 @@ bool snapshotICB(NSArray *resources,NSRange range,const uint32_t *indirect,std::
     for (unsigned i=0;i<GPU::Shader::MaxBindings;++i) if (program->threadgroupMask&(1u<<i)) dispatch.threadgroupLengths[i]=_threadgroupLengths[i];
     NSMutableArray *retained = [NSMutableArray arrayWithObject:_pipeline.get()];
     std::unique_ptr<QcomMTLArgumentDispatch> argumentDispatch;
-    uint32_t argumentBufferMask=0,argumentTextureMask=0,argumentSamplerMask=0;
-    if(const auto &layouts=_pipeline.get()->_function->_argumentLayouts; layouts && !layouts->empty()) {
-        argumentDispatch=std::make_unique<QcomMTLArgumentDispatch>();
-        argumentDispatch->layouts=layouts;argumentDispatch->program=program;
-        for(unsigned slot=0;slot<GPU::Shader::MaxBindings;++slot)
-            if(program->bufferMask&(1u<<slot))
-                argumentDispatch->buffers|=1u<<GPU::Shader::bufferBinding(program->bufferBindings,slot);
-        argumentDispatch->textures=program->imageMask|program->sampleMask|program->queryMask;
-        argumentDispatch->samplers=program->samplerMask;
-        for(const auto &layout:*layouts) {
-            bool active=argumentDispatch->buffers&(1u<<layout.binding);
-            for(const auto &field:layout.members) {
-                if(!argumentDispatch->uses(field))continue;
-                active=true;
-                switch(field.kind) {
-                    case ArgumentResource::Buffer:argumentBufferMask|=1u<<field.slot;break;
-                    case ArgumentResource::Texture:argumentTextureMask|=1u<<field.slot;break;
-                    case ArgumentResource::Sampler:argumentSamplerMask|=1u<<field.slot;break;
-                    case ArgumentResource::Constant:break;
-                }
-            }
-            if(!active)continue;
-            auto buffer=_buffers[layout.binding].get();
-            auto offset=_offsets[layout.binding];
-            if(!validArgumentMemory(buffer,offset,layout)) {
-                [_buffer fail:failure(@"Missing shared argument buffer",MTLCommandBufferErrorInvalidResource)];
-                return;
-            }
-            QcomMTLArgumentDispatch::Parent parent{{},&layout,offset};
-            parent.buffer.set(buffer,_buffer.retainedReferences);
-            argumentDispatch->parents.push_back(std::move(parent));
-            [retained addObject:buffer];
-        }
+    if(!captureArgumentBindings(_pipeline.get()->_function,*program,_buffers,_offsets,_buffer.retainedReferences,
+        retained,argumentDispatch)) {
+        [_buffer fail:failure(@"Missing shared argument buffer",MTLCommandBufferErrorInvalidResource)];
+        return;
     }
+    const uint32_t argumentBufferMask=argumentDispatch?argumentDispatch->indirectBuffers:0;
+    const uint32_t argumentTextureMask=argumentDispatch?argumentDispatch->indirectTextures:0;
+    const uint32_t argumentSamplerMask=argumentDispatch?argumentDispatch->indirectSamplers:0;
     if(arguments) {
         indirect.arguments={arguments->_resource.id,uint32_t(arguments->_nativeOffset+argumentOffset),GPU::IndirectDispatch::ArgumentBytes,0};
         [retained addObject:arguments];
@@ -8315,15 +8403,28 @@ bool snapshotICB(NSArray *resources,NSRange range,const uint32_t *indirect,std::
     for(unsigned i=0;i<QGPU_METAL_BUFFER_BINDING_COUNT;++i)if(!visibleTableMatches(_buffers[i].get(),_pipeline.get()->_vertex) || !visibleTableMatches(_fragmentBuffers[i].get(),_pipeline.get()->_fragment)) {
         [_buffer fail:failure(@"Visible function table belongs to a different render pipeline")];return;
     }
-    const auto *vertex = _pipeline.get()->_vertex->_program;uint32_t fetchBindings=0;
+    auto vertexFunction=_pipeline.get()->_vertex,fragmentFunction=_pipeline.get()->_fragment;
+    const auto *vertex=vertexFunction->_program;
+    const auto *fragment=&GPU::Shader::rasterProgram(*fragmentFunction->_program,draw.rasterSamples);
+    std::unique_ptr<QcomMTLArgumentDispatch> vertexArguments,fragmentArguments;
+    if(!captureArgumentBindings(vertexFunction,*vertex,_buffers,_offsets,_buffer.retainedReferences,retained,vertexArguments) ||
+        !captureArgumentBindings(fragmentFunction,*fragment,_fragmentBuffers,_fragmentOffsets,_buffer.retainedReferences,retained,fragmentArguments)) {
+        [_buffer fail:failure(@"Missing shared render argument buffer",MTLCommandBufferErrorInvalidResource)];return;
+    }
+    uint32_t fetchBindings=0;
     if (!GPU::Shader::vertexLayout(*vertex,draw,fetchBindings)) { [_buffer fail:failure(@"Invalid vertex layout")];return; }
     for (NSUInteger i = 0; i < GPU::Shader::MaxBindings; ++i) if ((vertex->bufferMask|fetchBindings) & (1u<<i)) {
         unsigned logical=GPU::Shader::bufferBinding(_pipeline.get()->_vertexBufferBindings,unsigned(i));
-        QcomMTLBuffer *buffer = _buffers[logical].get(); NSUInteger offset = _offsets[logical];
         uint64_t elements = (vertex->instanceMask&(1u<<i)) ? uint64_t(baseInstance)+instances : (indexSize || arguments) ? 0 : uint64_t(start)+count;
         uint64_t required=0;
-        if (!buffer || (!arguments && !GPU::Shader::bindingBytes(*vertex,(unsigned)i,elements,uint64_t(baseInstance)+instances,required)) ||
-            !validRange(buffer.length,offset,required)) {
+        if(!arguments && !GPU::Shader::bindingBytes(*vertex,unsigned(i),elements,uint64_t(baseInstance)+instances,required)) {
+            [_buffer fail:failure(@"Invalid vertex buffer footprint",MTLCommandBufferErrorInvalidResource)];return;
+        }
+        if(vertexArguments && (vertexArguments->indirectBuffers&(1u<<logical))) {
+            vertexArguments->slots.push_back({unsigned(i),logical,required});continue;
+        }
+        QcomMTLBuffer *buffer=_buffers[logical].get();NSUInteger offset=_offsets[logical];
+        if (!buffer || !validRange(buffer.length,offset,required)) {
             [_buffer fail:failure(@"Draw exceeds a vertex buffer", MTLCommandBufferErrorInvalidResource)]; return;
         }
         draw.buffers[i] = {buffer->_resource.id,(uint32_t)(buffer->_nativeOffset+offset),(uint32_t)(buffer.length-offset),0}; [retained addObject:buffer];
@@ -8331,11 +8432,17 @@ bool snapshotICB(NSArray *resources,NSRange range,const uint32_t *indirect,std::
     if (!indexSize && !arguments && !GPU::Shader::vertexFootprint(*vertex,draw,uint64_t(start)+count,fetchBindings)) {
         [_buffer fail:failure(@"Vertex attributes exceed bound buffer ranges",MTLCommandBufferErrorInvalidResource)];return;
     }
-    const auto *fragment=&GPU::Shader::rasterProgram(*_pipeline.get()->_fragment->_program,draw.rasterSamples);
     for (NSUInteger i=0;i<GPU::Shader::MaxBindings;++i) if (fragment->bufferMask&(1u<<i)) {
         unsigned logical=GPU::Shader::bufferBinding(fragment->bufferBindings,unsigned(i));
-        QcomMTLBuffer *buffer=_fragmentBuffers[logical].get();NSUInteger offset=_fragmentOffsets[logical];uint64_t required=0;
-        if (!buffer || !GPU::Shader::bindingBytes(*fragment,(unsigned)i,0,0,required) || !validRange(buffer.length,offset,required)) {
+        uint64_t required=0;
+        if(!GPU::Shader::bindingBytes(*fragment,unsigned(i),0,0,required)) {
+            [_buffer fail:failure(@"Invalid fragment buffer footprint",MTLCommandBufferErrorInvalidResource)];return;
+        }
+        if(fragmentArguments && (fragmentArguments->indirectBuffers&(1u<<logical))) {
+            fragmentArguments->slots.push_back({unsigned(i),logical,required});continue;
+        }
+        QcomMTLBuffer *buffer=_fragmentBuffers[logical].get();NSUInteger offset=_fragmentOffsets[logical];
+        if(!buffer || !validRange(buffer.length,offset,required)) {
             [_buffer fail:failure(@"Draw exceeds a fragment buffer",MTLCommandBufferErrorInvalidResource)];return;
         }
         draw.fragmentBuffers[i]={buffer->_resource.id,(uint32_t)(buffer->_nativeOffset+offset),(uint32_t)(buffer.length-offset),0};
@@ -8352,11 +8459,14 @@ bool snapshotICB(NSArray *resources,NSRange range,const uint32_t *indirect,std::
     NSMutableDictionary<NSValue *,QcomMTLBuffer *> *feedbackSnapshots=nil;
     for(unsigned stage=0;stage<2;++stage) {
         const auto *program=programs[stage];
-        for(unsigned slot=0;slot<QGPU_STAGE_SAMPLER_COUNT;++slot)if(program->samplerMask&(1u<<slot)) {
+        const auto *argumentPlan=stage?fragmentArguments.get():vertexArguments.get();
+        const uint32_t argumentTextures=argumentPlan?argumentPlan->indirectTextures:0;
+        const uint32_t argumentSamplers=argumentPlan?argumentPlan->indirectSamplers:0;
+        for(unsigned slot=0;slot<QGPU_STAGE_SAMPLER_COUNT;++slot)if((program->samplerMask&~argumentSamplers)&(1u<<slot)) {
             if(!_samplers[stage][slot].get()){[_buffer fail:failure(@"Missing graphics sampler")];return;}
             samplerStates[stage][slot]=_samplerStates[stage][slot];[retained addObject:_samplers[stage][slot].get()];
         }
-        for(unsigned slot=0;slot<QGPU_STAGE_TEXTURE_COUNT;++slot)if(GPU::Shader::graphicsTextureMask(*program)&(1u<<slot)) {
+        for(unsigned slot=0;slot<QGPU_STAGE_TEXTURE_COUNT;++slot)if((GPU::Shader::graphicsTextureMask(*program)&~argumentTextures)&(1u<<slot)) {
             const auto logical=GPU::Shader::textureBinding(*program,slot);
             auto *texture=_sampledTextures[stage][logical].get();
             if(!texture){[_buffer fail:failure([NSString stringWithFormat:@"Missing graphics texture: stage=%u slot=%u binding=%u function=%@",
@@ -8401,7 +8511,8 @@ bool snapshotICB(NSArray *resources,NSRange range,const uint32_t *indirect,std::
                 texturePlanes[stage][slot].offset=0;[retained addObject:snapshot];
             }
         }
-        if(!GPU::Shader::graphicsTextures(*program,texturePlanes[stage],samplerStates[stage])) {
+        if(!argumentTextures && !argumentSamplers &&
+            !GPU::Shader::graphicsTextures(*program,texturePlanes[stage],samplerStates[stage])) {
             [_buffer fail:failure(@"Graphics texture dimensions disagree with shader")];return;
         }
     }
@@ -8427,6 +8538,15 @@ bool snapshotICB(NSArray *resources,NSRange range,const uint32_t *indirect,std::
         operation.destinationOffset=scratch->_nativeOffset;
         operation.bytes=GPU::IndirectDraw::argumentBytes(indexSize!=0);
         operation.rows=1;operation.sourceStride=operation.destinationStride=operation.bytes;
+    }
+    if(vertexArguments || fragmentArguments) {
+        operation->_drawArguments=std::make_unique<QcomMTLDrawArguments>();
+        operation->_drawArguments->stages[0]=std::move(vertexArguments);
+        operation->_drawArguments->stages[1]=std::move(fragmentArguments);
+        for(unsigned i=0;i<attachmentCount;++i)if(attachmentTextures[i]) {
+            auto surface=attachmentTextures[i]->_backing->_surface;
+            operation->_drawArguments->attachments.push_back({attachmentPlanes[i],surface?IOSurfaceGetID(surface):0});
+        }
     }
     operation.shaderPayload = [NSData dataWithBytes:&draw length:sizeof(draw)]; operation.resources = retained;
     [_buffer record:operation];
