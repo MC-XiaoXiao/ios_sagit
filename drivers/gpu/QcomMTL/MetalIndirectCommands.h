@@ -38,11 +38,15 @@ static void invalid(NSString *message) {
     NSLock *_commandsLock;
     std::map<NSUInteger,MetalICB::Command> _commands;
     NSUInteger _commandCount;
+    QcomMTLBuffer *_gpuRecords;
+    NSMapTable<NSNumber *,id> *_gpuPipelines;
 }
 - (instancetype)initWithDevice:(QcomMTLDevice *)device descriptor:(MTLIndirectCommandBufferDescriptor *)descriptor
     count:(NSUInteger)count options:(MTLResourceOptions)options;
-- (void)copyCommands:(NSRange)range to:(QcomMTLIndirectCommandBuffer *)destination atIndex:(NSUInteger)index;
-- (void)snapshotCommands:(NSRange)range into:(std::vector<MetalICB::Command> *)commands;
+- (BOOL)copyCommands:(NSRange)range to:(QcomMTLIndirectCommandBuffer *)destination atIndex:(NSUInteger)index;
+- (BOOL)snapshotCommands:(NSRange)range into:(std::vector<MetalICB::Command> *)commands;
+- (QcomMTLBuffer *)gpuBacking:(BOOL)allocate;
+- (BOOL)registerPipelines:(NSDictionary<NSNumber *,id> *)pipelines keepAlive:(NSMutableArray *)live;
 @end
 
 @interface QcomMTLIndirectCommand : QcomMTLObject {
@@ -61,6 +65,52 @@ static void invalid(NSString *message) {
 @interface QcomMTLIndirectComputeCommand : QcomMTLIndirectCommand <MTLIndirectComputeCommand>
 - (MTLRegion)getStageInRegion;
 @end
+
+namespace {
+using GPU::Compiler::GPUIndirectCommand;
+using GPU::Compiler::GPUIndirectCommandKind;
+
+QcomMTLBuffer *gpuICBBacking(id value,QcomMTLDevice *owner,bool allocate) {
+    if(![value isKindOfClass:[QcomMTLIndirectCommandBuffer class]] || [value device]!=owner ||
+        ![(QcomMTLIndirectCommandBuffer *)value nativeNonVolatile])return nil;
+    return [(QcomMTLIndirectCommandBuffer *)value gpuBacking:allocate];
+}
+bool registerGPUPipelines(id icb,NSDictionary<NSNumber *,id> *pipelines,NSMutableArray *live) {
+    return [(QcomMTLIndirectCommandBuffer *)icb registerPipelines:pipelines keepAlive:live];
+}
+bool decodeGPUCommand(const GPUIndirectCommand &record,MTLIndirectCommandBufferDescriptor *descriptor,
+    NSMapTable<NSNumber *,id> *pipelines,NSMutableArray *live,MetalICB::Command &command) {
+    const auto kind=GPUIndirectCommandKind(record.kind);
+    if(kind==GPUIndirectCommandKind::Empty)return true;
+    for(auto word:record.reserved)if(word)return false;
+    if(descriptor.inheritPipelineState && record.pipelineToken)return false;
+    id pipeline=record.pipelineToken?[pipelines objectForKey:@(record.pipelineToken)]:nil;
+    if(pipeline)[live addObject:pipeline];
+    if(!descriptor.inheritPipelineState && !pipeline)return false;
+    const auto *args=record.arguments;
+    switch(kind) {
+        case GPUIndirectCommandKind::Draw:
+            if(!(descriptor.commandTypes&MTLIndirectCommandTypeDraw) || args[5] ||
+                (pipeline && ![pipeline isKindOfClass:[QcomMTLRenderPipeline class]]) ||
+                (args[0]!=MTLPrimitiveTypeLine && args[0]!=MTLPrimitiveTypeTriangle && args[0]!=MTLPrimitiveTypeTriangleStrip))
+                return false;
+            command.kind=MetalICB::Kind::Draw;
+            command.primitive=MTLPrimitiveType(args[0]);
+            command.start=args[1];command.count=args[2];command.instances=args[3];command.baseInstance=args[4];
+            break;
+        case GPUIndirectCommandKind::Threadgroups:
+            if(!(descriptor.commandTypes&MTLIndirectCommandTypeConcurrentDispatch) ||
+                (pipeline && ![pipeline isKindOfClass:[QcomMTLComputePipeline class]]))return false;
+            command.kind=MetalICB::Kind::Groups;
+            command.threads=MTLSizeMake(args[0],args[1],args[2]);
+            command.local=MTLSizeMake(args[3],args[4],args[5]);
+            break;
+        default:return false;
+    }
+    command.pipeline.set(pipeline,true);
+    return true;
+}
+}
 
 @implementation QcomMTLIndirectCommandBuffer
 + (Protocol *)metalProtocol {return @protocol(MTLIndirectCommandBuffer);}
@@ -93,10 +143,63 @@ static void invalid(NSString *message) {
         [self resetWithRange:NSMakeRange(0,_commandCount)];
     return previous;
 }
+- (QcomMTLBuffer *)gpuBacking:(BOOL)allocate {
+    [_commandsLock lock];
+    QcomMTLBuffer *backing=_gpuRecords;
+    [_commandsLock unlock];
+    if(backing || !allocate)return backing;
+    constexpr auto supported=MTLIndirectCommandTypeDraw|MTLIndirectCommandTypeConcurrentDispatch;
+    // The descriptor's threadgroup-memory limit is unrelated to the GPU
+    // record format. Metal defaults it to 31 even when no slot is encoded.
+    if(!_icbDescriptor.inheritBuffers || (_icbDescriptor.commandTypes&~supported) ||
+        _commandCount>GPU::Compiler::MaxGPUIndirectCommands)return nil;
+    auto candidate=[[QcomMTLBuffer alloc] initWithDevice:_owner length:_commandCount*sizeof(GPUIndirectCommand)
+        options:MTLResourceStorageModeShared];
+    if(!candidate)return nil;
+    memset(candidate.contents,0,candidate.length);
+    publishCPU();
+    [_commandsLock lock];
+    if(!_gpuRecords)_gpuRecords=candidate;
+    backing=_gpuRecords;
+    [_commandsLock unlock];
+    return backing;
+}
+- (BOOL)registerPipelines:(NSDictionary<NSNumber *,id> *)pipelines keepAlive:(NSMutableArray *)live {
+    if(!pipelines.count)return YES;
+    const auto expected=(_icbDescriptor.commandTypes&MetalICB::Render)?
+        [QcomMTLRenderPipeline class]:[QcomMTLComputePipeline class];
+    NSMutableDictionary<NSNumber *,id> *compatible=[NSMutableDictionary new];
+    for(NSNumber *key in pipelines)if([pipelines[key] isKindOfClass:expected])compatible[key]=pipelines[key];
+    if(!compatible.count)return YES;
+    constexpr NSUInteger limit=512;
+    [_commandsLock lock];
+    // Compact dead weak values without releasing a live object under the lock.
+    if(!_gpuPipelines)_gpuPipelines=[NSMapTable strongToWeakObjectsMapTable];
+    auto keys=[_gpuPipelines.keyEnumerator allObjects];
+    NSUInteger count=0;
+    for(NSNumber *key in keys) {
+        id object=[_gpuPipelines objectForKey:key];
+        if(object) {
+            [live addObject:object];
+            if(!compatible[key])++count;
+        } else [_gpuPipelines removeObjectForKey:key];
+    }
+    const BOOL valid=count+compatible.count<=limit;
+    if(valid)for(NSNumber *key in compatible)[_gpuPipelines setObject:compatible[key] forKey:key];
+    [_commandsLock unlock];
+    return valid;
+}
+- (void)clearGPUCommandsLocked:(NSRange)range {
+    if(!_gpuRecords || !range.length)return;
+    auto records=static_cast<GPUIndirectCommand *>(_gpuRecords.contents);
+    memset(records+range.location,0,range.length*sizeof(*records));
+    publishCPU();
+}
 - (void)resetWithRange:(NSRange)range {
     if(!validRange(_commandCount,range.location,range.length)){MetalICB::invalid(@"Indirect command range is out of bounds");return;}
     [_commandsLock lock];
     _commands.erase(_commands.lower_bound(range.location),_commands.lower_bound(NSMaxRange(range)));
+    [self clearGPUCommandsLocked:range];
     [_commandsLock unlock];
 }
 - (id<MTLIndirectRenderCommand>)indirectRenderCommandAtIndex:(NSUInteger)index {
@@ -111,26 +214,61 @@ static void invalid(NSString *message) {
     }
     return [[QcomMTLIndirectComputeCommand alloc] initWithBuffer:self index:index];
 }
-- (void)copyCommands:(NSRange)range to:(QcomMTLIndirectCommandBuffer *)destination atIndex:(NSUInteger)index {
+- (BOOL)snapshotRange:(NSRange)range into:(std::vector<std::pair<NSUInteger,MetalICB::Command>> &)result {
+    NSMutableArray *live=[NSMutableArray new];
+    [_commandsLock lock];
+    // CPU and GPU writers may use disjoint commands. A command may be
+    // rewritten by a different writer after an ordered reset.
+    auto next=_commands.lower_bound(range.location);
+    const auto end=_commands.lower_bound(NSMaxRange(range));
+    if(!_gpuRecords) {
+        for(;next!=end;++next)result.emplace_back(next->first-range.location,next->second);
+        [_commandsLock unlock];
+        return YES;
+    }
+    auto records=static_cast<const GPUIndirectCommand *>(_gpuRecords.contents);
+    BOOL valid=YES;
+    for(NSUInteger slot=range.location;slot<NSMaxRange(range);++slot) {
+        GPUIndirectCommand record;
+        memcpy(&record,records+slot,sizeof(record));
+        MetalICB::Command command;
+        const bool cpu=next!=end && next->first==slot;
+        if(record.kind && cpu) {valid=NO;break;}
+        if(!decodeGPUCommand(record,_icbDescriptor,_gpuPipelines,live,command)) {valid=NO;break;}
+        if(cpu) {
+            result.emplace_back(slot-range.location,next->second);
+            ++next;
+        } else if(command.kind!=MetalICB::Kind::None) {
+            result.emplace_back(slot-range.location,std::move(command));
+        }
+    }
+    [_commandsLock unlock];
+    return valid;
+}
+- (BOOL)copyCommands:(NSRange)range to:(QcomMTLIndirectCommandBuffer *)destination atIndex:(NSUInteger)index {
     // Snapshot first even when both ranges are in the same ICB.
     std::vector<std::pair<NSUInteger,MetalICB::Command>> copied;
-    [_commandsLock lock];
-    const auto end=_commands.lower_bound(NSMaxRange(range));
-    for(auto i=_commands.lower_bound(range.location);i!=end;++i)
-        copied.emplace_back(i->first-range.location,i->second);
-    [_commandsLock unlock];
+    if(![self snapshotRange:range into:copied])return NO;
+    NSMutableArray *live=[NSMutableArray new];
     [destination->_commandsLock lock];
     auto &slots=destination->_commands;
     slots.erase(slots.lower_bound(index),slots.lower_bound(index+range.length));
-    for(auto &entry:copied)slots.emplace(index+entry.first,std::move(entry.second));
+    [destination clearGPUCommandsLocked:NSMakeRange(index,range.length)];
+    for(auto &entry:copied) {
+        id pipeline=entry.second.pipeline.get();
+        if(pipeline)[live addObject:pipeline];
+        entry.second.pipeline.set(pipeline,false);
+        slots.emplace(index+entry.first,std::move(entry.second));
+    }
     [destination->_commandsLock unlock];
+    return YES;
 }
-- (void)snapshotCommands:(NSRange)range into:(std::vector<MetalICB::Command> *)commands {
-    [_commandsLock lock];
-    const auto end=_commands.lower_bound(NSMaxRange(range));
-    for(auto i=_commands.lower_bound(range.location);i!=end;++i)
-        if(i->second.kind!=MetalICB::Kind::None)commands->push_back(i->second);
-    [_commandsLock unlock];
+- (BOOL)snapshotCommands:(NSRange)range into:(std::vector<MetalICB::Command> *)commands {
+    std::vector<std::pair<NSUInteger,MetalICB::Command>> snapshot;
+    if(![self snapshotRange:range into:snapshot])return NO;
+    for(auto &entry:snapshot)
+        if(entry.second.kind!=MetalICB::Kind::None)commands->push_back(std::move(entry.second));
+    return YES;
 }
 @end
 

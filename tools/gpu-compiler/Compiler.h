@@ -27,7 +27,23 @@ struct StageInputLayout {
 bool lowerAIRStageInput(const void *,size_t,std::vector<Entry> &,std::string &,const std::string &,
     const std::vector<FunctionConstantValue> &,const StageInputLayout &);
 bool inspectAIRStageInput(const void *,size_t,const std::string &,bool &,std::string &);
-enum class ArgumentResource : uint8_t { Constant, Buffer, Texture, Sampler };
+enum class ArgumentResource : uint8_t {
+    Constant, Buffer, Texture, Sampler, IndirectCommands, RenderPipeline, ComputePipeline
+};
+inline bool argumentPipelineResource(ArgumentResource resource) {
+    return resource == ArgumentResource::RenderPipeline || resource == ArgumentResource::ComputePipeline;
+}
+
+// Internal GPU-to-CPU ICB record. A token names a registered pipeline on
+// the destination ICB. The record never contains a GPU or CPU address.
+constexpr unsigned MaxGPUIndirectCommands = 4096;
+enum class GPUIndirectCommandKind : uint32_t { Empty, Draw, Threadgroups };
+struct GPUIndirectCommand {
+    uint32_t kind, pipelineToken;
+    uint32_t arguments[6];
+    uint32_t reserved[8];
+};
+static_assert(sizeof(GPUIndirectCommand) == 64);
 struct ArgumentBufferMember {
     unsigned index=0,offset=0,bytes=0;
     unsigned slot=UINT32_MAX,stride=0,bufferAlignment=0;

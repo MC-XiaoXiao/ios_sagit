@@ -319,7 +319,7 @@ static void reportUnsupportedMetalCall(id object,SEL selector);
 @end
 
 @class QcomMTLBinaryArchive, QcomMTLDevice, QcomMTLBuffer, QcomMTLHeap, QcomMTLHeapAllocation, QcomMTLCommandQueue, QcomMTLCommandBuffer, QcomMTLFence, QcomMTLFencePoint;
-@class QcomMTLArgumentBinding;
+@class QcomMTLArgumentBinding,QcomMTLIndirectCommandBuffer;
 @interface QcomMTLQueueEntry : NSObject
 @property (nonatomic, weak) QcomMTLCommandBuffer *buffer;
 @property (nonatomic, strong) QcomMTLCommandBuffer *submitted;
@@ -516,7 +516,8 @@ struct QcomMTLArgumentDispatch {
         if(field.slot==UINT32_MAX)return false;
         uint32_t mask=0;
         switch(field.kind) {
-            case ArgumentResource::Buffer:mask=buffers;break;
+            case ArgumentResource::Buffer:case ArgumentResource::IndirectCommands:
+            case ArgumentResource::RenderPipeline:case ArgumentResource::ComputePipeline:mask=buffers;break;
             case ArgumentResource::Texture:mask=textures;break;
             case ArgumentResource::Sampler:mask=samplers;break;
             case ArgumentResource::Constant:return false;
@@ -1011,6 +1012,7 @@ static bool visibleTableMatches(QcomMTLBuffer *,QcomMTLFunction *);
 @interface QcomMTLComputePipeline : QcomMTLObject <MTLComputePipelineState> {
 @public QcomMTLFunction *_function; NSUInteger _maxThreads; BOOL _threadgroupMultiple;
     unsigned _stageRegionBinding;
+    uint32_t _argumentICBToken;
     uint64_t _traceIdentity;
     BOOL _supportsICB;
 }
@@ -1028,6 +1030,7 @@ static bool visibleTableMatches(QcomMTLBuffer *,QcomMTLFunction *);
     GPU::Shader::RenderState _state;
     GPU::Shader::Draw _vertexInput;
     uint64_t _vertexBufferBindings;
+    uint32_t _argumentICBToken;
     uint64_t _traceIdentity;
 }
 @property (atomic, strong) NSString *label;
@@ -3676,6 +3679,28 @@ static void reportUnsupportedMetalCall(id object,SEL selector) {
 @end
 
 namespace {
+QcomMTLBuffer *gpuICBBacking(id value,QcomMTLDevice *owner,bool allocate);
+bool registerGPUPipelines(id icb,NSDictionary<NSNumber *,id> *pipelines,NSMutableArray *live);
+uint32_t gpuPipelineToken(id pipeline,ArgumentResource kind,QcomMTLDevice *owner) {
+    uint32_t *token=nullptr;
+    if(kind==ArgumentResource::RenderPipeline && [pipeline isKindOfClass:[QcomMTLRenderPipeline class]] &&
+        [(id<MTLRenderPipelineState>)pipeline supportIndirectCommandBuffers]) {
+        token=&((QcomMTLRenderPipeline *)pipeline)->_argumentICBToken;
+    } else if(kind==ArgumentResource::ComputePipeline && [pipeline isKindOfClass:[QcomMTLComputePipeline class]] &&
+        [(id<MTLComputePipelineState>)pipeline supportIndirectCommandBuffers]) {
+        token=&((QcomMTLComputePipeline *)pipeline)->_argumentICBToken;
+    }
+    if(!token || [pipeline device]!=owner)return 0;
+    @synchronized(pipeline) {
+        static std::atomic<uint64_t> nextToken{1};
+        if(!*token) {
+            const auto value=nextToken.fetch_add(1,std::memory_order_relaxed);
+            if(value>UINT32_MAX)return 0;
+            *token=uint32_t(value);
+        }
+        return *token;
+    }
+}
 QcomMTLBuffer *argumentBufferRoot(QcomMTLBuffer *buffer) {
     return buffer->_allocationRoot?:buffer;
 }
@@ -3709,9 +3734,11 @@ bool captureArgumentBindings(QcomMTLFunction *function,const GPU::Shader::Progra
             if(!plan->uses(field))continue;
             active=true;
             switch(field.kind) {
-                case ArgumentResource::Buffer:plan->indirectBuffers|=1u<<field.slot;break;
+                case ArgumentResource::Buffer:case ArgumentResource::IndirectCommands:
+                    plan->indirectBuffers|=1u<<field.slot;break;
                 case ArgumentResource::Texture:plan->indirectTextures|=1u<<field.slot;break;
                 case ArgumentResource::Sampler:plan->indirectSamplers|=1u<<field.slot;break;
+                case ArgumentResource::RenderPipeline:case ArgumentResource::ComputePipeline:
                 case ArgumentResource::Constant:break;
             }
         }
@@ -3733,6 +3760,8 @@ struct ResolvedArgumentResources {
     QcomMTLTexture * __strong textures[QGPU_COMPUTE_IMAGE_COUNT]={};
     QcomMTLSampler * __strong samplers[QGPU_COMPUTE_IMAGE_COUNT]={};
     NSUInteger offsets[ArgumentMetalSlots]={};
+    NSMutableArray * __strong indirectCommands=nil;
+    NSMutableDictionary<NSNumber *,id> * __strong pipelines=nil;
 };
 
 bool argumentTextureType(QcomMTLTexture *texture,unsigned shape) {
@@ -3755,13 +3784,14 @@ bool snapshotArgumentResources(QcomMTLBuffer *buffer,NSUInteger offset,const GPU
         for(const auto &field:layout.members) {
             if(!plan.uses(field))continue;
             auto entry=table[@(offset+field.offset)];
+            uint64_t encoded=0;
+            memcpy(&encoded,bytes+field.offset,sizeof(encoded));
+            if(!entry && !encoded && GPU::Compiler::argumentPipelineResource(field.kind))continue;
             if(!entry || entry->_kind!=field.kind)return false;
             id resource=entry->_resource;
             // Even a rejected weak load can be its last owner. The queue
             // drops this snapshot outside the commit locks.
             if(resource)[commitResources addObject:resource];
-            uint64_t encoded=0;
-            memcpy(&encoded,bytes+field.offset,sizeof(encoded));
             if(!resource || encoded!=entry->_value || [resource device]!=buffer.device)return false;
             switch(field.kind) {
                 case ArgumentResource::Buffer: {
@@ -3783,6 +3813,21 @@ bool snapshotArgumentResources(QcomMTLBuffer *buffer,NSUInteger offset,const GPU
                     QcomMTLSampler *sampler=resource;
                     if(!sampler->_argumentSamplerToken)return false;
                     resources.samplers[field.slot]=sampler;
+                    break;
+                }
+                case ArgumentResource::IndirectCommands: {
+                    auto backing=gpuICBBacking(resource,(QcomMTLDevice *)buffer.device,false);
+                    if(!backing || ![backing nativeNonVolatile])return false;
+                    if(!resources.indirectCommands)resources.indirectCommands=[NSMutableArray new];
+                    if(![resources.indirectCommands containsObject:resource])
+                        [resources.indirectCommands addObject:resource];
+                    resources.buffers[field.slot]=backing;
+                    break;
+                }
+                case ArgumentResource::RenderPipeline:case ArgumentResource::ComputePipeline: {
+                    if(!encoded || encoded>UINT32_MAX)return false;
+                    if(!resources.pipelines)resources.pipelines=[NSMutableDictionary new];
+                    resources.pipelines[@(uint32_t(encoded))]=resource;
                     break;
                 }
                 case ArgumentResource::Constant:return false;
@@ -3816,6 +3861,8 @@ bool resolveArgumentBindings(const QcomMTLArgumentDispatch &plan,ResolvedArgumen
 void keepArgumentBindings(QcomMTLOperation *operation,const QcomMTLArgumentDispatch &plan,
     const ResolvedArgumentResources &resources) {
     for(const auto &slot:plan.slots)[operation appendArgumentResource:resources.buffers[slot.logical]];
+    for(id icb in resources.indirectCommands)[operation appendArgumentResource:icb];
+    for(id pipeline in resources.pipelines.allValues)[operation appendArgumentResource:pipeline];
     for(unsigned slot=0;slot<QGPU_COMPUTE_IMAGE_COUNT;++slot) {
         if(resources.textures[slot])[operation appendArgumentResource:resources.textures[slot]];
         if(resources.samplers[slot])[operation appendArgumentResource:resources.samplers[slot]];
@@ -3841,6 +3888,8 @@ bool bindDispatchArgumentsAtCommit(QcomMTLOperation *operation,NSMutableArray *c
     }
     uint64_t elements=0;unsigned dimensions=0;
     if(!GPU::Shader::dispatchFootprint(command.dispatch,*plan.program,elements,dimensions))return false;
+    for(id icb in resources.indirectCommands)
+        if(!registerGPUPipelines(icb,resources.pipelines,commitResources))return false;
     operation.shaderPayload=[NSData dataWithBytes:&command length:bytes];
     keepArgumentBindings(operation,plan,resources);
     operation->_argumentDispatch.reset();
@@ -3950,6 +3999,7 @@ bool bindArgumentsAtCommit(QcomMTLOperation *operation,NSMutableArray *commitRes
                 return value.index==range.location+i;
             });
             id resource=objects[i];
+            uint32_t pipelineToken=0;
             bool valid=field!=_layout.members.end() && field->kind==kind;
             if(valid && resource) {
                 switch(kind) {
@@ -3966,6 +4016,13 @@ bool bindArgumentsAtCommit(QcomMTLOperation *operation,NSMutableArray *commitRes
                         valid=[resource isKindOfClass:[QcomMTLSampler class]] && [resource device]==_owner &&
                             ((QcomMTLSampler *)resource)->_argumentSamplerToken;
                         break;
+                    case ArgumentResource::IndirectCommands:
+                        valid=gpuICBBacking(resource,_owner,true)!=nil;
+                        break;
+                    case ArgumentResource::RenderPipeline:case ArgumentResource::ComputePipeline:
+                        pipelineToken=gpuPipelineToken(resource,kind,_owner);
+                        valid=pipelineToken!=0;
+                        break;
                     case ArgumentResource::Constant:valid=false;break;
                 }
             }
@@ -3981,7 +4038,7 @@ bool bindArgumentsAtCommit(QcomMTLOperation *operation,NSMutableArray *commitRes
                 if(kind==ArgumentResource::Buffer) {
                     binding->_offset=offsets[i];
                     binding->_value=((QcomMTLBuffer *)resource).gpuAddress+offsets[i];
-                } else binding->_value=nextToken.fetch_add(1,std::memory_order_relaxed);
+                } else binding->_value=pipelineToken?pipelineToken:nextToken.fetch_add(1,std::memory_order_relaxed);
                 entries[i]=binding;resources[i]=resource;
             }
         }
@@ -4018,6 +4075,27 @@ bool bindArgumentsAtCommit(QcomMTLOperation *operation,NSMutableArray *commitRes
 }
 - (void)setSamplerStates:(const id<MTLSamplerState>[])samplers withRange:(NSRange)range {
     [self setResources:samplers offsets:nullptr range:range kind:ArgumentResource::Sampler];
+}
+- (void)setRenderPipelineState:(id<MTLRenderPipelineState>)pipeline atIndex:(NSUInteger)index {
+    const id<MTLRenderPipelineState> values[]={pipeline};
+    [self setRenderPipelineStates:values withRange:NSMakeRange(index,1)];
+}
+- (void)setRenderPipelineStates:(const id<MTLRenderPipelineState>[])pipelines withRange:(NSRange)range {
+    [self setResources:pipelines offsets:nullptr range:range kind:ArgumentResource::RenderPipeline];
+}
+- (void)setComputePipelineState:(id<MTLComputePipelineState>)pipeline atIndex:(NSUInteger)index {
+    const id<MTLComputePipelineState> values[]={pipeline};
+    [self setComputePipelineStates:values withRange:NSMakeRange(index,1)];
+}
+- (void)setComputePipelineStates:(const id<MTLComputePipelineState>[])pipelines withRange:(NSRange)range {
+    [self setResources:pipelines offsets:nullptr range:range kind:ArgumentResource::ComputePipeline];
+}
+- (void)setIndirectCommandBuffer:(id<MTLIndirectCommandBuffer>)buffer atIndex:(NSUInteger)index {
+    const id<MTLIndirectCommandBuffer> values[]={buffer};
+    [self setIndirectCommandBuffers:values withRange:NSMakeRange(index,1)];
+}
+- (void)setIndirectCommandBuffers:(const id<MTLIndirectCommandBuffer>[])buffers withRange:(NSRange)range {
+    [self setResources:buffers offsets:nullptr range:range kind:ArgumentResource::IndirectCommands];
 }
 - (id<MTLArgumentEncoder>)newArgumentEncoderForBufferAtIndex:(NSUInteger)index {
     // A flat Tier 1 layout has no child argument buffer at any resource index.
@@ -4150,6 +4228,9 @@ static MTLArgument *reflectArgumentBuffer(const GPU::Compiler::ArgumentBufferLay
                 break;
             }
             case ArgumentResource::Sampler:member->_type=MTLDataTypeSampler;break;
+            case ArgumentResource::RenderPipeline:member->_type=MTLDataTypeRenderPipeline;break;
+            case ArgumentResource::ComputePipeline:member->_type=MTLDataTypeComputePipeline;break;
+            case ArgumentResource::IndirectCommands:member->_type=MTLDataTypeIndirectCommandBuffer;break;
             case ArgumentResource::Constant:member->_type=MTLDataType(field.metalDataType);break;
         }
         [members addObject:member];
@@ -6495,8 +6576,8 @@ static bool makeBlitDispatch(const GPU::Blit::ComputePlan &plan,GPU::Shader::Dis
                     @try {status=[_queue executeEvent:operation];}
                     @finally {[_queue->_owner->_transportLock lock];_queue->_executing=self;publishCPU();}
                 } else if(operation.icbAction) {
-                    // ICB tables are CPU records. The point at which the
-                    // table is read or changed is still command-stream ordered.
+                    // Both CPU records and GPU-written records are read at
+                    // an ordered command-stream point after native completion.
                     if(operation.source && !operation->_indirectDrawToken) {
                         status=[_queue execute:operation];
                         if(!status)operation->_indirectDrawToken=_queue->_completions.issued();
@@ -6953,8 +7034,7 @@ bool snapshotICB(NSArray *resources,NSRange range,const uint32_t *indirect,std::
     auto buffer=(QcomMTLIndirectCommandBuffer *)resources.firstObject;
     if(indirect)range=NSMakeRange(indirect[0],indirect[1]);
     if(!buffer || ![buffer nativeNonVolatile] || !validRange(buffer.size,range.location,range.length))return false;
-    [buffer snapshotCommands:range into:&commands];
-    return true;
+    return [buffer snapshotCommands:range into:&commands];
 }
 }
 
@@ -8889,7 +8969,7 @@ bool snapshotICB(NSArray *resources,NSRange range,const uint32_t *indirect,std::
     [_buffer recordICBAction:^NSError *(NSArray *resources,const uint32_t *,QcomMTLCommandBuffer **) {
         auto input=(QcomMTLIndirectCommandBuffer *)resources[0],output=(QcomMTLIndirectCommandBuffer *)resources[1];
         if(![input nativeNonVolatile] || ![output nativeNonVolatile])return icbError(@"Indirect command copy buffer is unavailable");
-        [input copyCommands:range to:output atIndex:index];return nil;
+        return [input copyCommands:range to:output atIndex:index]?nil:icbError(@"Invalid GPU-generated indirect command copy");
     } resources:@[source,destination] argumentBuffer:nil offset:0];
 }
 - (void)optimizeIndirectCommandBuffer:(id<MTLIndirectCommandBuffer>)value withRange:(NSRange)range {

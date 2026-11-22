@@ -4,6 +4,37 @@ namespace {
 constexpr unsigned MaxArgumentBufferBytes=4096;
 constexpr unsigned MaxArgumentBufferFields=64;
 
+enum class AIRCommandOperation { Unsupported, Size, SetRenderPipeline, SetComputePipeline, Draw, Threadgroups };
+
+AIRCommandOperation airCommandOperation(const std::string &name) {
+    if(name=="air.get_size_command_buffer")return AIRCommandOperation::Size;
+    if(name=="air.set_pipeline_state_render_command")return AIRCommandOperation::SetRenderPipeline;
+    if(name=="air.set_pipeline_state_compute_command")return AIRCommandOperation::SetComputePipeline;
+    if(name=="air.draw_primitives_render_command")return AIRCommandOperation::Draw;
+    if(name=="air.concurrent_dispatch_threadgroups_compute_command")return AIRCommandOperation::Threadgroups;
+    return AIRCommandOperation::Unsupported;
+}
+
+void argumentCommandUses(LLVMValueRef value,ArgumentResource kind) {
+    for(auto use=LLVMGetFirstUse(value);use;use=LLVMGetNextUse(use)) {
+        auto instruction=LLVMGetUser(use);
+        if(!LLVMIsACallInst(instruction))fail("argument-buffer command resource escapes");
+        auto callee=LLVMGetCalledValue(instruction);
+        if(!LLVMIsAFunction(callee) || LLVMCountBasicBlocks(callee))fail("argument-buffer command resource escapes");
+        const auto operation=airCommandOperation(name(callee));
+        unsigned operand=0;
+        if(kind==ArgumentResource::RenderPipeline && operation==AIRCommandOperation::SetRenderPipeline)operand=2;
+        else if(kind==ArgumentResource::ComputePipeline && operation==AIRCommandOperation::SetComputePipeline)operand=2;
+        else if(kind!=ArgumentResource::IndirectCommands || operation==AIRCommandOperation::Unsupported)
+            fail("argument-buffer command resource type");
+        const unsigned count=LLVMGetNumArgOperands(instruction);
+        if(operand>=count || LLVMGetOperand(instruction,operand)!=value)
+            fail("argument-buffer command resource operand");
+        for(unsigned i=0;i<count;++i)
+            if(i!=operand && LLVMGetOperand(instruction,i)==value)fail("argument-buffer command resource operand");
+    }
+}
+
 struct AIRArgumentBufferPlan {
     std::vector<ArgumentBufferLayout> layouts;
     std::map<LLVMValueRef,ArgumentBufferMember> resourceLoads;
@@ -71,8 +102,10 @@ void argumentBufferUses(LLVMTargetDataRef layout,LLVMValueRef argument,
                 const auto space=LLVMGetPointerAddressSpace(type);
                 const bool validSpace=field->kind==ArgumentResource::Texture?space==1:
                     field->kind==ArgumentResource::Sampler?space==2:
-                    space==1 || (space==2 && field->readOnly);
+                    field->kind==ArgumentResource::Buffer?space==1 || (space==2 && field->readOnly):space==1;
                 if(item.second!=field->offset || bytes!=field->bytes || !validSpace)fail("argument-buffer resource address space");
+                if(field->kind==ArgumentResource::IndirectCommands || argumentPipelineResource(field->kind))
+                    argumentCommandUses(user,field->kind);
                 if(loads[field->index].size()>=1024)fail("argument-buffer resource load limit");
                 loads[field->index].push_back(user);
             }
@@ -151,6 +184,17 @@ AIRArgumentBufferPlan airArgumentBufferPlan(LLVMValueRef function,LLVMTargetData
                     if(text(field(description,"air.arg_type_name"))!="sampler")
                         fail("argument-buffer sampler type");
                     member.kind=ArgumentResource::Sampler;
+                } else if(has(description,"air.command_buffer") || has(description,"air.render_pipeline_state") ||
+                          has(description,"air.compute_pipeline_state")) {
+                    auto type=text(field(description,"air.arg_type_name"));
+                    if(stage!=Shader::Compute || type!=spelling)fail("argument-buffer command resource stage or type");
+                    if(type=="command_buffer" && has(description,"air.command_buffer"))
+                        member.kind=ArgumentResource::IndirectCommands;
+                    else if(type=="render_pipeline_state" && has(description,"air.render_pipeline_state"))
+                        member.kind=ArgumentResource::RenderPipeline;
+                    else if(type=="compute_pipeline_state" && has(description,"air.compute_pipeline_state"))
+                        member.kind=ArgumentResource::ComputePipeline;
+                    else fail("argument-buffer command resource type");
                 } else {
                     if(!has(description,"air.buffer") ||
                         (!has(description,"air.read") && !has(description,"air.read_write") && !has(description,"air.write")))
@@ -194,7 +238,9 @@ AIRArgumentBufferPlan airArgumentBufferPlan(LLVMValueRef function,LLVMTargetData
         for(auto &member:buffer.members) {
             auto loaded=loads.find(member.index);
             if(loaded==loads.end())continue;
-            if(member.kind==ArgumentResource::Buffer) {
+            if(argumentPipelineResource(member.kind)) {
+                member.slot=buffer.binding;
+            } else if(member.kind==ArgumentResource::Buffer || member.kind==ArgumentResource::IndirectCommands) {
                 unsigned logical=QGPU_METAL_BUFFER_BINDING_COUNT;
                 do {
                     if(!logical)fail("argument-buffer logical slot limit");

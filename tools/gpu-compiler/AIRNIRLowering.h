@@ -19,7 +19,7 @@ double elapsed(Clock::time_point a, Clock::time_point b) {
     return std::chrono::duration<double, std::milli>(b - a).count();
 }
 struct NV {
-    enum Kind { Data, Matrix, Pointer, Private, Texture, Sampler, ReadSampler, Aggregate, Unavailable } kind = Data;
+    enum Kind { Data, Matrix, Pointer, Private, Texture, Sampler, ReadSampler, IndirectCommands, RenderPipeline, ComputePipeline, Aggregate, Unavailable } kind = Data;
     nir_def *def = nullptr;
     nir_variable *cell = nullptr;
     LLVMValueRef root = nullptr;
@@ -172,7 +172,11 @@ class Direct {
         }
         if (!target.cell)
             fail("NIR missing SSA storage");
-        auto value = target.kind == NV::Pointer ? pointerPayload(source) : read(source);
+        nir_def *value;
+        if(target.kind==NV::RenderPipeline || target.kind==NV::ComputePipeline) {
+            if(target.kind!=source.kind || !source.def)fail("NIR pipeline token assignment");
+            value=source.def;
+        } else value=target.kind==NV::Pointer?pointerPayload(source):read(source);
         nir_store_var(&b, target.cell, value, (1u << value->num_components) - 1);
     }
     void set(LLVMValueRef i, NV v) {
@@ -1286,6 +1290,7 @@ class Direct {
         ++reflection.varyingCount;
         return var;
     }
+    bool indirectCommandCall(LLVMValueRef i, const std::string &name);
     void call(LLVMValueRef i);
     void instruction(LLVMValueRef i);
     void interface(LLVMValueRef metadata);
@@ -1397,10 +1402,10 @@ void Direct::interface(LLVMValueRef metadata) {
                 if(member.unsignedInteger)reflection.imageUintMask|=1u<<member.slot;
             } else if(member.kind==ArgumentResource::Sampler) {
                 samplers[instruction]=member.slot;
-            } else {
+            } else if(!argumentPipelineResource(member.kind)) {
                 const unsigned slot=bufferSlots.physical(member.slot);
                 const unsigned stride=member.stride==2 || member.stride==8 || member.stride==16?member.stride:4;
-                rootIDs[instruction]=rootIDs.size()+1;
+                if(member.kind==ArgumentResource::Buffer)rootIDs[instruction]=rootIDs.size()+1;
                 buffers[instruction]={slot,stride,member.readOnly};
                 reflection.strides[slot]=stride;
             }
@@ -1714,6 +1719,66 @@ void Direct::interface(LLVMValueRef metadata) {
     if (seen.size() != LLVMCountParams(f))
         fail("NIR incomplete arguments");
 }
+bool Direct::indirectCommandCall(LLVMValueRef i, const std::string &name) {
+    const auto operation=airCommandOperation(name);
+    if(operation==AIRCommandOperation::Unsupported)return false;
+    const bool renderPipeline=operation==AIRCommandOperation::SetRenderPipeline;
+    const bool computePipeline=operation==AIRCommandOperation::SetComputePipeline;
+    const bool draw=operation==AIRCommandOperation::Draw;
+    const bool dispatch=operation==AIRCommandOperation::Threadgroups;
+    const bool size=operation==AIRCommandOperation::Size;
+    const unsigned count=size?1u:draw?7u:dispatch?4u:3u;
+    if(stage!=Shader::Compute || LLVMGetNumArgOperands(i)!=count ||
+        (size?!integer(LLVMTypeOf(i),32):LLVMGetTypeKind(LLVMTypeOf(i))!=LLVMVoidTypeKind))
+        fail("NIR indirect command signature or stage");
+    const auto icb=get(LLVMGetOperand(i,0));
+    if(icb.kind!=NV::IndirectCommands)fail("NIR indirect command requires an encoded command buffer");
+    const unsigned slot=physicalBuffer(icb,!size);
+    auto records=nir_ushr_imm(&b,nir_get_ssbo_size(&b,u(slot)),6);
+    if(size) {
+        set(i,records);
+        return true;
+    }
+    const auto indexType=LLVMTypeOf(LLVMGetOperand(i,1));
+    if(!integer(indexType,32))fail("NIR indirect command index type");
+    auto index=arg(i,1);
+    // Validate the entire record before calculating its byte address.
+    auto limit=nir_umin(&b,records,u(MaxGPUIndirectCommands));
+    nir_push_if(&b,nir_ult(&b,index,limit));
+    auto address=nir_imul_imm(&b,index,sizeof(GPUIndirectCommand));
+    auto store=[&](unsigned offset,nir_def *value) {
+        nir_store_ssbo(&b,value,u(slot),nir_iadd_imm(&b,address,offset),
+            .write_mask=1,.access=ACCESS_COHERENT,.align_mul=4);
+    };
+    if(renderPipeline || computePipeline) {
+        const auto pipeline=get(LLVMGetOperand(i,2));
+        if(pipeline.kind!=(renderPipeline?NV::RenderPipeline:NV::ComputePipeline))
+            fail("NIR indirect command pipeline type");
+        store(offsetof(GPUIndirectCommand,pipelineToken),nir_load_var(&b,pipeline.cell));
+    } else {
+        constexpr auto start=offsetof(GPUIndirectCommand,arguments);
+        if(draw) {
+            for(unsigned field=2;field<count;++field) {
+                if(!integer(LLVMTypeOf(LLVMGetOperand(i,field)),32))fail("NIR indirect draw operand");
+                store(start+(field-2)*4,arg(i,field));
+            }
+            store(start+5*4,u(0));
+        } else {
+            for(unsigned vector=0;vector<2;++vector) {
+                auto type=LLVMTypeOf(LLVMGetOperand(i,vector+2));
+                if(lanes(type)!=3 || !integer(scalar(type),32))fail("NIR indirect dispatch dimensions");
+                auto dimensions=arg(i,vector+2);
+                for(unsigned component=0;component<3;++component)
+                    store(start+(vector*3+component)*4,c(dimensions,component));
+            }
+        }
+        store(offsetof(GPUIndirectCommand,kind),u(uint32_t(draw?GPUIndirectCommandKind::Draw:
+            GPUIndirectCommandKind::Threadgroups)));
+    }
+    nir_pop_if(&b,nullptr);
+    return true;
+}
+
 void Direct::call(LLVMValueRef i) {
     auto function = LLVMGetCalledValue(i);
     auto n = name(function);
@@ -1721,6 +1786,7 @@ void Direct::call(LLVMValueRef i) {
     auto t = LLVMTypeOf(i);
     if (!LLVMIsAFunction(function) || LLVMCountBasicBlocks(function))
         fail("NIR indirect/uninlined call");
+    if(indirectCommandCall(i,n))return;
     if (n.rfind("llvm.lifetime.", 0) == 0 || n.rfind("llvm.dbg.", 0) == 0)
         return;
     if(n=="air.quad_shuffle_xor.v4f16") {
@@ -2388,6 +2454,14 @@ void Direct::instruction(LLVMValueRef i) {
                 case ArgumentResource::Texture:resource.kind=NV::Texture;break;
                 case ArgumentResource::Sampler:resource.kind=NV::Sampler;break;
                 case ArgumentResource::Buffer:resource.kind=NV::Pointer;resource.def=addr(0);break;
+                case ArgumentResource::IndirectCommands:resource.kind=NV::IndirectCommands;break;
+                case ArgumentResource::RenderPipeline:case ArgumentResource::ComputePipeline: {
+                    auto parent=pointerOffset(get(LLVMGetOperand(i,0)));
+                    if(parent.kind!=NV::Pointer || !parent.root)fail("NIR indirect pipeline argument address");
+                    resource.kind=member->second.kind==ArgumentResource::RenderPipeline?NV::RenderPipeline:NV::ComputePipeline;
+                    resource.def=ssboLoad(physicalBuffer(parent,false),c(parent.def,0),1,32);
+                    break;
+                }
                 case ArgumentResource::Constant:fail("NIR inline field resolved as a resource");
             }
             set(i,resource);
@@ -2704,7 +2778,14 @@ void Direct::flow() {
     for (auto at : live)
         for (auto i = LLVMGetFirstInstruction(blocks[at]); i; i = LLVMGetNextInstruction(i)) {
             auto type = LLVMTypeOf(i);
-            if (LLVMGetTypeKind(type) != LLVMVoidTypeKind && LLVMGetTypeKind(type) != LLVMPointerTypeKind)
+            auto resource=argumentResources.find(i);
+            if(resource!=argumentResources.end() && argumentPipelineResource(resource->second.kind)) {
+                NV pipeline;
+                pipeline.kind=resource->second.kind==ArgumentResource::RenderPipeline?NV::RenderPipeline:NV::ComputePipeline;
+                pipeline.cell=nir_local_variable_create(b.impl,glsl_uint_type(),"pipeline_token");
+                if(initializeSSA)nir_store_var(&b,pipeline.cell,u(0),1);
+                values[i]=pipeline;
+            } else if (LLVMGetTypeKind(type) != LLVMVoidTypeKind && LLVMGetTypeKind(type) != LLVMPointerTypeKind)
                 values[i] = reserve(type);
         }
     std::map<LLVMValueRef, std::set<LLVMValueRef>> provenance;
