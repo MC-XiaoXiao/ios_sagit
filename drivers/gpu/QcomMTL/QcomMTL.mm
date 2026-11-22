@@ -2020,6 +2020,7 @@ QCOM_FALSE_QUERY(supportsPrimitiveMotionBlur)
 
 - (BOOL)supportsFamily:(MTLGPUFamily)family { (void)family; return NO; }
 - (BOOL)supportsTextureSampleCount:(NSUInteger)count { return count==1 || count==2 || count==4; }
+- (BOOL)supportsVertexAmplificationCount:(NSUInteger)count { return count==1; }
 - (NSUInteger)minimumLinearTextureAlignmentForPixelFormat:(MTLPixelFormat)format {
     auto alignment=GPU::MetalTexture::linearTextureAlignment(nativeColorFormat(format));
     if(!alignment)[NSException raise:NSInvalidArgumentException format:@"Unsupported linear texture pixel format"];

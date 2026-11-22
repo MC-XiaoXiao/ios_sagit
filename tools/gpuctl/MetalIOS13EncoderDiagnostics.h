@@ -121,7 +121,12 @@ static int metalIOS13EncoderTest(id<MTLDevice> device) {
     auto pd=[MTLRenderPipelineDescriptor new];pd.vertexFunction=[library newFunctionWithName:@"position"];
     pd.fragmentFunction=[library newFunctionWithName:@"color"];pd.colorAttachments[0].pixelFormat=color.pixelFormat;
     pd.depthAttachmentPixelFormat=pd.stencilAttachmentPixelFormat=td.pixelFormat;
+    if([device supportsVertexAmplificationCount:0] || ![device supportsVertexAmplificationCount:1] ||
+        [device supportsVertexAmplificationCount:2] || device.programmableSamplePositionsSupported)return 1;
+    pd.maxVertexAmplificationCount=1;
     auto pipeline=[device newRenderPipelineStateWithDescriptor:pd error:&error];
+    MTLRenderPipelineDescriptor *multiview=[pd copy];multiview.maxVertexAmplificationCount=2;
+    if([device newRenderPipelineStateWithDescriptor:multiview error:nullptr])return 1;
     auto ds=[MTLDepthStencilDescriptor new];ds.depthCompareFunction=MTLCompareFunctionAlways;ds.depthWriteEnabled=YES;
     auto state=[device newDepthStencilStateWithDescriptor:ds];
     const float points[]={-1,-1,0.25f,1,3,-1,0.75f,1,-1,3,0.25f,1};
@@ -156,6 +161,8 @@ static int metalIOS13EncoderTest(id<MTLDevice> device) {
         [encoder useHeap:heap stages:MTLRenderStageVertex];
         [encoder useResource:vertices usage:MTLResourceUsageRead stages:MTLRenderStageVertex];
         [encoder setVertexBuffer:vertices offset:0 atIndex:0];
+        const MTLVertexAmplificationViewMapping identity{};
+        [encoder setVertexAmplificationCount:1 viewMappings:phase?&identity:nullptr];
         [encoder setDepthClipMode:MTLDepthClipModeClip];[encoder setDepthBias:0 slopeScale:phase==1?2:0 clamp:0.125f];
         [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
         [encoder setColorStoreAction:MTLStoreActionStore atIndex:0];
@@ -185,6 +192,6 @@ static int metalIOS13EncoderTest(id<MTLDevice> device) {
         fprintf(stderr,"Late store/depth bias/plane copy GPU mismatch: depth=%g/%g/%g stencil=%u rgba=%u,%u,%u,%u\n",
             firstDepth,biased,lastDepth,static_cast<const uint8_t *>(readStencil.contents)[center],pixel[0],pixel[1],pixel[2],pixel[3]);return 1;
     }
-    puts("iOS 13 Metal encoders: queue finish, native fence, resource lifetime, late stores, depth bias and planar copy passed");
+    puts("iOS 13 Metal encoders: queue finish, native fence, resource lifetime, late stores, depth bias, planar copy and identity vertex amplification passed");
     return 0;
 }
