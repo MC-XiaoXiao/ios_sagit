@@ -1517,16 +1517,20 @@ static void reportFaultBindings(const QcomGPUBuffer &ib,unsigned words,unsigned 
             const auto address=uint64_t(low)|(uint64_t(high)<<32);
             const bool samePage=(address>>12)==(far>>12);
             const bool inRoot=backing && address>=backing->address && address-backing->address<backing->length;
-            if(!address || (!samePage && !inRoot) || reports==8)return;
+            if(!address || (!samePage && !inRoot) || reports==8)return false;
             ++reports;
             IOLog("QcomGPU: fault binding seq=%u ib=%llx word=%u kind=%s slot=%u va=%llx far-offset=%c%llx\n",
                 sequence,ib.address,offset,kind,slot,address,far<address?'-':'+',far<address?address-far:far-address);
+            return true;
         };
         if(opcode==0x30 && count>=3) {
             const auto source=(payload[0]>>16)&3,block=(payload[0]>>18)&15,kind=payload[1]&3;
             if(source==2)report("load-state",block,payload[1]&~3u,payload[2]);
-            if(source==0 && kind==1 && count==15 && (block==0 || block==4 || block==5))
-                report("texture",payload[0]&0x3fffu,payload[7],payload[8]&A5XX_TEX_CONST_5_BASE_HI__MASK);
+            if(source==0 && kind==1 && count==15 && (block==0 || block==4 || block==5) &&
+                report("texture",payload[0]&0x3fffu,payload[7],payload[8]&A5XX_TEX_CONST_5_BASE_HI__MASK)) {
+                IOLog("QcomGPU: fault texture seq=%u word=%u block=%u slot=%u desc=%08x,%08x,%08x,%08x,%08x,%08x\n",
+                    sequence,offset,block,payload[0]&0x3fffu,payload[3],payload[4],payload[5],payload[6],payload[7],payload[8]);
+            }
             if(source==0 && kind==2 && (block==14 || block==15))
                 for(unsigned i=3;i+1<count;i+=2)report("ssbo",(i-3)/2,payload[i],payload[i+1]);
         } else if(opcode==0x38 && count==7)report("indices",0,payload[4],payload[5]);
@@ -1597,6 +1601,14 @@ __attribute__((noinline,minsize)) void QcomGPU::reportContextFault()
                 job.sequence,i,root.fallback,planned);
         }
         if((active || selected) && nearest && distance)describe("nearest",nearestIndex,job.buffers[nearestIndex],true);
+        if(nearest && job.native)for(unsigned i=0;i<job.native->resourceCount;++i) {
+            auto *resource=OSDynamicCast(QcomGPUResource,job.native->resources[i]);
+            auto *view=resource?resource->buffer():nullptr;
+            if(!view || view->backing()!=nearest)continue;
+            const auto *s=resource->surfaceInfo();
+            if(s)IOLog("QcomGPU: fault IOSurface seq=%u index=%u id=%u width=%u height=%u pitch=%u cpp=%u format=%x offset=%llx bytes=%llx\n",
+                job.sequence,i,s->id,s->width,s->height,s->rowBytes,s->bytesPerElement,s->pixelFormat,s->offset,s->allocationBytes);
+        }
         if(job.commandBuffers && job.commandList) {
             const auto *list=static_cast<const Adreno::IndirectBuffer *>(job.commandList->getBytesNoCopy());
             for(unsigned i=0;i<job.commandBuffers->getCount();++i) {
