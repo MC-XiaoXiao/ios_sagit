@@ -575,6 +575,7 @@ public:
 }
 - (instancetype)initWithBuffer:(QcomMTLCommandBuffer *)buffer;
 - (void)fence:(id<MTLFence>)fence signal:(BOOL)signal;
+- (void)appendParallelScope:(QcomMTLEncoderScope *)scope;
 - (void)finish;
 @end
 
@@ -707,6 +708,7 @@ public:
 }
 @property (atomic, copy) NSString *label;
 - (instancetype)initWithQueue:(QcomMTLCommandQueue *)queue retainedReferences:(BOOL)retained;
+- (instancetype)initParallelRecordingFor:(QcomMTLCommandBuffer *)owner;
 - (void)setResponsibleTaskIDs:(const uint32_t *)ids count:(uint32_t)count;
 - (void)retainInternalResource:(id)resource;
 - (QcomMTLBuffer *)newInlineSnapshot:(const void *)bytes length:(NSUInteger)length;
@@ -967,13 +969,16 @@ static bool visibleTableMatches(QcomMTLBuffer *,QcomMTLFunction *);
     NSUInteger _width,_height;
     GPU::RenderPass::Description _renderPass;
     NSUInteger _passStart,_passDrawStart;
-    BOOL _gmemCandidate;
+    BOOL _gmemCandidate, _parallelChild;
     uint32_t _gmemMode,_framebufferReadMask;
     uint64_t _encodingBegin,_drawEncodingTicks,_inlineEncodingTicks;
 }
 @property (atomic, copy) NSString *label;
 - (NSArray *)copyLiveBindings;
 - (instancetype)initWithBuffer:(QcomMTLCommandBuffer *)buffer descriptor:(MTLRenderPassDescriptor *)descriptor rejection:(NSString *__autoreleasing *)rejection;
+- (instancetype)initWithParallelPass:(QcomMTLRenderEncoder *)pass;
+- (QcomMTLRenderEncoder *)newParallelChild;
+- (BOOL)appendParallelChild:(QcomMTLRenderEncoder *)child;
 - (void)encodeDraw:(MTLPrimitiveType)primitive start:(NSUInteger)start count:(NSUInteger)count
     instances:(NSUInteger)instances baseInstance:(NSUInteger)baseInstance
     indices:(QcomMTLBuffer *)indices indexSize:(NSUInteger)indexSize offset:(NSUInteger)indexOffset baseVertex:(NSInteger)baseVertex;
@@ -981,6 +986,15 @@ static bool visibleTableMatches(QcomMTLBuffer *,QcomMTLFunction *);
     instances:(NSUInteger)instances baseInstance:(NSUInteger)baseInstance
     indices:(QcomMTLBuffer *)indices indexSize:(NSUInteger)indexSize offset:(NSUInteger)indexOffset baseVertex:(NSInteger)baseVertex
     indirectBuffer:(QcomMTLBuffer *)arguments indirectOffset:(NSUInteger)argumentOffset;
+@end
+
+@interface QcomMTLParallelRenderEncoder : QcomMTLObject <MTLParallelRenderCommandEncoder> {
+    QcomMTLRenderEncoder *_pass;
+    NSMutableArray<QcomMTLRenderEncoder *> *_children;
+    BOOL _ended;
+}
+@property (atomic, copy) NSString *label;
+- (instancetype)initWithPass:(QcomMTLRenderEncoder *)pass;
 @end
 
 namespace {
@@ -2422,6 +2436,13 @@ QCOM_FALSE_QUERY(supportsPrimitiveMotionBlur)
         if(!contains(list)) {MetalLifetime::Reference<QcomMTLFence *> reference;reference.set((QcomMTLFence *)fence,_buffer.retainedReferences);list.push_back(reference);}
     }
     [_buffer->_condition unlock];
+}
+- (void)appendParallelScope:(QcomMTLEncoderScope *)scope {
+    // Child encoders share the parent's pass boundaries. Creation order is
+    // also the order used to validate a same-pass wait after an update.
+    for(const auto &reference:scope->_waits)[self fence:reference.get() signal:NO];
+    for(const auto &reference:scope->_updates)[self fence:reference.get() signal:YES];
+    scope->_waits.clear();scope->_updates.clear();
 }
 - (void)finish {
     [_buffer->_condition lock];
@@ -4931,6 +4952,14 @@ static bool makeBlitDispatch(const GPU::Blit::ComputePlan &plan,GPU::Shader::Dis
     _scheduledHandlers = [NSMutableArray new]; _completedHandlers = [NSMutableArray new]; _hasCapacity = YES;
     return self;
 }
+- (instancetype)initParallelRecordingFor:(QcomMTLCommandBuffer *)owner {
+    if(!(self=[super init]))return nil;
+    // A child records independently and never enters queue admission.
+    _queue=owner->_queue;_retainedReferences=owner->_retainedReferences;_timingIdentity=owner->_timingIdentity;
+    _ownedResources=[NSMutableArray new];_condition=[NSCondition new];_operations=[NSMutableArray new];
+    _encoderActive=YES;
+    return _ownedResources && _condition && _operations?self:nil;
+}
 - (void)dealloc {
     if(_gpuTiming)_gpuTiming->release();
     if (_hasCapacity) dispatch_semaphore_signal(_queue->_capacity);
@@ -5789,6 +5818,16 @@ static bool makeBlitDispatch(const GPU::Blit::ComputePlan &plan,GPU::Shader::Dis
         [self fail:failure(detail)]; }
     return encoder;
 }
+- (id<MTLParallelRenderCommandEncoder>)parallelRenderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)descriptor {
+    auto *pass=(QcomMTLRenderEncoder *)[self renderCommandEncoderWithDescriptor:descriptor];
+    if(!pass)return nil;
+    auto *encoder=[[QcomMTLParallelRenderEncoder alloc] initWithPass:pass];
+    if(!encoder) {
+        [self fail:failure(@"Could not allocate a parallel render encoder",MTLCommandBufferErrorOutOfMemory)];
+        [pass endEncoding];
+    }
+    return encoder;
+}
 - (id<MTLComputeCommandEncoder>)computeCommandEncoder {
     [_condition lock];
     if (_encoderActive || _status >= MTLCommandBufferStatusCommitted || _error) {
@@ -6505,6 +6544,63 @@ bool resolvesStoreAction(MTLStoreAction action) {
     _passDrawStart=_buffer->_operations.count;
     return self;
 }
+- (instancetype)initWithParallelPass:(QcomMTLRenderEncoder *)pass {
+    if(!(self=[super init]))return nil;
+    _buffer=[[QcomMTLCommandBuffer alloc] initParallelRecordingFor:pass->_buffer];
+    if(!_buffer)return nil;
+    _scope=[[QcomMTLEncoderScope alloc] initWithBuffer:_buffer];
+    _tileEncoder=[[QcomMTLComputeEncoder alloc] initWithBuffer:_buffer];
+    if(!_scope || !_tileEncoder)return nil;
+    _parallelChild=YES;
+    _width=pass->_width;_height=pass->_height;_samples=pass->_samples;
+    _tileWidth=pass->_tileWidth;_tileHeight=pass->_tileHeight;
+    _scissor=pass->_scissor;_viewport=pass->_viewport;_state=pass->_state;_depthStencil=pass->_depthStencil;
+    _gmemCandidate=pass->_gmemCandidate;_memorylessAttachments=pass->_memorylessAttachments;
+    memcpy(_attachments,pass->_attachments,sizeof(_attachments));
+    for(unsigned i=0;i<QGPU_COLOR_TARGET_COUNT;++i)_targets[i]=pass->_targets[i];
+    _depth=pass->_depth;_stencil=pass->_stencil;_visibility=pass->_visibility;
+    if(pass->_encodingBegin)_encodingBegin=mach_absolute_time();
+    return self;
+}
+- (QcomMTLRenderEncoder *)newParallelChild {
+    auto *child=[[QcomMTLRenderEncoder alloc] initWithParallelPass:self];
+    if(!child)[_buffer fail:failure(@"Could not allocate a parallel render child",MTLCommandBufferErrorOutOfMemory)];
+    return child;
+}
+- (BOOL)appendParallelChild:(QcomMTLRenderEncoder *)child {
+    auto *recording=child->_buffer;
+    [recording->_condition lock];
+    const BOOL active=recording->_encoderActive;
+    NSError *error=recording->_error;
+    [recording->_condition unlock];
+    if(active || error) {
+        [_buffer fail:active?failure(@"End all child render encoders before ending the parallel pass"):error];
+        return NO;
+    }
+    for(auto offset:child->_visibilityOffsets)if(!_visibilityOffsets.insert(offset).second) {
+        [_buffer fail:failure(@"Visibility offsets must be unique across the parallel pass",MTLCommandBufferErrorInvalidResource)];
+        return NO;
+    }
+    [_scope appendParallelScope:child->_scope];
+    [_buffer->_condition lock];
+    [_buffer->_operations addObjectsFromArray:recording->_operations];
+    [_buffer->_ownedResources addObjectsFromArray:recording->_ownedResources];
+    if(recording->_resourceDeclarations.count) {
+        if(!_buffer->_resourceDeclarations)_buffer->_resourceDeclarations=[NSMutableArray new];
+        [_buffer->_resourceDeclarations addObjectsFromArray:recording->_resourceDeclarations];
+    }
+    _buffer->_writesDrawable|=recording->_writesDrawable;
+    [_buffer->_condition unlock];
+    [recording->_operations removeAllObjects];
+    [recording->_ownedResources removeAllObjects];
+    [recording->_resourceDeclarations removeAllObjects];
+    recording->_inlinePage=nil;
+    _gmemCandidate&=child->_gmemCandidate;
+    _framebufferReadMask|=child->_framebufferReadMask;
+    _drawEncodingTicks+=child->_drawEncodingTicks;
+    _inlineEncodingTicks+=child->_inlineEncodingTicks;
+    return YES;
+}
 - (id<MTLDevice>)device { return _buffer.device; }
 - (void)setVisibilityResultMode:(MTLVisibilityResultMode)mode offset:(NSUInteger)offset {
     checkEncoder(_ended);
@@ -6557,6 +6653,12 @@ bool resolvesStoreAction(MTLStoreAction action) {
 }
 - (void)endEncoding {
     checkEncoder(_ended);
+    if(_parallelChild) {
+        if(![self copyLiveBindings])[_buffer fail:failure(@"An unretained render binding expired",MTLCommandBufferErrorInvalidResource)];
+        [self clearBindings];
+        finishEncoder(_buffer,_ended);
+        return;
+    }
     MetalTimingScope timing(_buffer->_queue->_owner,GPU::MetalTiming::RenderEncoding,_buffer->_timingIdentity);
     timing.record.begin=_encodingBegin;timing.record.detail=_drawEncodingTicks;timing.record.argument=_inlineEncodingTicks;
     MetalTimingScope finishTiming(_buffer->_queue->_owner,GPU::MetalTiming::RenderEnd,_buffer->_timingIdentity);
@@ -6642,7 +6744,7 @@ bool resolvesStoreAction(MTLStoreAction action) {
 }
 - (void)setStoreAction:(MTLStoreAction)action attachment:(NSUInteger)index {
     checkEncoder(_ended);
-    if(index>=QGPU_COLOR_TARGET_COUNT+2 || action>=MTLStoreActionUnknown ||
+    if(_parallelChild || index>=QGPU_COLOR_TARGET_COUNT+2 || action>=MTLStoreActionUnknown ||
         (action!=MTLStoreActionDontCare && (!_attachments[index].resource || (_memorylessAttachments&(1u<<index)))) ||
         (resolvesStoreAction(action) && !_resolveTargets[index].assigned())) {
         [_buffer fail:failure(@"Invalid render attachment store action",MTLCommandBufferErrorInvalidResource)];return;
@@ -6657,16 +6759,16 @@ bool resolvesStoreAction(MTLStoreAction action) {
 - (void)setStencilStoreAction:(MTLStoreAction)action {[self setStoreAction:action attachment:QGPU_COLOR_TARGET_COUNT+1];}
 - (void)setColorStoreActionOptions:(MTLStoreActionOptions)options atIndex:(NSUInteger)index {
     checkEncoder(_ended);
-    if(options || index>=QGPU_COLOR_TARGET_COUNT)
+    if(_parallelChild || options || index>=QGPU_COLOR_TARGET_COUNT)
         [_buffer fail:failure(@"Unsupported color attachment store options",MTLCommandBufferErrorInvalidResource)];
 }
 - (void)setDepthStoreActionOptions:(MTLStoreActionOptions)options {
     checkEncoder(_ended);
-    if(options)[_buffer fail:failure(@"Unsupported depth attachment store options",MTLCommandBufferErrorInvalidResource)];
+    if(_parallelChild || options)[_buffer fail:failure(@"Unsupported depth attachment store options",MTLCommandBufferErrorInvalidResource)];
 }
 - (void)setStencilStoreActionOptions:(MTLStoreActionOptions)options {
     checkEncoder(_ended);
-    if(options)[_buffer fail:failure(@"Unsupported stencil attachment store options",MTLCommandBufferErrorInvalidResource)];
+    if(_parallelChild || options)[_buffer fail:failure(@"Unsupported stencil attachment store options",MTLCommandBufferErrorInvalidResource)];
 }
 - (BOOL)isMemorylessRender {return _memorylessAttachments!=0;}
 - (void)updateFence:(id<MTLFence>)fence afterStages:(MTLRenderStages)stages {
@@ -7279,6 +7381,55 @@ bool resolvesStoreAction(MTLStoreAction action) {
 }
 - (void)insertDebugSignpost:(NSString *)string { (void)string; }
 - (void)pushDebugGroup:(NSString *)string { (void)string; }
+- (void)popDebugGroup {}
+@end
+
+@implementation QcomMTLParallelRenderEncoder
++ (Protocol *)metalProtocol {return @protocol(MTLParallelRenderCommandEncoder);}
+- (instancetype)initWithPass:(QcomMTLRenderEncoder *)pass {
+    if(!(self=[super init]))return nil;
+    _pass=pass;_children=[NSMutableArray new];
+    return _children?self:nil;
+}
+- (id<MTLDevice>)device {return _pass.device;}
+- (id<MTLRenderCommandEncoder>)renderCommandEncoder {
+    @synchronized(self) {
+        checkEncoder(_ended);
+        auto *child=[_pass newParallelChild];
+        if(child)[_children addObject:child];
+        return child;
+    }
+}
+- (void)endEncoding {
+    @synchronized(self) {
+        checkEncoder(_ended);
+        _ended=YES;
+        // End order across worker threads does not affect draw order.
+        for(QcomMTLRenderEncoder *child in _children)if(![_pass appendParallelChild:child])break;
+        [_children removeAllObjects];
+        [_pass endEncoding];
+    }
+}
+- (void)setColorStoreAction:(MTLStoreAction)action atIndex:(NSUInteger)index {
+    @synchronized(self) {checkEncoder(_ended);[_pass setColorStoreAction:action atIndex:index];}
+}
+- (void)setDepthStoreAction:(MTLStoreAction)action {
+    @synchronized(self) {checkEncoder(_ended);[_pass setDepthStoreAction:action];}
+}
+- (void)setStencilStoreAction:(MTLStoreAction)action {
+    @synchronized(self) {checkEncoder(_ended);[_pass setStencilStoreAction:action];}
+}
+- (void)setColorStoreActionOptions:(MTLStoreActionOptions)options atIndex:(NSUInteger)index {
+    @synchronized(self) {checkEncoder(_ended);[_pass setColorStoreActionOptions:options atIndex:index];}
+}
+- (void)setDepthStoreActionOptions:(MTLStoreActionOptions)options {
+    @synchronized(self) {checkEncoder(_ended);[_pass setDepthStoreActionOptions:options];}
+}
+- (void)setStencilStoreActionOptions:(MTLStoreActionOptions)options {
+    @synchronized(self) {checkEncoder(_ended);[_pass setStencilStoreActionOptions:options];}
+}
+- (void)insertDebugSignpost:(NSString *)string {(void)string;}
+- (void)pushDebugGroup:(NSString *)string {(void)string;}
 - (void)popDebugGroup {}
 @end
 
