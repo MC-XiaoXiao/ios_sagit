@@ -41,6 +41,7 @@ class Direct {
     nir_builder b{};
     std::map<LLVMValueRef, NV> values;
     std::map<LLVMValueRef, NB> buffers;
+    std::map<LLVMValueRef,ArgumentBufferMember> argumentResources;
     Shader::BufferBindingMap bufferSlots;
     std::map<LLVMValueRef, unsigned> rootIDs;
     std::map<LLVMValueRef, AIRTextureBinding> textures;
@@ -1385,6 +1386,18 @@ void Direct::interface(LLVMValueRef metadata) {
         fail("NIR entry metadata");
     auto declarations = node(desc[2]);
     bufferSlots=airBufferBindings(f,declarations);
+    argumentResources=airArgumentBufferPlan(f,layout,declarations,stage,bufferSlots).pointerLoads;
+    if(!argumentResources.empty())for(auto block=LLVMGetFirstBasicBlock(f);block;block=LLVMGetNextBasicBlock(block))
+        for(auto instruction=LLVMGetFirstInstruction(block);instruction;instruction=LLVMGetNextInstruction(instruction)) {
+            auto resource=argumentResources.find(instruction);
+            if(resource==argumentResources.end())continue;
+            const auto &member=resource->second;
+            const unsigned slot=bufferSlots.physical(member.bufferSlot);
+            const unsigned stride=member.stride==2 || member.stride==8 || member.stride==16?member.stride:4;
+            rootIDs[instruction]=rootIDs.size()+1;
+            buffers[instruction]={slot,stride,member.readOnly};
+            reflection.strides[slot]=stride;
+        }
     auto result = LLVMGetReturnType(LLVMGlobalGetValueType(f));
     auto out = node(desc[1]);
     if (!stage && (LLVMGetTypeKind(result) != LLVMVoidTypeKind || !out.empty()))
@@ -1518,7 +1531,8 @@ void Direct::interface(LLVMValueRef metadata) {
                 LLVMGetTypeKind(LLVMStructGetTypeAtIndex(t,0))!=LLVMPointerTypeKind ||
                 LLVMGetPointerAddressSpace(LLVMStructGetTypeAtIndex(t,0))!=4)fail("NIR implicit imageblock handle shape");
             value.kind=NV::Unavailable;
-        } else if ((has(md, "air.buffer") || has(md,"air.visible_function_table"))) {
+        } else if (has(md, "air.buffer") || has(md,"air.visible_function_table") || has(md,"air.indirect_buffer")) {
+            const bool argumentBuffer=has(md,"air.indirect_buffer");
             const auto logical=number(field(md,"air.location_index"));
             auto space = LLVMGetPointerAddressSpace(t);
             if ((space != 1 && space != 2 && space != 3) || (space == 3 && stage) ||
@@ -1527,14 +1541,17 @@ void Direct::interface(LLVMValueRef metadata) {
                 (field(md, "air.address_space") && number(field(md, "air.address_space")) != space))
                 fail("NIR buffer metadata");
             const unsigned slot=space==3?unsigned(logical):bufferSlots.physical(unsigned(logical));
-            bool readonly = space == 2 || has(md, "air.read") || LLVMGetEnumAttributeAtIndex(f,at+1,LLVMGetEnumAttributeKindForName("readonly",8));
+            bool readonly = argumentBuffer || space == 2 || has(md, "air.read") || LLVMGetEnumAttributeAtIndex(f,at+1,LLVMGetEnumAttributeKindForName("readonly",8));
             if ((!readonly && !has(md, "air.write") && !has(md, "air.read_write")) ||
                 (stage == 1 && !readonly) || (space == 3 && readonly))
                 fail("NIR buffer access");
             auto kind = has(md,"air.visible_function_table")?std::string("uint"):text(field(md, "air.arg_type_name"));
             unsigned n = kind=="bfloat"?1:bufferComponents(kind),
                      stride = n ? (n == 3 ? 4 : n) * (kind.rfind("half", 0) == 0 || kind=="bfloat" ? 2 : 4) : 4;
-            if ((!n && kind!="void" && (kind.empty() || !field(md, "air.arg_type_size") ||
+            // The launch interface takes a minimum storage access width.
+            // Struct byte bounds and CPU encoding length are validated separately.
+            if(argumentBuffer)stride=4;
+            else if ((!n && kind!="void" && (kind.empty() || !field(md, "air.arg_type_size") ||
                         !number(field(md, "air.arg_type_size")) ||
                         number(field(md, "air.arg_type_size")) > GPU::MaxBufferBytes)) ||
                 (n && field(md, "air.arg_type_size") && number(field(md, "air.arg_type_size")) != stride))
@@ -2330,6 +2347,13 @@ void Direct::instruction(LLVMValueRef i) {
         return;
     }
     if (op == LLVMLoad || op == LLVMStore) {
+        if(op==LLVMLoad && argumentResources.count(i)) {
+            // The CPU encoder resolves this field to an ordinary bounded
+            // storage binding. The shader never dereferences encoded bytes.
+            NV resource;resource.kind=NV::Pointer;resource.root=i;resource.def=addr(0);
+            set(i,resource);
+            return;
+        }
         memory(i, op == LLVMStore);
         return;
     }

@@ -1,0 +1,158 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Included in AIRRuntime.cpp after the checked LLVM metadata helpers.
+namespace {
+constexpr unsigned MaxArgumentBufferBytes=4096;
+constexpr unsigned MaxArgumentBufferFields=64;
+
+struct AIRArgumentBufferPlan {
+    std::vector<ArgumentBufferLayout> layouts;
+    std::map<LLVMValueRef,ArgumentBufferMember> pointerLoads;
+};
+
+uint64_t argumentFieldOffset(LLVMTargetDataRef layout,LLVMValueRef instruction,uint64_t offset) {
+    if(LLVMGetInstructionOpcode(instruction)==LLVMBitCast)return offset;
+    auto element=LLVMGetGEPSourceElementType(instruction);
+    for(unsigned i=1;i<unsigned(LLVMGetNumOperands(instruction));++i) {
+        auto index=number(LLVMGetOperand(instruction,i));
+        uint64_t bytes;
+        if(i>1 && LLVMGetTypeKind(element)==LLVMStructTypeKind) {
+            if(index>=LLVMCountStructElementTypes(element))fail("argument-buffer struct index");
+            bytes=LLVMOffsetOfElement(layout,element,unsigned(index));
+            element=LLVMStructGetTypeAtIndex(element,unsigned(index));
+        } else {
+            if(i>1) {
+                const auto kind=LLVMGetTypeKind(element);
+                if(kind!=LLVMArrayTypeKind && kind!=LLVMVectorTypeKind)fail("argument-buffer field offset");
+                element=LLVMGetElementType(element);
+            }
+            if(LLVMGetTypeKind(element)==LLVMScalableVectorTypeKind)fail("argument-buffer scalable vector field");
+            const auto stride=LLVMABISizeOfType(layout,element);
+            if(!stride || index>MaxArgumentBufferBytes/stride)fail("argument-buffer field index");
+            bytes=index*stride;
+        }
+        if(bytes>MaxArgumentBufferBytes-offset)fail("argument-buffer field offset");
+        offset+=bytes;
+    }
+    return offset;
+}
+
+void argumentBufferUses(LLVMTargetDataRef layout,LLVMValueRef argument,
+    const ArgumentBufferLayout &buffer,std::map<unsigned,std::vector<LLVMValueRef>> &loads) {
+    std::vector<std::pair<LLVMValueRef,uint64_t>> pending{{argument,0}};
+    std::set<LLVMValueRef> visited;
+    while(!pending.empty()) {
+        const auto item=pending.back();pending.pop_back();
+        auto value=item.first;
+        if(!visited.insert(value).second)continue;
+        if(visited.size()>1024)fail("argument-buffer use limit");
+        for(auto use=LLVMGetFirstUse(value);use;use=LLVMGetNextUse(use)) {
+            auto user=LLVMGetUser(use);
+            if(!LLVMIsAInstruction(user) || LLVMGetOperand(user,0)!=value)
+                fail("argument-buffer pointer escapes");
+            const auto opcode=LLVMGetInstructionOpcode(user);
+            if(opcode==LLVMGetElementPtr || opcode==LLVMBitCast) {
+                pending.emplace_back(user,argumentFieldOffset(layout,user,item.second));
+                continue;
+            }
+            if(opcode!=LLVMLoad || LLVMGetVolatile(user) || LLVMGetOrdering(user)!=LLVMAtomicOrderingNotAtomic)
+                fail("argument-buffer pointer is mutable or escapes");
+            auto type=LLVMTypeOf(user);
+            if(LLVMGetTypeKind(type)==LLVMScalableVectorTypeKind)fail("argument-buffer scalable vector load");
+            const auto bytes=LLVMStoreSizeOfType(layout,type);
+            if(!bytes)fail("argument-buffer load size");
+            const bool pointer=LLVMGetTypeKind(type)==LLVMPointerTypeKind;
+            auto field=std::find_if(buffer.members.begin(),buffer.members.end(),[&](const ArgumentBufferMember &candidate) {
+                return item.second>=candidate.offset && bytes<=candidate.bytes &&
+                    item.second-candidate.offset<=candidate.bytes-bytes;
+            });
+            if(field==buffer.members.end() || pointer!=field->pointer)
+                fail("argument-buffer load crosses a field or reads resource bytes");
+            if(pointer) {
+                const auto space=LLVMGetPointerAddressSpace(type);
+                if(item.second!=field->offset || bytes!=field->bytes || (space!=1 && space!=2) ||
+                    (space==2 && !field->readOnly))fail("argument-buffer resource address space");
+                if(loads[field->index].size()>=1024)fail("argument-buffer resource load limit");
+                loads[field->index].push_back(user);
+            }
+        }
+    }
+}
+
+AIRArgumentBufferPlan airArgumentBufferPlan(LLVMValueRef function,LLVMTargetDataRef layout,
+    const std::vector<LLVMValueRef> &declarations,unsigned stage,Shader::BufferBindingMap &slots) {
+    AIRArgumentBufferPlan out;
+    std::vector<LLVMValueRef> arguments;
+    for(auto metadata:declarations) {
+        if(!has(metadata,"air.indirect_buffer") || !AIRSpecialization::enabled(metadata))continue;
+        if(stage!=Shader::Compute)fail("argument buffers require a compute entry");
+        const auto position=number(node(metadata).at(0));
+        const auto binding=number(field(metadata,"air.location_index"));
+        const auto length=number(field(metadata,"air.arg_type_size"));
+        const auto alignment=number(field(metadata,"air.arg_type_align_size"));
+        if(position>=LLVMCountParams(function) || binding>=QGPU_METAL_BUFFER_BINDING_COUNT ||
+            !length || length>MaxArgumentBufferBytes || !alignment || alignment>length ||
+            (alignment&(alignment-1)) || length%alignment ||
+            slots.physical(unsigned(binding))!=Shader::MaxBindings)
+            fail("invalid argument-buffer layout");
+        auto argument=LLVMGetParam(function,unsigned(position));
+        auto type=LLVMTypeOf(argument);
+        if(LLVMGetTypeKind(type)!=LLVMPointerTypeKind ||
+            (LLVMGetPointerAddressSpace(type)!=1 && LLVMGetPointerAddressSpace(type)!=2) ||
+            slots.add(unsigned(binding))==Shader::MaxBindings)fail("argument-buffer binding");
+        auto members=node(field(metadata,"air.struct_type_info"));
+        if(members.empty() || members.size()%7 || members.size()/7>MaxArgumentBufferFields)
+            fail("argument-buffer fields require the iOS 13 static layout");
+        ArgumentBufferLayout buffer{unsigned(binding),unsigned(length),unsigned(alignment),{}};
+        unsigned end=0;
+        std::set<unsigned> indices;
+        for(size_t i=0;i<members.size();i+=7) {
+            const auto offset=number(members[i]);
+            const auto bytes=number(members[i+1]);
+            if(offset<end || offset>length || !bytes || bytes>length-offset || number(members[i+2]) ||
+                text(members[i+5])!="air.indirect_argument")fail("argument-buffer member range or nested layout");
+            auto description=members[i+6];
+            const auto index=number(field(description,"air.location_index"));
+            if(index>=MaxArgumentBufferFields || !indices.insert(unsigned(index)).second)
+                fail("argument-buffer argument index");
+            ArgumentBufferMember member{};
+            member.index=unsigned(index);member.offset=unsigned(offset);member.bytes=unsigned(bytes);
+            if(!has(description,"air.indirect_constant")) {
+                if(!has(description,"air.buffer") || bytes!=8 || offset%8 || alignment<8 ||
+                    (!has(description,"air.read") && !has(description,"air.read_write") && !has(description,"air.write")))
+                    fail("argument-buffer resource type");
+                const auto stride=number(field(description,"air.arg_type_size"));
+                const auto resourceAlignment=number(field(description,"air.arg_type_align_size"));
+                if(!stride || stride>UINT32_MAX || !resourceAlignment || resourceAlignment>stride ||
+                    (resourceAlignment&(resourceAlignment-1)))fail("argument-buffer resource layout");
+                member.pointer=true;member.readOnly=has(description,"air.read");
+                member.stride=unsigned(stride);member.bufferAlignment=unsigned(resourceAlignment);
+            }
+            end=unsigned(offset+bytes);
+            buffer.members.push_back(member);
+        }
+        arguments.push_back(argument);
+        out.layouts.push_back(std::move(buffer));
+    }
+    if(!out.layouts.empty())for(auto metadata:declarations)
+        if(has(metadata,"air.visible_function_table") && AIRSpecialization::enabled(metadata))
+            fail("argument buffers cannot be combined with visible function tables");
+    for(size_t i=0;i<out.layouts.size();++i) {
+        auto &buffer=out.layouts[i];
+        std::map<unsigned,std::vector<LLVMValueRef>> loads;
+        argumentBufferUses(layout,arguments[i],buffer,loads);
+        for(auto &member:buffer.members) {
+            auto loaded=loads.find(member.index);
+            if(loaded==loads.end())continue;
+            unsigned logical=QGPU_METAL_BUFFER_BINDING_COUNT;
+            do {
+                if(!logical)fail("argument-buffer logical slot limit");
+                --logical;
+            } while(slots.physical(logical)!=Shader::MaxBindings);
+            if(slots.add(logical)==Shader::MaxBindings)fail("argument-buffer native slot limit");
+            member.bufferSlot=logical;
+            for(auto load:loaded->second)out.pointerLoads.emplace(load,member);
+        }
+    }
+    return out;
+}
+}

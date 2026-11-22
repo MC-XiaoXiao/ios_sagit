@@ -17,7 +17,12 @@ void visibleVerify(LLVMModuleRef module) {
 }
 }
 bool inspectAIRLinkage(const void *bytes,size_t size,const std::string &selected,unsigned &stage,bool &tables,std::string &error) {
+    return inspectAIRLinkage(bytes,size,selected,stage,tables,error,nullptr);
+}
+bool inspectAIRLinkage(const void *bytes,size_t size,const std::string &selected,unsigned &stage,bool &tables,
+    std::string &error,bool *argumentBuffers) {
     stage=UINT32_MAX;tables=false;error.clear();
+    if(argumentBuffers)*argumentBuffers=false;
     try {
         Module m;initializeModule(bytes,size,m);
         for(unsigned s=0;s<4;++s) {
@@ -29,7 +34,10 @@ bool inspectAIRLinkage(const void *bytes,size_t size,const std::string &selected
                 if(entry.size()!=(s==3?4u:3u) || !LLVMIsAFunction(entry[0]))fail("AIR linkage metadata");
                 if(name(entry[0])!=selected)continue;
                 if(stage!=UINT32_MAX)fail("duplicate AIR linkage entry");stage=s;
-                for(auto argument:node(entry[2]))tables|=has(argument,"air.visible_function_table");
+                for(auto argument:node(entry[2])) {
+                    tables|=has(argument,"air.visible_function_table");
+                    if(argumentBuffers)*argumentBuffers|=has(argument,"air.indirect_buffer");
+                }
             }
         }
         if(stage==UINT32_MAX)fail("AIR linkage entry absent");return true;

@@ -132,9 +132,9 @@ def main():
         row['stage']=stage;row['declarations']=decl
         linkage=run('linkage',air,name)
         if linkage.returncode:raise RuntimeError('System entry linkage failed: '+name+' '+linkage.stderr)
-        linkage_stage,tables=map(int,linkage.stdout.split())
+        linkage_stage,tables,argument_buffers=map(int,linkage.stdout.split())
         if linkage_stage!=stage:raise RuntimeError('System entry linkage stage disagrees with reflection: '+name)
-        linkage_flags=1|(tables<<1);row['linkage']=linkage_flags
+        linkage_flags=1|(tables<<1)|(argument_buffers<<2);row['linkage']=linkage_flags
         profiles=[[]]
         # Enumerate only bounded boolean domains. Arbitrary numeric/large
         # specialization spaces require explicitly supplied exact profiles.

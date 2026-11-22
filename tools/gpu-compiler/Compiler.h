@@ -10,6 +10,15 @@ struct Entry {
     std::string name, glsl;
     QGPUProgramDescription reflection{};
 };
+struct ArgumentBufferMember {
+    unsigned index=0,offset=0,bytes=0;
+    unsigned bufferSlot=UINT32_MAX,stride=0,bufferAlignment=0;
+    bool pointer=false,readOnly=false;
+};
+struct ArgumentBufferLayout {
+    unsigned binding=0,length=0,alignment=0;
+    std::vector<ArgumentBufferMember> members;
+};
 bool lowerMSL(const std::string &, std::vector<Entry> &, std::string &);
 bool inspectAIREntries(const void *,size_t,std::vector<std::string> &,std::string &);
 bool inspectAIRConstants(const void *,size_t,const std::string &,std::vector<FunctionConstant> &,unsigned &,std::string &);
@@ -27,6 +36,9 @@ struct AIRCompileInfo {
 };
 struct AIRVisibleFunction { std::string name;std::vector<uint8_t> air; };
 bool inspectAIRLinkage(const void *,size_t,const std::string &,unsigned &,bool &,std::string &);
+bool inspectAIRLinkage(const void *,size_t,const std::string &,unsigned &,bool &,std::string &,bool *argumentBuffers);
+bool inspectAIRArgumentBuffers(const void *,size_t,const std::string &,unsigned,const std::vector<FunctionConstantValue> &,
+    std::vector<ArgumentBufferLayout> &,std::string &);
 bool specializeVisibleAIR(const void *,size_t,const std::string &,const std::vector<FunctionConstantValue> &,std::vector<uint8_t> &,std::string &);
 bool linkVisibleAIR(const void *,size_t,const std::string &,const std::vector<AIRVisibleFunction> &,
     const std::vector<FunctionConstantValue> &,std::vector<uint8_t> &,std::string &);

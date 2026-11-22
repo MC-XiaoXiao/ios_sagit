@@ -24,9 +24,9 @@ int main(int argc,char **argv) {
     }
     if(argc<4)return 64;
     if(mode=="linkage" && argc==4) {
-        unsigned stage;bool tables;
-        if(!GPU::Compiler::inspectAIRLinkage(bytes.data(),bytes.size(),argv[3],stage,tables,error)){std::cerr<<error;return 1;}
-        std::cout<<stage<<'\t'<<tables<<'\n';return 0;
+        unsigned stage;bool tables,argumentBuffers;
+        if(!GPU::Compiler::inspectAIRLinkage(bytes.data(),bytes.size(),argv[3],stage,tables,error,&argumentBuffers)){std::cerr<<error;return 1;}
+        std::cout<<stage<<'\t'<<tables<<'\t'<<argumentBuffers<<'\n';return 0;
     }
     std::vector<GPU::Compiler::FunctionConstant> declarations;unsigned stage;
     if(!GPU::Compiler::inspectAIRConstants(bytes.data(),bytes.size(),argv[3],declarations,stage,error)){std::cerr<<error;return 1;}

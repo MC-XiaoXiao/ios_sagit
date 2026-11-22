@@ -14,6 +14,7 @@
 #include <llvm-c/BitWriter.h>
 #include <llvm-c/Analysis.h>
 #include <llvm-c/Target.h>
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <dlfcn.h>
@@ -1104,7 +1105,34 @@ void initializeModule(const void *bytes,size_t length,Module &m) {
 }
 
 }
+#include "AIRArgumentBuffers.h"
 #include "AIRVisibleFunctions.h"
+bool inspectAIRArgumentBuffers(const void *bytes,size_t size,const std::string &selected,unsigned stage,
+    const std::vector<FunctionConstantValue> &constants,std::vector<ArgumentBufferLayout> &out,std::string &error) {
+    out.clear();error.clear();
+    try {
+        Module m;initializeModule(bytes,size,m);
+        AIRSpecialization::State specialization(m.module,selected);
+        if(specialization.present())specialization.apply(constants);
+        specialization.lowerHelpers();
+        if(stage>Shader::Fragment)fail("argument-buffer shader stage");
+        const char *key=stage==Shader::Compute?"air.kernel":stage==Shader::Vertex?"air.vertex":"air.fragment";
+        const unsigned count=LLVMGetNamedMetadataNumOperands(m.module,key);
+        if(count>256)fail("argument-buffer entry limit");
+        std::vector<LLVMValueRef> entries(count);
+        LLVMGetNamedMetadataOperands(m.module,key,entries.data());
+        for(auto entry:entries) {
+            auto desc=node(entry);
+            if(desc.size()!=3 || !LLVMIsAFunction(desc[0]))fail("argument-buffer entry metadata");
+            if(name(desc[0])!=selected)continue;
+            auto declarations=node(desc[2]);
+            auto slots=airBufferBindings(desc[0],declarations);
+            out=airArgumentBufferPlan(desc[0],m.layout,declarations,stage,slots).layouts;
+            return true;
+        }
+        fail("argument-buffer compute entry absent");
+    } catch(const std::exception &e) {error=e.what();return false;}
+}
 bool inspectAIREntries(const void *bytes,size_t length,std::vector<std::string> &out,std::string &error) {
     out.clear();error.clear();
     try {
