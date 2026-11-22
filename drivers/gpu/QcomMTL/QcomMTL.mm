@@ -4828,8 +4828,12 @@ static MTLArgument *reflectArgumentBuffer(const GPU::Compiler::ArgumentBufferLay
             function->_airConstants=effective;
             NSString *entryName=[name copy];
             function->_archiveEntryName=entryName;
+            // The deferred block outlives this reference-capturing lambda.
+            QcomMTLLibrary *library=self;
+            MTLFunctionConstantValues *constantValues=values;
+            const BOOL specialize=specialized;
             function->_materialize=^QcomMTLFunction *(NSError **compileError) {
-                return (QcomMTLFunction *)[self functionWithName:entryName values:values specialized:specialized
+                return (QcomMTLFunction *)[library functionWithName:entryName values:constantValues specialized:specialize
                     archives:nil failOnMiss:NO requireNative:YES error:compileError];
             };
             [_entryLock unlock];*error=nil;return function;
