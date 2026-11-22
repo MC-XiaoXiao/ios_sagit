@@ -1159,23 +1159,42 @@ inline bool framebufferLayout(const Draw &d,const Program &p,FramebufferLayout &
 }
 struct Primitive { uint32_t first=0,windingXor=0,count=3; };
 class PrimitiveIterator {
-    const Draw &d;const uint8_t *indices;uint32_t cursor=0,run=0;
+    const Draw &d;
+    const uint8_t *indices;
+    bool skipDegenerate;
+    uint32_t cursor=0,run=0,previous[2]{};
+    uint32_t index(uint32_t at) const {
+        const auto *data=indices+uint64_t(at)*d.indexSize;
+        uint32_t value=uint32_t(data[0])|(uint32_t(data[1])<<8);
+        if(d.indexSize==4)value|=(uint32_t(data[2])<<16)|(uint32_t(data[3])<<24);
+        return value;
+    }
 public:
-    PrimitiveIterator(const Draw &draw,const void *snapshot):d(draw),indices(static_cast<const uint8_t *>(snapshot)){}
+    PrimitiveIterator(const Draw &draw,const void *snapshot,bool omitDegenerate=false):
+        d(draw),indices(static_cast<const uint8_t *>(snapshot)),skipDegenerate(omitDegenerate){}
     bool next(Primitive &out) {
-        if(d.primitive==1 || d.primitive==3) {
-            const uint32_t count=d.primitive==1?2:3;
+        const bool strip=d.primitive==4;
+        if((!strip && d.primitive!=1 && d.primitive!=3) || (d.indexSize && !indices))return false;
+        const uint32_t count=d.primitive==1?2:3;
+        const bool restart=primitiveRestartEnabled(d);
+        const bool checkDegenerate=d.indexSize && skipDegenerate && count==3;
+        if(!restart && !checkDegenerate) {
             if(cursor>d.count || d.count-cursor<count)return false;
-            out={cursor,0,count};cursor+=count;return true;
+            out={cursor,strip?(cursor&1u):0,count};cursor+=strip?1:count;return true;
         }
-        if(d.primitive!=4 || (d.indexSize && !indices))return false;
+        const uint32_t marker=d.indexSize==2?0xffffu:UINT32_MAX;
         while(cursor<d.count) {
-            uint32_t current=cursor++,value=0;
-            if(d.indexSize) {
-                for(unsigned i=0;i<d.indexSize;++i)value|=uint32_t(indices[uint64_t(current)*d.indexSize+i])<<(8*i);
-                if(value==(d.indexSize==2?0xffffu:UINT32_MAX)){run=0;continue;}
-            }
-            if(++run>=3){out={current-2,(run-3)&1u};return true;}
+            const auto current=index(cursor++);
+            if(restart && current==marker){run=0;continue;}
+            const bool degenerate=checkDegenerate &&
+                (current==previous[0] || current==previous[1] || previous[0]==previous[1]);
+            previous[0]=previous[1];previous[1]=current;
+            if(++run<count)continue;
+            const uint32_t winding=strip?((run-3)&1u):0;
+            if(!strip)run=0;
+            // Degenerate strip triangles still advance assembly and parity.
+            if(degenerate)continue;
+            out={cursor-count,winding,count};return true;
         }
         return false;
     }

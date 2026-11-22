@@ -361,8 +361,9 @@ class PipelineEncoder {
         return ib+offset;
     }
     void event(uint32_t code) { p(0x46,&code,1); }
-    void flush(uint32_t code,unsigned cell) {
-        idle();uint64_t address=completionScratch+(gmem?GMEMReplayCells:0)+cell*8;uint32_t sequence=++flushSequence;
+    void flush(uint32_t code,unsigned cell,bool alreadyIdle=false) {
+        if(!alreadyIdle)idle();
+        uint64_t address=completionScratch+(gmem?GMEMReplayCells:0)+cell*8;uint32_t sequence=++flushSequence;
         uint32_t payload[]={code,uint32_t(address),uint32_t(address>>32),sequence};p(0x46,payload,4);
         uint32_t wait[]={0x13,uint32_t(address),uint32_t(address>>32),sequence,0xffffffff,16};p(0x3c,wait,6);idle();
         if(code==4 && status==GPU::Result::Success)shaderMemoryPublished=true;
@@ -394,9 +395,10 @@ class PipelineEncoder {
         }
     }
     void invalidateUCHE() {
-        r(REG_A5XX_UCHE_CACHE_INVALIDATE_MIN_LO,0); r(REG_A5XX_UCHE_CACHE_INVALIDATE_MIN_HI,0);
-        r(REG_A5XX_UCHE_CACHE_INVALIDATE_MAX_LO,0); r(REG_A5XX_UCHE_CACHE_INVALIDATE_MAX_HI,0);
-        r(REG_A5XX_UCHE_CACHE_INVALIDATE,0x12); idle();
+        // fd5_cache_flush writes the four bounds and the trigger in one Type4 packet.
+        static_assert(REG_A5XX_UCHE_CACHE_INVALIDATE==REG_A5XX_UCHE_CACHE_INVALIDATE_MIN_LO+4);
+        const uint32_t invalidate[]={0,0,0,0,0x12};
+        rr(REG_A5XX_UCHE_CACHE_INVALIDATE_MIN_LO,invalidate);idle();
     }
     uint32_t restore(bool raster=false,bool preserveUCHE=false,bool preserveDirtyColor=false) {
         if(!raster)drainPendingColor();
@@ -1385,15 +1387,19 @@ public:
             if(!snapshotProgram || snapshotProgram->stage!=GPU::Shader::Compute || snapshotProgram->bufferMask!=3 ||
                 snapshotProgram->writeMask!=2 || snapshotProgram->strides[0]!=4 || snapshotProgram->strides[1]!=4 ||
                 (d.indexSize && !indexSnapshot))return GPU::Result::Invalid;
-            // Snapshot fallback copies before each primitive. The opt-in
-            // in-place path still splits EVERY primitive and instance, and
-            // retains the color/UCHE flush timestamps plus matching waits.
-            // raster() invalidates UCHE before binding the same-pixel view.
-            // It is not permission to issue overlapping primitives together.
+            // Keep every covered primitive and instance separate with
+            // completed color/UCHE publication before the next sample.
+            // Repeated indices give triangles zero area. Elide them only
+            // when there is no observable shader write or visibility query.
+            const bool omitDegenerate=context.inplace && d.indexSize && !d.visibilityMode &&
+                !(vs.writeMask|fs.writeMask|vs.imageWriteMask|fs.imageWriteMask);
             publishColorWrites();if(depth || stencil)flush(28,1);flush(4,2);
             bool reusable=false;
+            auto &part=workspace.part;part=d;part.instances=1;
             for(uint32_t instance=0;instance<d.instances && status==GPU::Result::Success;++instance) {
-                GPU::Shader::PrimitiveIterator iterator(d,indexSnapshot);GPU::Shader::Primitive primitive;
+                part.baseInstance=d.baseInstance+instance;
+                bool sameInstance=false;
+                GPU::Shader::PrimitiveIterator iterator(d,indexSnapshot,omitDegenerate);GPU::Shader::Primitive primitive;
                 while(iterator.next(primitive) && status==GPU::Result::Success) {
                   bool retried=false;
                   for(;;) {
@@ -1443,19 +1449,26 @@ public:
                     // copy flush. Keep raster's full invalidation and its
                     // color/UCHE timestamp waits after EVERY primitive.
                     if(!context.inplace)flush(4,2);
-                    auto &part=workspace.part;part=d;part.count=primitive.count;part.instances=1;part.baseInstance+=instance;
-                    part.state.winding^=primitive.windingXor;
+                    part.count=primitive.count;
+                    part.state.winding=d.state.winding^primitive.windingXor;
                     uint64_t firstIndex=indices;
-                    if(d.indexSize) {part.indices.offset+=primitive.first*d.indexSize;part.indices.bytes=primitive.count*d.indexSize;firstIndex+=uint64_t(primitive.first)*d.indexSize;}
-                    else part.start+=primitive.first;
+                    if(d.indexSize) {
+                        const uint32_t offset=primitive.first*d.indexSize;
+                        part.indices.offset=d.indices.offset+offset;
+                        part.indices.bytes=primitive.count*d.indexSize;
+                        firstIndex+=offset;
+                    } else part.start=d.start+primitive.first;
                     // The initial/prior-primitive flush (in-place), or the
                     // post-copy flush above, has published every preceding
                     // shader write. Only state setup occurs before constants.
                     // This proof is local to this invocation, never cached
                     // across draws, operations or a rolled-back trial.
-                    status=raster(part,vs,fs,bindings,sampled,firstIndex,depth,stencil,context,reusable,true);
-                    if(status==GPU::Result::Success)reusable=context.inplace && framebufferStateReuse;
-                    if(status==GPU::Result::Success){if(context.inplace)++inplacePrimitives;else ++snapshotPrimitives;}
+                    status=raster(part,vs,fs,bindings,sampled,firstIndex,depth,stencil,context,reusable,true,sameInstance);
+                    if(status==GPU::Result::Success) {
+                        reusable=context.inplace && framebufferStateReuse;
+                        sameInstance=true;
+                        if(context.inplace)++inplacePrimitives;else ++snapshotPrimitives;
+                    }
                     }
                     if(status!=GPU::Result::NoResources || !allocator)break;
                     // A primitive and its copies are indivisible. Roll back
@@ -1491,7 +1504,7 @@ private:
     // draw() calls unnecessarily duplicated its multi-kilobyte stack frame.
     GPU::Result raster(const GPU::Shader::Draw &d,const GPU::Shader::Program &vs,const GPU::Shader::Program &fs,
         const ShaderBuffers &bindings,const GraphicsTextures &sampled,uint64_t indices,uint64_t depth,uint64_t stencil,
-        const RasterContext &context,bool reuse=false,bool shaderWritesPublished=false) {
+        const RasterContext &context,bool reuse=false,bool shaderWritesPublished=false,bool sameInstance=false) {
         const auto &linkage=context.linkage;const auto &snapshots=context.snapshots;const auto *targets=context.targets;
         uint32_t width=context.width,height=context.height,targetMask=context.targetMask,targetCount=context.targetCount;
         uint32_t components=context.components,blendMask=context.blendMask;
@@ -1500,6 +1513,9 @@ private:
             !GPU::range(scratchBytes,visibilityScratch-completionScratch,GPU::Visibility::ScratchBytes)))return GPU::Result::Invalid;
         const bool deferThisDraw=deferredColorWrites && !d.visibilityMode && !reuse && workspace.rasterCache.valid &&
             !gmem && !depth && !stencil && !d.rasterSamples && targetMask;
+        const bool orderedFeedback=context.inplace && !d.visibilityMode;
+        const bool reuseVertexOffset=reuse && d.indexSize;
+        const bool reuseInstance=reuse && sameInstance;
         auto &vertexParams=workspace.vertexParams;
         __builtin_memset(vertexParams,0,sizeof(vertexParams));
         vertexParams[1] = d.indexSize ? uint32_t(d.baseVertex) : d.start;
@@ -1766,11 +1782,14 @@ private:
             // linkage, descriptors, constants and render target state as fd5
             // does for clean state. The previous primitive's real color/UCHE
             // flushes still precede this fresh framebuffer invalidation.
-            idle();invalidateUCHE();event(25);event(24);
-            vertexDriverConstants(vs,vertexParams,workspace.vertexMemory);
+            // For ordered feedback, the previous primitive ended in WFI.
+            if(!orderedFeedback)idle();
+            invalidateUCHE();event(25);event(24);
+            if(!reuseVertexOffset || !reuseInstance)vertexDriverConstants(vs,vertexParams,workspace.vertexMemory);
             if(status==GPU::Result::Success)++rasterReusedPrimitives;
         }
-        r(REG_A5XX_VFD_INDEX_OFFSET,vertexParams[1]);r(REG_A5XX_VFD_INSTANCE_START_OFFSET,d.baseInstance);
+        if(!reuseVertexOffset)r(REG_A5XX_VFD_INDEX_OFFSET,vertexParams[1]);
+        if(!reuseInstance)r(REG_A5XX_VFD_INSTANCE_START_OFFSET,d.baseInstance);
         // Triangle-strip expansion changes winding; instance and vertex
         // starts also change. These registers are never part of the reuse.
         const bool offsetDepth=depth && d.primitive!=1 && ((d.depthBiasConstant|d.depthBiasSlope)&0x7fffffff);
@@ -1796,14 +1815,16 @@ private:
         colorMemoryPublished=false;
         rasterRegisterFiltering=false;
         if(vs.writeMask || fs.writeMask)shaderMemoryPublished=false;
-        idle();
+        // The first flush already waits for the draw. Each following flush
+        // still waits for its own timestamp and ends with WFI.
+        if(!orderedFeedback)idle();
         // Flush the color cache, wait for its timestamp, then let the common
         // CACHE_FLUSH_TS fence flush UCHE. Timestamp cells use a separate
         // writable page; shader code, constants and PM4 remain read-only.
         if(deferThisDraw && status==GPU::Result::Success)pendingColorWrites=true;
         else flush(29,0);
-        if(depth || stencil)flush(28,1);
-        if(fs.framebufferMask && !gmem)flush(4,2);
+        if(depth || stencil)flush(28,1,orderedFeedback);
+        if(fs.framebufferMask && !gmem)flush(4,2,orderedFeedback);
         if(d.visibilityMode && status==GPU::Result::Success) {
             status=query.end();
             // CP writes bypass shader caches. Publish before a following
@@ -1812,7 +1833,8 @@ private:
             r(REG_A5XX_RB_RENDER_CNTL,8);r(REG_A5XX_GRAS_SC_CNTL,8);
         }
         if(status==GPU::Result::Success)rasterCache=workspace.rasterCache;
-        idle(); return status;
+        if(!orderedFeedback)idle();
+        return status;
     }
 };
 }
