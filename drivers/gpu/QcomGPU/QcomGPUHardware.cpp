@@ -68,7 +68,7 @@ bool QcomGPU::nativeAddressSpacesReady() const {
     auto *mapper=OSDynamicCast(QcomGPUMapper,fMapper);
     return fPrivateAddressSpacesVerified && nativeSubmissionReady() && mapper && mapper->privateAddressSpacesReady();
 }
-bool QcomGPU::nativeCPUPreparationReady() const {
+bool QcomGPU::nativeCPUPreparationReady(bool admitted) const {
     auto *mapper=OSDynamicCast(QcomGPUMapper,fMapper);
     // A local-state guard, never evidence of healthy hardware. It permits
     // CPU-only resource preparation and snapshot/encoding. The mapper checks
@@ -78,7 +78,8 @@ bool QcomGPU::nativeCPUPreparationReady() const {
     // existing map; their creation does not authorize GPU execution.
     // Re-evaluate after every Family entry/wait; carry no health result across
     // a gate release. The outer Submit hardware check is retained.
-    return fPrivateAddressSpacesVerified && fStarted && fState==GPU::FrameworkReady &&
+    const bool available=fState==GPU::FrameworkReady || (fState==GPU::Suspended && admitted);
+    return fPrivateAddressSpacesVerified && fStarted && available &&
         !fQuarantined && fEngine.ready() && fNoC && fSecure && mapper && mapper->privateAddressSpacesReady();
 }
 IOReturn QcomGPU::startEngineAction(OSObject *object,void *handoff,void *,void *,void *) {
@@ -1681,7 +1682,9 @@ IOReturn QcomGPU::scheduledAction(OSObject *owner,void *object,void *operation,v
     }
     if(action==PrepareScheduled) {
         if(gpu->fPreparedSubmission && gpu->fPreparedSubmission!=ticket)return kIOReturnNotReady;
-        if(!gpu->nativeCPUPreparationReady())return kIOReturnNoMemory;
+        // PowerOff closes admission. Jobs already owned by this scheduler
+        // still drain while the platform retains its power and DMA mappings.
+        if(!gpu->nativeCPUPreparationReady(/*admitted=*/true))return kIOReturnNoMemory;
         unsigned offset=0;
         while(offset<gpu->fJobCount && gpu->fJobs[(gpu->fJobHead+offset)%GPU::MaxJobs].native!=ticket)++offset;
         if(offset==gpu->fJobCount)return kIOReturnNoMemory;

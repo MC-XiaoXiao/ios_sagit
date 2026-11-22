@@ -1429,8 +1429,16 @@ __attribute__((minsize)) IOReturn QcomGPU::nativeQueryAction(OSObject *owner, vo
     auto *connection = OSDynamicCast(QcomGPUDeviceUserClient, static_cast<IOGPUDeviceUserClient *>(client));
     auto index = static_cast<UInt32>(reinterpret_cast<uintptr_t>(selector));
     if (!connection || !connection->belongsTo(gpu)) return kIOReturnNotAttached;
-    if (index < UINT32_MAX - 2 && (!gpu->fStarted || gpu->fState != GPU::FrameworkReady ||
-        connection->isInactive() || connection->getProvider() != gpu)) return kIOReturnOffline;
+    if (index < UINT32_MAX - 2) {
+        // Software suspend pauses admission. Clients still own their Family
+        // namespaces and may release objects while the platform stays powered.
+        const bool teardown = index == GPU::Native::DeleteQueue || index == GPU::Native::DeleteResource ||
+            index == GPU::Native::DeleteShmem || index == GPU::Native::DeleteNotificationQueue ||
+            index == GPU::JIT::DeleteProgram;
+        const bool available = gpu->fState == GPU::FrameworkReady || (gpu->fState == GPU::Suspended && teardown);
+        if (!gpu->fStarted || !available || connection->isInactive() || connection->getProvider() != gpu)
+            return kIOReturnOffline;
+    }
     GPU::Diagnostics::Stage stage=GPU::Diagnostics::StageCount;
     switch(index) {
     case GPU::Native::Submit:stage=GPU::Diagnostics::WrapperSubmit;break;

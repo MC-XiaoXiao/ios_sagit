@@ -292,7 +292,7 @@ public:
     bool nativeFramebufferCompact() const {return fFramebufferFetchMode!=3;}
     bool nativeSubmissionReady() const;
     bool nativeAddressSpacesReady() const;
-    bool nativeCPUPreparationReady() const; // local state only; never authorizes MMIO or DMA
+    bool nativeCPUPreparationReady(bool admitted = false) const; // local state only; never authorizes MMIO or DMA
     bool platformReady() const;
     bool powerReady() const;
     void mapperFault();
