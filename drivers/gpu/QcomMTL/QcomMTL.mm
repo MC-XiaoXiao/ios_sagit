@@ -204,6 +204,16 @@ bool arrayTextureType(MTLTextureType type) {return type==MTLTextureType2DArray |
 bool multisampleTextureType(MTLTextureType type) {return type==MTLTextureType2DMultisample || type==MTLTextureType2DMultisampleArray;}
 bool colorTextureType(MTLTextureType type) {return type==MTLTextureType3D || type==MTLTextureType2D || multisampleTextureType(type) || arrayTextureType(type) || type==MTLTextureTypeCube;}
 NSUInteger textureSliceCount(id<MTLTexture> texture) {return texture.arrayLength*(cubeTextureType(texture.textureType)?6:1);}
+bool stageInputRegion(MTLRegion region,MTLStageInRegionIndirectArguments &value) {
+    const NSUInteger origin[]={region.origin.x,region.origin.y,region.origin.z};
+    const NSUInteger size[]={region.size.width,region.size.height,region.size.depth};
+    for(unsigned axis=0;axis<3;++axis) {
+        if(origin[axis]>UINT32_MAX || size[axis]>UINT32_MAX ||
+            (size[axis] && size[axis]-1>UINT32_MAX-origin[axis]))return false;
+        value.stageInOrigin[axis]=uint32_t(origin[axis]);value.stageInSize[axis]=uint32_t(size[axis]);
+    }
+    return true;
+}
 bool computeStageLayout(MTLStageInputOutputDescriptor *descriptor,GPU::Compiler::StageInputLayout &output) {
     using namespace GPU::Compiler;
     if(!descriptor)return false;
@@ -2544,7 +2554,7 @@ QCOM_FALSE_QUERY(supportsPrimitiveMotionBlur)
     if(native && native->_usesStageInput && native->_owner==self) {
         if(!native->_air.length) {*error=shaderFailure(@"Stage-in function constants must be specialized");return nil;}
         GPU::Compiler::StageInputLayout layout;
-        if(!stageLayout || !computeStageLayout(stageInput,layout) || descriptor.supportIndirectCommandBuffers ||
+        if(!stageLayout || !computeStageLayout(stageInput,layout) ||
             !emptyLinkedFunctions(descriptor.linkedFunctions) || !_jit) {
             *error=shaderFailure(@"Unsupported or missing A540 compute stage-in layout",MTLLibraryErrorUnsupported);
             return nil;
@@ -6920,16 +6930,11 @@ bool snapshotICB(NSArray *resources,NSRange range,const uint32_t *indirect,std::
 @implementation QcomMTLComputeEncoder
 - (void)setStageInRegion:(MTLRegion)region {
     checkEncoder(_ended);
-    const NSUInteger origin[]={region.origin.x,region.origin.y,region.origin.z};
-    const NSUInteger size[]={region.size.width,region.size.height,region.size.depth};
-    for(unsigned axis=0;axis<3;++axis)if(origin[axis]>UINT32_MAX || size[axis]>UINT32_MAX ||
-        (size[axis] && size[axis]-1>UINT32_MAX-origin[axis])) {
+    MTLStageInRegionIndirectArguments value{};
+    if(!stageInputRegion(region,value)) {
         [_buffer fail:failure(@"Invalid direct compute stage-in region",MTLCommandBufferErrorInvalidResource)];return;
     }
-    for(unsigned axis=0;axis<3;++axis) {
-        _stageRegion.stageInOrigin[axis]=uint32_t(origin[axis]);_stageRegion.stageInSize[axis]=uint32_t(size[axis]);
-    }
-    _stageRegionIndirect=NO;_stageRegionBuffer.set(nil,false);
+    _stageRegion=value;_stageRegionIndirect=NO;_stageRegionBuffer.set(nil,false);
 }
 - (void)setStageInRegionWithIndirectBuffer:(id<MTLBuffer>)buffer indirectBufferOffset:(NSUInteger)offset {
     checkEncoder(_ended);
@@ -7006,6 +7011,7 @@ bool snapshotICB(NSArray *resources,NSRange range,const uint32_t *indirect,std::
         std::vector<MetalICB::Command> commands;
         if(!snapshotICB(resources,range,words,commands))return icbError(@"Invalid indirect compute execution range");
         uint32_t baseLengths[GPU::Shader::MaxBindings];memcpy(baseLengths,child->_threadgroupLengths,sizeof(baseLengths));
+        const auto defaultRegion=child->_stageRegion;
         for(const auto &command:commands) {
             id<MTLComputePipelineState> pipeline=inheritPipeline?child->_pipeline.get():command.pipeline.get();
             if(!pipeline || !pipeline.supportIndirectCommandBuffers)return icbError(@"Missing indirect compute pipeline");
@@ -7018,6 +7024,7 @@ bool snapshotICB(NSArray *resources,NSRange range,const uint32_t *indirect,std::
                     [child setBuffer:buffer offset:entry.second.offset atIndex:entry.first];
                 }
             }
+            child->_stageRegion=command.hasStageRegion?command.stageRegion:defaultRegion;
             memcpy(child->_threadgroupLengths,baseLengths,sizeof(baseLengths));
             for(const auto &[index,length]:command.localMemory)[child setThreadgroupMemoryLength:length atIndex:index];
             if(command.barrier)[child->_buffer recordBarrierWithResources:nil];

@@ -3,6 +3,10 @@
 #import <CommonCrypto/CommonDigest.h>
 #include <vector>
 
+@protocol QcomICBStageRegion <MTLIndirectComputeCommand>
+- (MTLRegion)getStageInRegion;
+@end
+
 static int computeStageInputStockTest(id<MTLDevice> device,const char *libraryPath) {
     NSString *path=[NSString stringWithUTF8String:libraryPath];
     if(!path.length)return 1;
@@ -115,7 +119,7 @@ define void @stage_input_read(<3 x float> %position, ptr addrspace(1) %out, i32 
     inputs.attributes[0].bufferIndex=7;inputs.attributes[0].format=MTLAttributeFormatFloat3;inputs.attributes[0].offset=4;
     inputs.layouts[7].stride=16;inputs.layouts[7].stepRate=1;inputs.layouts[7].stepFunction=MTLStepFunctionThreadPositionInGridX;
     auto descriptor=[MTLComputePipelineDescriptor new];
-    descriptor.computeFunction=function;descriptor.stageInputDescriptor=inputs;
+    descriptor.computeFunction=function;descriptor.stageInputDescriptor=inputs;descriptor.supportIndirectCommandBuffers=YES;
     auto direct=[device newComputePipelineStateWithDescriptor:descriptor options:MTLPipelineOptionNone reflection:nullptr error:&error];
     inputs.layouts[7].stepFunction=MTLStepFunctionThreadPositionInGridXIndexed;
     inputs.indexBufferIndex=5;inputs.indexType=MTLIndexTypeUInt32;
@@ -162,5 +166,60 @@ define void @stage_input_read(<3 x float> %position, ptr addrspace(1) %out, i32 
         fprintf(stderr,"Compute stage-in readback slot=%u actual=%g expected=%g\n",i,values[i],expected[i]);return 1;
     }
     puts("COMPUTE_STAGE_INPUT direct=pass indexed=pass gpu_indirect_region=pass bounds=pass");
+    auto icbDescriptor=[MTLIndirectCommandBufferDescriptor new];
+    icbDescriptor.commandTypes=MTLIndirectCommandTypeConcurrentDispatch;
+    icbDescriptor.inheritPipelineState=YES;icbDescriptor.inheritBuffers=NO;
+    icbDescriptor.maxKernelBufferBindCount=8;
+    auto icb=[device newIndirectCommandBufferWithDescriptor:icbDescriptor maxCommandCount:2 options:MTLResourceStorageModePrivate];
+    auto first=(id<QcomICBStageRegion>)[icb indirectComputeCommandAtIndex:0];
+    auto second=[icb indirectComputeCommandAtIndex:1];
+    if(!first || !second || ![first respondsToSelector:@selector(getStageInRegion)])return 1;
+    const auto dispatch=[&](id<MTLIndirectComputeCommand> record) {
+        [record concurrentDispatchThreadgroups:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(4,1,1)];
+    };
+    const auto bind=[&](id<MTLIndirectComputeCommand> record,NSUInteger offset) {
+        [record setKernelBuffer:input offset:0 atIndex:7];
+        [record setKernelBuffer:output offset:offset atIndex:0];
+        dispatch(record);
+    };
+    [first setStageInRegion:MTLRegionMake1D(2,3)];
+    auto recorded=[first getStageInRegion];
+    if(recorded.origin.x!=2 || recorded.size.width!=3 || recorded.size.height!=1 || recorded.size.depth!=1)return 1;
+    bind(first,0);bind(second,4*sizeof(float));
+    const auto execute=[&](NSRange range) {
+        auto command=[queue commandBuffer];auto compute=[command computeCommandEncoder];
+        if(!compute)return false;
+        [compute setComputePipelineState:direct];
+        // ICB region state is per command, even when pipeline state is inherited.
+        [compute setStageInRegion:MTLRegionMake1D(6,1)];
+        [compute executeCommandsInBuffer:icb withRange:range];
+        [compute endEncoding];return completed(command);
+    };
+    const float perCommand[]={10,15,20,0,0,5,10,15};
+    memset(output.contents,0xa5,output.length);
+    if(!execute(NSMakeRange(0,2)) || memcmp(values,perCommand,sizeof(perCommand))) {
+        fputs("Compute ICB per-command stage-in mismatch\n",stderr);return 1;
+    }
+    [first reset];recorded=[first getStageInRegion];
+    if(recorded.origin.x || recorded.origin.y || recorded.origin.z ||
+        recorded.size.width || recorded.size.height || recorded.size.depth)return 1;
+    bind(first,0);
+    if(!execute(NSMakeRange(0,1)) || memcmp(values,perCommand+4,4*sizeof(float))) {
+        fputs("Compute ICB stage-in reset mismatch\n",stderr);return 1;
+    }
+    icbDescriptor.inheritPipelineState=NO;
+    icbDescriptor.inheritBuffers=YES;icbDescriptor.maxKernelBufferBindCount=0;
+    auto inherited=[device newIndirectCommandBufferWithDescriptor:icbDescriptor maxCommandCount:1 options:MTLResourceStorageModePrivate];
+    auto record=[inherited indirectComputeCommandAtIndex:0];if(!record)return 1;
+    [record setComputePipelineState:indexed];[record setStageInRegion:MTLRegionMake1D(3,3)];dispatch(record);
+    auto nested=[queue commandBuffer];auto compute=[nested computeCommandEncoder];
+    if(!compute)return 1;
+    [compute setBuffer:input offset:0 atIndex:7];[compute setBuffer:index offset:0 atIndex:5];
+    [compute setBuffer:output offset:0 atIndex:0];
+    [compute executeCommandsInBuffer:inherited withRange:NSMakeRange(0,1)];[compute endEncoding];
+    if(!completed(nested) || memcmp(values,expected+4,4*sizeof(float))) {
+        fputs("Compute ICB stage-in inherited buffer mismatch\n",stderr);return 1;
+    }
+    puts("COMPUTE_STAGE_INPUT_ICB per_command=pass reset=pass inherited_pipeline=pass inherited_buffers=pass");
     return 0;
 }

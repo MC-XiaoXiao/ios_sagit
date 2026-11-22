@@ -22,7 +22,8 @@ struct Command {
     NSUInteger start=0,count=0,instances=0,baseInstance=0;
     NSInteger baseVertex=0;
     MTLSize threads{},local{};
-    bool barrier=false;
+    MTLStageInRegionIndirectArguments stageRegion{};
+    bool barrier=false,hasStageRegion=false;
 };
 
 static void invalid(NSString *message) {
@@ -58,6 +59,7 @@ static void invalid(NSString *message) {
 @interface QcomMTLIndirectRenderCommand : QcomMTLIndirectCommand <MTLIndirectRenderCommand>
 @end
 @interface QcomMTLIndirectComputeCommand : QcomMTLIndirectCommand <MTLIndirectComputeCommand>
+- (MTLRegion)getStageInRegion;
 @end
 
 @implementation QcomMTLIndirectCommandBuffer
@@ -198,6 +200,25 @@ static void invalid(NSString *message) {
 
 @implementation QcomMTLIndirectComputeCommand
 + (Protocol *)metalProtocol {return @protocol(MTLIndirectComputeCommand);}
+- (void)setStageInRegion:(MTLRegion)region {
+    MTLStageInRegionIndirectArguments value{};
+    if(!stageInputRegion(region,value)) {
+        MetalICB::invalid(@"Invalid indirect command stage-in region");return;
+    }
+    [_icb->_commandsLock lock];
+    auto &slot=_icb->_commands[_index];
+    slot.stageRegion=value;slot.hasStageRegion=true;
+    [_icb->_commandsLock unlock];
+}
+- (MTLRegion)getStageInRegion {
+    MTLStageInRegionIndirectArguments value{};
+    [_icb->_commandsLock lock];
+    const auto found=_icb->_commands.find(_index);
+    if(found!=_icb->_commands.end())value=found->second.stageRegion;
+    [_icb->_commandsLock unlock];
+    return MTLRegionMake3D(value.stageInOrigin[0],value.stageInOrigin[1],value.stageInOrigin[2],
+        value.stageInSize[0],value.stageInSize[1],value.stageInSize[2]);
+}
 - (void)setComputePipelineState:(id<MTLComputePipelineState>)pipeline {
     if(_icb->_icbDescriptor.inheritPipelineState || ![pipeline isKindOfClass:[QcomMTLComputePipeline class]] ||
         pipeline.device!=_icb.device || !pipeline.supportIndirectCommandBuffers) {
