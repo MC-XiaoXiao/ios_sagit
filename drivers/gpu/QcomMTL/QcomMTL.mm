@@ -1099,6 +1099,10 @@ static bool visibleTableMatches(QcomMTLBuffer *,QcomMTLFunction *);
     QcomMTLBuffer *_resolveParameters[2];
     const GPU::Shader::Program *_planeResolvePrograms[2];
     uint32_t _samples;
+    MetalLifetime::Reference<QcomMTLBuffer *> _tessellationFactors;
+    NSUInteger _tessellationFactorOffset;
+    float _tessellationScale;
+    BOOL _hasTessellationScale,_expandedPatch;
     MetalLifetime::Reference<QcomMTLBuffer *> _buffers[QGPU_METAL_BUFFER_BINDING_COUNT]; NSUInteger _offsets[QGPU_METAL_BUFFER_BINDING_COUNT];
     MetalLifetime::Reference<QcomMTLBuffer *> _fragmentBuffers[QGPU_METAL_BUFFER_BINDING_COUNT]; NSUInteger _fragmentOffsets[QGPU_METAL_BUFFER_BINDING_COUNT];
     MTLScissorRect _scissor; BOOL _ended, _depthClamp;
@@ -1142,6 +1146,7 @@ static bool visibleTableMatches(QcomMTLBuffer *,QcomMTLFunction *);
 @end
 
 #include "MetalIndirectCommands.h"
+#include "MetalTessellation.h"
 
 namespace {
 static BOOL recordPlaneTransfer(QcomMTLCommandBuffer *buffer,const GPU::Plane::CopyPlan &plan,
@@ -1519,6 +1524,13 @@ Archive::Pipeline archivePipeline(QcomMTLRenderPipeline *pipeline) {
     [bytes appendBytes:pipeline->_colorStates length:sizeof(pipeline->_colorStates)];
     [bytes appendBytes:pipeline->_vertexInput.attributes length:sizeof(pipeline->_vertexInput.attributes)];
     [bytes appendBytes:pipeline->_vertexInput.layouts length:sizeof(pipeline->_vertexInput.layouts)];
+    if(pipeline->_vertex->_program->flags&QGPU_SOFTWARE_TRIANGLE_PATCH) {
+        auto desc=pipeline->_descriptor;
+        archiveWord(bytes,desc.tessellationPartitionMode);
+        archiveWord(bytes,desc.tessellationFactorScaleEnabled);
+        archiveWord(bytes,desc.tessellationOutputWindingOrder);
+        archiveWord(bytes,desc.maxTessellationFactor);
+    }
     result.key=archiveHash(bytes.bytes,bytes.length);return result;
 }
 template<class P> bool pipelineArchiveLookup(NSArray *archives,QcomMTLDevice *device,P *pipeline,MTLPipelineOption options,NSError **error) {
@@ -4173,8 +4185,8 @@ static MTLArgument *reflectArgumentBuffer(const GPU::Compiler::ArgumentBufferLay
     unsigned stage=_program?_program->stage:_reflectedStage;
     return stage==3?MTLFunctionTypeVisible:stage == GPU::Shader::Compute ? MTLFunctionTypeKernel : stage == GPU::Shader::Vertex ? MTLFunctionTypeVertex : MTLFunctionTypeFragment;
 }
-- (MTLPatchType)patchType { return MTLPatchTypeNone; }
-- (NSInteger)patchControlPointCount { return 0; }
+- (MTLPatchType)patchType {return _program && (_program->flags&QGPU_SOFTWARE_TRIANGLE_PATCH)?MTLPatchTypeTriangle:MTLPatchTypeNone;}
+- (NSInteger)patchControlPointCount {return self.patchType==MTLPatchTypeTriangle?GPU::MetalTessellation::ControlPoints:0;}
 - (NSArray *)vertexAttributes { return @[]; }
 - (NSArray *)stageInputAttributes { return @[]; }
 - (NSDictionary *)functionConstantsDictionary { return _constantInfo ?: @{}; }
@@ -4968,8 +4980,20 @@ static bool visibleTableMatches(QcomMTLBuffer *buffer,QcomMTLFunction *function)
         vertex->_program->stage != GPU::Shader::Vertex || fragment->_program->stage != GPU::Shader::Fragment ||
         (d.rasterSampleCount!=1 && d.rasterSampleCount!=2 && d.rasterSampleCount!=4) || !d.rasterizationEnabled || d.alphaToOneEnabled ||
         (d.depthAttachmentPixelFormat!=MTLPixelFormatInvalid && !depthFormat(d.depthAttachmentPixelFormat)) ||
-        (d.stencilAttachmentPixelFormat!=MTLPixelFormatInvalid && !stencilFormat(d.stencilAttachmentPixelFormat)) ||
-        d.tessellationPartitionMode != MTLTessellationPartitionModePow2) return nil;
+        (d.stencilAttachmentPixelFormat!=MTLPixelFormatInvalid && !stencilFormat(d.stencilAttachmentPixelFormat))) return nil;
+    const bool patch=vertex->_program->flags&QGPU_SOFTWARE_TRIANGLE_PATCH;
+    if(patch) {
+        if(d.supportIndirectCommandBuffers || d.tessellationFactorStepFunction!=MTLTessellationFactorStepFunctionConstant ||
+            d.tessellationFactorFormat!=MTLTessellationFactorFormatHalf ||
+            d.tessellationControlPointIndexType!=MTLTessellationControlPointIndexTypeNone ||
+            d.tessellationOutputWindingOrder>MTLWindingCounterClockwise ||
+            (d.tessellationPartitionMode!=MTLTessellationPartitionModePow2 && d.tessellationPartitionMode!=MTLTessellationPartitionModeInteger) ||
+            !d.maxTessellationFactor || d.maxTessellationFactor>GPU::MetalTessellation::MaxFactor)return nil;
+        // The internal barycentric attribute replaces vertex fetch. User
+        // control points can still be read through ordinary Metal buffers.
+        if(d.vertexDescriptor)for(unsigned i=0;i<QGPU_MAX_ATTRIBUTES;++i)
+            if(d.vertexDescriptor.attributes[i].format!=MTLVertexFormatInvalid)return nil;
+    } else if(d.tessellationPartitionMode!=MTLTessellationPartitionModePow2) return nil;
     if(d.maxVertexAmplificationCount>1 ||
         (d.inputPrimitiveTopology!=MTLPrimitiveTopologyClassUnspecified && d.inputPrimitiveTopology!=MTLPrimitiveTopologyClassTriangle) ||
         d.vertexPreloadedLibraries.count || d.fragmentPreloadedLibraries.count ||
@@ -4998,9 +5022,20 @@ static bool visibleTableMatches(QcomMTLBuffer *buffer,QcomMTLFunction *function)
     }
     if(!attachmentPresent)return nil;
     const auto &vp=*vertex->_program;
+    MTLVertexDescriptor *vertexDescriptor=d.vertexDescriptor;
+    if(patch) {
+        const unsigned attribute=GPU::MetalTessellation::VertexAttribute;
+        const unsigned buffer=GPU::MetalTessellation::VertexBuffer;
+        vertexDescriptor=[MTLVertexDescriptor vertexDescriptor];
+        vertexDescriptor.attributes[attribute].format=MTLVertexFormatFloat4;
+        vertexDescriptor.attributes[attribute].bufferIndex=buffer;
+        vertexDescriptor.layouts[buffer].stride=sizeof(GPU::MetalTessellation::Vertex);
+        vertexDescriptor.layouts[buffer].stepFunction=MTLVertexStepFunctionPerVertex;
+        vertexDescriptor.layouts[buffer].stepRate=1;
+    }
     uint32_t logicalFetchMask=0;
     for (unsigned i=0;i<QGPU_MAX_ATTRIBUTES;++i) if (vp.attributeMask&(1u<<i)) {
-        auto attribute=d.vertexDescriptor.attributes[i];if (!attribute || attribute.bufferIndex>=QGPU_METAL_BUFFER_BINDING_COUNT ||
+        auto attribute=vertexDescriptor.attributes[i];if (!attribute || attribute.bufferIndex>=QGPU_METAL_BUFFER_BINDING_COUNT ||
             attribute.offset>2047 || attribute.format>UINT32_MAX) return nil;
         _vertexInput.attributes[i]={uint32_t(attribute.format),uint32_t(attribute.offset),uint32_t(attribute.bufferIndex),0};
         logicalFetchMask|=1u<<attribute.bufferIndex;
@@ -5013,7 +5048,7 @@ static bool visibleTableMatches(QcomMTLBuffer *buffer,QcomMTLFunction *function)
     if(!vertexSlots.addMask(logicalFetchMask))return nil;
     for (unsigned i=0;i<QGPU_MAX_ATTRIBUTES;++i) if (vp.attributeMask&(1u<<i)) {
         auto &attribute=_vertexInput.attributes[i];
-        auto layout=d.vertexDescriptor.layouts[attribute.buffer];
+        auto layout=vertexDescriptor.layouts[attribute.buffer];
         if (!layout || layout.stride>2048 || layout.stepFunction>MTLVertexStepFunctionPerInstance || layout.stepRate>UINT32_MAX) return nil;
         attribute.buffer=vertexSlots.physical(attribute.buffer);
         _vertexInput.layouts[attribute.buffer]={uint32_t(layout.stride),uint32_t(layout.stepFunction),uint32_t(layout.stepRate),0};
@@ -7365,7 +7400,7 @@ bool snapshotICB(NSArray *resources,NSRange range,const uint32_t *indirect,std::
 
 @implementation QcomMTLRenderEncoder
 - (void)clearBindings {
-    _pipeline.set(nil,false);_visibility.set(nil,false);
+    _pipeline.set(nil,false);_visibility.set(nil,false);_tessellationFactors.set(nil,false);
     _depth.set(nil,false);
     _stencil.set(nil,false);
     for(auto &reference:_targets)reference.set(nil,false);
@@ -7380,7 +7415,8 @@ bool snapshotICB(NSArray *resources,NSRange range,const uint32_t *indirect,std::
 - (NSArray *)copyLiveBindings {
     if(_buffer.retainedReferences)return @[];
     NSMutableArray *live=[NSMutableArray new];
-    if(!captureReference(_pipeline,live) || !captureReference(_depth,live) || !captureReference(_stencil,live) || !captureReference(_visibility,live))return nil;
+    if(!captureReference(_pipeline,live) || !captureReference(_depth,live) || !captureReference(_stencil,live) ||
+        !captureReference(_visibility,live) || !captureReference(_tessellationFactors,live))return nil;
     for(const auto &reference:_targets)if(!captureReference(reference,live))return nil;
     for(const auto &reference:_resolveTargets)if(!captureReference(reference,live))return nil;
     for(const auto &reference:_buffers)if(!captureReference(reference,live))return nil;
@@ -8381,6 +8417,10 @@ bool snapshotICB(NSArray *resources,NSRange range,const uint32_t *indirect,std::
     checkEncoder(_ended);
     __attribute__((objc_precise_lifetime)) NSArray *live=[self copyLiveBindings];
     if(!live){[_buffer fail:failure(@"An unretained render binding expired",MTLCommandBufferErrorInvalidResource)];return;}
+    if(_pipeline.get() && _pipeline.get()->_vertex &&
+        bool(_pipeline.get()->_vertex->_program->flags&QGPU_SOFTWARE_TRIANGLE_PATCH)!=bool(_expandedPatch)) {
+        [_buffer fail:failure(@"Patch pipelines require drawPatches encoding")];return;
+    }
     if (!_pipeline.get() || _pipeline.get()->_tile || (primitive != MTLPrimitiveTypeLine && primitive != MTLPrimitiveTypeTriangle && primitive != MTLPrimitiveTypeTriangleStrip) ||
         start > UINT32_MAX || count > GPU::Shader::MaxDrawVertices || start+count > UINT32_MAX ||
         instances > GPU::Shader::MaxDrawInstances || uint64_t(count)*instances > GPU::Shader::MaxDrawInvocations ||
@@ -8611,6 +8651,107 @@ bool snapshotICB(NSArray *resources,NSRange range,const uint32_t *indirect,std::
     }
     [self encodeDraw:type start:0 count:count instances:instances baseInstance:baseInstance
         indices:(QcomMTLBuffer *)indices indexSize:indexType == MTLIndexTypeUInt16 ? 2 : 4 offset:offset baseVertex:baseVertex];
+}
+- (void)setTessellationFactorBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset instanceStride:(NSUInteger)stride {
+    checkEncoder(_ended);
+    if((offset&3) || (stride&3) || (buffer && (![buffer isKindOfClass:[QcomMTLBuffer class]] ||
+        [buffer isKindOfClass:[QcomMTLIndirectCommandBuffer class]] || buffer.device!=self.device ||
+        !validRange(buffer.length,offset,sizeof(GPU::MetalTessellation::TriangleFactors))))) {
+        [_buffer fail:failure(@"Invalid tessellation factor buffer",MTLCommandBufferErrorInvalidResource)];return;
+    }
+    _tessellationFactors.set((QcomMTLBuffer *)buffer,_buffer.retainedReferences);
+    _tessellationFactorOffset=offset;
+}
+- (void)setTessellationFactorScale:(float)scale {
+    checkEncoder(_ended);
+    if(!std::isfinite(scale) || scale<0 || scale>65504.0f) {
+        [_buffer fail:failure(@"Tessellation scale must be representable as a finite nonnegative half")];return;
+    }
+    _tessellationScale=scale;_hasTessellationScale=YES;
+}
+- (void)drawPatches:(NSUInteger)points patchStart:(NSUInteger)start patchCount:(NSUInteger)count
+    patchIndexBuffer:(id<MTLBuffer>)patchIndices patchIndexBufferOffset:(NSUInteger)patchOffset
+    instanceCount:(NSUInteger)instances baseInstance:(NSUInteger)base {
+    checkEncoder(_ended);
+    using namespace GPU::MetalTessellation;
+    static_assert(sizeof(TriangleFactors)==sizeof(MTLTriangleTessellationFactorsHalf) &&
+        sizeof(TriangleFactors)==sizeof(MTLIndirectCommandBufferExecutionRange));
+    auto pipeline=_pipeline.get();
+    if(!pipeline || !pipeline->_vertex || !(pipeline->_vertex->_program->flags&QGPU_SOFTWARE_TRIANGLE_PATCH) ||
+        points!=ControlPoints || patchIndices || patchOffset || _parallelChild || _memorylessAttachments ||
+        !validRange(MaxPatchEnd,start,count) || instances>GPU::Shader::MaxDrawInstances ||
+        base>UINT32_MAX || base+instances>UINT32_MAX) {
+        [_buffer fail:failure(@"Invalid or unsupported triangle patch draw")];return;
+    }
+    if(!count || !instances || !_scissor.width || !_scissor.height || _emptyViewport)return;
+    auto factors=_tessellationFactors.get();
+    auto live=[self copyLiveBindings];
+    if(!factors || !live) {
+        [_buffer fail:failure(@"Missing tessellation factor buffer or expired render binding",MTLCommandBufferErrorInvalidResource)];return;
+    }
+    auto child=[self snapshotIndirectEncoderInheritingBuffers:YES pipeline:YES];
+    if(!child){[_buffer fail:failure(@"Patch encoder allocation failed",MTLCommandBufferErrorOutOfMemory)];return;}
+    child->_expandedPatch=YES;
+    const auto desc=pipeline->_descriptor;
+    const float scale=(desc.tessellationFactorScaleEnabled && _hasTessellationScale)?_tessellationScale:1.0f;
+    const unsigned maximum=unsigned(desc.maxTessellationFactor);
+    const bool powerOfTwo=desc.tessellationPartitionMode==MTLTessellationPartitionModePow2;
+    const bool clockwise=desc.tessellationOutputWindingOrder==MTLWindingClockwise;
+    _gmemCandidate=NO;
+    [_buffer->_condition lock];
+    for(const auto &target:_targets) {
+        auto texture=target.get();
+        if(texture && texture->_isDrawable)_buffer->_writesDrawable=YES;
+    }
+    [_buffer->_condition unlock];
+    // The existing ordered staging step retires the GPU copy before expansion.
+    // It also preserves any attachment clears and earlier draws in this pass.
+    [_buffer recordICBAction:^NSError *(NSArray *,const uint32_t *words,QcomMTLCommandBuffer **recording) {
+        TriangleFactors factorData;
+        memcpy(&factorData,words,sizeof(factorData));
+        unsigned segments=0;
+        switch(uniformTriangleFactor(factorData,scale,maximum,powerOfTwo,segments)) {
+        case FactorResult::Culled:return nil;
+        case FactorResult::Unsupported:return failure(@"Only equal integral edge and inside tessellation factors are supported");
+        case FactorResult::Draw:break;
+        }
+        const uint64_t vertexCount=uint64_t(segments)*segments*3*count;
+        if(vertexCount>GPU::Shader::MaxDrawVertices || vertexCount*instances>GPU::Shader::MaxDrawInvocations)
+            return failure(@"Tessellation exceeds the draw vertex limit",MTLCommandBufferErrorOutOfMemory);
+        auto upload=[child.device newBufferWithLength:size_t(vertexCount)*sizeof(Vertex) options:MTLResourceStorageModeShared];
+        auto *vertices=static_cast<Vertex *>(upload.contents);
+        if(!vertices)return failure(@"Tessellation vertex allocation failed",MTLCommandBufferErrorOutOfMemory);
+        for(uint32_t patch=uint32_t(start);patch<start+count;++patch)vertices=expandTriangle(segments,patch,clockwise,vertices);
+        [child->_buffer retainInternalResource:upload];
+        [child setVertexBuffer:upload offset:0 atIndex:VertexBuffer];
+        [child encodeDraw:MTLPrimitiveTypeTriangle start:0 count:size_t(vertexCount) instances:instances baseInstance:base
+            indices:nil indexSize:0 offset:0 baseVertex:0];
+        *recording=child->_buffer;
+        return child->_buffer.error;
+    } resources:live argumentBuffer:factors offset:_tessellationFactorOffset];
+}
+- (void)rejectUnsupportedPatchDraw {
+    checkEncoder(_ended);
+    [_buffer fail:failure(@"Indexed and indirect argument patch draws are unsupported")];
+}
+- (void)drawPatches:(NSUInteger)points patchIndexBuffer:(id<MTLBuffer>)patchIndices
+    patchIndexBufferOffset:(NSUInteger)patchOffset indirectBuffer:(id<MTLBuffer>)arguments indirectBufferOffset:(NSUInteger)offset {
+    (void)points;(void)patchIndices;(void)patchOffset;(void)arguments;(void)offset;
+    [self rejectUnsupportedPatchDraw];
+}
+- (void)drawIndexedPatches:(NSUInteger)points patchStart:(NSUInteger)start patchCount:(NSUInteger)count
+    patchIndexBuffer:(id<MTLBuffer>)patchIndices patchIndexBufferOffset:(NSUInteger)patchOffset
+    controlPointIndexBuffer:(id<MTLBuffer>)controlIndices controlPointIndexBufferOffset:(NSUInteger)controlOffset
+    instanceCount:(NSUInteger)instances baseInstance:(NSUInteger)base {
+    (void)points;(void)start;(void)count;(void)patchIndices;(void)patchOffset;
+    (void)controlIndices;(void)controlOffset;(void)instances;(void)base;
+    [self rejectUnsupportedPatchDraw];
+}
+- (void)drawIndexedPatches:(NSUInteger)points patchIndexBuffer:(id<MTLBuffer>)patchIndices
+    patchIndexBufferOffset:(NSUInteger)patchOffset controlPointIndexBuffer:(id<MTLBuffer>)controlIndices
+    controlPointIndexBufferOffset:(NSUInteger)controlOffset indirectBuffer:(id<MTLBuffer>)arguments indirectBufferOffset:(NSUInteger)offset {
+    (void)points;(void)patchIndices;(void)patchOffset;(void)controlIndices;(void)controlOffset;(void)arguments;(void)offset;
+    [self rejectUnsupportedPatchDraw];
 }
 - (void)drawIndirect:(MTLPrimitiveType)type indexBuffer:(QcomMTLBuffer *)indices indexSize:(NSUInteger)indexSize
     indexBufferOffset:(NSUInteger)indexOffset indirectBuffer:(id<MTLBuffer>)buffer indirectBufferOffset:(NSUInteger)offset {

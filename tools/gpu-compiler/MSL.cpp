@@ -420,11 +420,17 @@ struct Parser {
         if(structures.count(value.first) || !globalSamplers.emplace(value).second)fail("duplicate global sampler");
     }
     Entry entry() {
+        const bool patch=pos<t.size() && t[pos]=="[[";
+        if(patch) {
+            take("[[");take("patch");take("(");take("triangle");take(",");take("3");take(")");take("]]");
+        }
         auto stage=take(), result=take(), name=take();
         unsigned s=stage=="kernel"?0:stage=="vertex"?1:stage=="fragment"?2:3;
         bool aggregate=(s==1 || s==2) && structures.count(result);
         if (s==3 || (!aggregate && result!=(s==0?"void":"float4") && !(s==2 && result=="void")) || !identifier(name) || name.size()>=96) fail("unsupported entry signature");
         Entry e; e.name=name; e.reflection.stage=s;
+        if(patch && s!=1)fail("patch is only valid on a post-tessellation vertex function");
+        if(patch)e.reflection.flags|=QGPU_SOFTWARE_TRIANGLE_PATCH;
         auto params=group("(",")"), body=group("{","}");
         auto saved=std::move(t); size_t resume=pos; t=std::move(params); pos=0;
         struct Buffer { unsigned slot, index = 0;bool atomic=false,sign=false,reference=false;std::string type;bool dynamic=false; };
@@ -442,6 +448,7 @@ struct Parser {
         std::set<std::string> arrayTextures,cubeTextures,multisampleTextures,bufferTextures;std::set<bool> cubeHeaders;
         std::set<unsigned> graphicsHeaders,fetchSlots;
         std::map<std::string,std::string> aliases,structVariables;
+        if(patch)header+="layout(location=0) in vec4 _qpatch;\n";
         if (aggregate) {
             declaredStructures.insert(result);
             header+=structGLSL(result);prefix+="_qtype_"+result+" _qresult;\n";bool havePosition=false;unsigned index=0;
@@ -548,15 +555,21 @@ struct Parser {
                 system[variable]=attr=="sample_id"?"uint(gl_SampleID)":"uint(gl_SampleMaskIn[0])";
             } else if (!pointer && (
                 (s==1 && kind=="uint" && (attr=="vertex_id" || attr=="instance_id")) || (s==2 && kind=="float4" && attr=="position"))) {
+                if(patch && attr=="vertex_id")fail("vertex_id is not a post-tessellation input");
                 if (!attributes.insert(attr).second) fail("duplicate system input");
                 system[variable]=s==2?"gl_FragCoord":
                     attr=="instance_id"?"uint(gl_InstanceID)":"uint(gl_VertexID)";
                 if (s!=2) indices[variable]=attr=="instance_id"?2:1;
+            } else if(patch && !pointer && ((kind=="float3" && attr=="position_in_patch") || (kind=="uint" && attr=="patch_id"))) {
+                if(!attributes.insert(attr).second)fail("duplicate patch function input");
+                system[variable]=attr=="position_in_patch"?"_qpatch.xyz":"uint(_qpatch.w)";
             } else if (!pointer && s==1 && attr=="attribute") {
+                if(patch)fail("stage attributes are outside the triangle patch profile");
                 std::string key="attribute:"+std::to_string(slot);if (!attributes.insert(key).second) fail("duplicate vertex attribute");
                 header+="layout(location="+std::to_string(slot)+") in "+glslType(kind)+" _qattrib"+std::to_string(slot)+";\n";
                 aliases[variable]="_qattrib"+std::to_string(slot);
             } else if (!pointer && s!=0 && attr=="stage_in" && structures.count(kind) && attributes.insert("stage_in").second) {
+                if(patch)fail("stage_in is outside the triangle patch profile");
                 aliases[variable]="_qstage";structVariables[variable]=kind;
                 if (declaredStructures.insert(kind).second) header+=structGLSL(kind);
                 prefix+="_qtype_"+kind+" _qstage;\n";unsigned index=0;
@@ -1003,6 +1016,7 @@ struct Parser {
             [&](const std::string &type,const std::string &name,bool array){auto alias=declare(type,name);if(array)privateArrays.insert(name);return alias;},declareShared,declareSampler,scope,output,
             [&](){if(s!=2)fail("discard_fragment is fragment-only");usesDiscard=true;return std::string("demote;\n");});
         std::string lowered=statements.run(result!="void");
+        if(patch && !attributes.count("position_in_patch"))fail("a triangle patch requires position_in_patch");
         e.reflection.writeMask&=e.reflection.bufferMask;
         for (unsigned i=0;i<8;++i) if (!(e.reflection.bufferMask&(1u<<i))) e.reflection.strides[i]=0;
         header=bufferHeader()+header;

@@ -52,6 +52,7 @@ bool compileEntries(const std::vector<Entry> &entries,uint64_t registry,std::vec
             if(variant>=2 && !info.codeWords)continue;
             info.bufferMask=entry.reflection.bufferMask;info.writeMask=entry.reflection.writeMask;
             info.instanceMask=entry.reflection.instanceMask;
+            info.flags|=entry.reflection.flags&QGPU_SOFTWARE_TRIANGLE_PATCH;
             info.textureBindings=entry.reflection.textureBindings;
             info.bufferBindings=entry.reflection.bufferBindings;
             if(info.framebufferMask&~entry.reflection.framebufferMask) {

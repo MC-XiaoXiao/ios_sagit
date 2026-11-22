@@ -23,6 +23,8 @@
 #define QGPU_TILE_SHADER (1u << 29)
 // Cooperative 8x8 matrices use all 64 lanes of an A540 subgroup.
 #define QGPU_SIMD_MATRIX (1u << 30)
+// Post-tessellation vertex input supplied by ordered software patch expansion.
+#define QGPU_SOFTWARE_TRIANGLE_PATCH (1u << 31)
 // A5xx shares SB4_SSBO between graphics stages. Metal binding namespaces are
 // independent: VS uses [0,8), FS uses [8,16); CS has its own state block.
 #define QGPU_STAGE_BUFFER_COUNT 8u

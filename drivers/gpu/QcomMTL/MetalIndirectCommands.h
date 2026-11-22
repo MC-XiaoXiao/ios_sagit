@@ -196,6 +196,25 @@ static void invalid(NSString *message) {
     slot.count=count;slot.instances=instances;slot.baseVertex=baseVertex;slot.baseInstance=baseInstance;
     [_icb->_commandsLock unlock];
 }
+- (void)drawPatches:(NSUInteger)points patchStart:(NSUInteger)start patchCount:(NSUInteger)count
+    patchIndexBuffer:(id<MTLBuffer>)patchIndices patchIndexBufferOffset:(NSUInteger)patchOffset
+    instanceCount:(NSUInteger)instances baseInstance:(NSUInteger)base
+    tessellationFactorBuffer:(id<MTLBuffer>)factorBuffer tessellationFactorBufferOffset:(NSUInteger)factorOffset
+    tessellationFactorBufferInstanceStride:(NSUInteger)stride {
+    (void)points;(void)start;(void)count;(void)patchIndices;(void)patchOffset;
+    (void)instances;(void)base;(void)factorBuffer;(void)factorOffset;(void)stride;
+    MetalICB::invalid(@"Indirect command buffers do not support tessellation");
+}
+- (void)drawIndexedPatches:(NSUInteger)points patchStart:(NSUInteger)start patchCount:(NSUInteger)count
+    patchIndexBuffer:(id<MTLBuffer>)patchIndices patchIndexBufferOffset:(NSUInteger)patchOffset
+    controlPointIndexBuffer:(id<MTLBuffer>)controlIndices controlPointIndexBufferOffset:(NSUInteger)controlOffset
+    instanceCount:(NSUInteger)instances baseInstance:(NSUInteger)base
+    tessellationFactorBuffer:(id<MTLBuffer>)factorBuffer tessellationFactorBufferOffset:(NSUInteger)factorOffset
+    tessellationFactorBufferInstanceStride:(NSUInteger)stride {
+    (void)points;(void)start;(void)count;(void)patchIndices;(void)patchOffset;(void)controlIndices;(void)controlOffset;
+    (void)instances;(void)base;(void)factorBuffer;(void)factorOffset;(void)stride;
+    MetalICB::invalid(@"Indirect command buffers do not support tessellation");
+}
 @end
 
 @implementation QcomMTLIndirectComputeCommand
@@ -235,6 +254,11 @@ static void invalid(NSString *message) {
     [_icb->_commandsLock lock];
     auto &slot=_icb->_commands[_index];slot.kind=MetalICB::Kind::Groups;slot.threads=threads;slot.local=local;
     [_icb->_commandsLock unlock];
+}
+- (void)concurrentDispatchThreads:(MTLSize)threads threadsPerThreadgroup:(MTLSize)local {
+    // AGX A8 and A9 preserve the existing group record on this selector.
+    // Creation still rejects descriptors requesting nonuniform dispatches.
+    (void)threads;(void)local;
 }
 - (void)setThreadgroupMemoryLength:(NSUInteger)length atIndex:(NSUInteger)index {
     if(index>=_icb->_icbDescriptor.maxKernelThreadgroupMemoryBindCount || index>=GPU::Shader::MaxBindings) {

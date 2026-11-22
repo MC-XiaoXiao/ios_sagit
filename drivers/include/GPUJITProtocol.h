@@ -77,7 +77,8 @@ inline bool validDescription(const QGPUProgramDescription &p) {
         p.immediateBase > p.constlen * 4 || p.immediateCount > p.constlen * 4 - p.immediateBase ||
         p.driverBase > p.constlen * 4 || p.driverCount > p.constlen * 4 - p.driverBase ||
         p.driverCount > (p.stage == Shader::Vertex ? 40u : p.stage == Shader::Compute ? 16u : 4u) ||
-        p.bufferMask > 255 || (p.writeMask & ~p.bufferMask) || p.textureCount > QGPU_GRAPHICS_TEXTURE_COUNT || (p.flags & ~(16777215u|QGPU_FRAGMENT_FLAGS|QGPU_BUFFER_SIZE_CONSTANTS|QGPU_CONSTANT_WINDOWS_REQUIRED|QGPU_FRAMEBUFFER_TILE_ORIGIN|QGPU_TILE_SHADER|QGPU_SIMD_MATRIX)) ||
+        p.bufferMask > 255 || (p.writeMask & ~p.bufferMask) || p.textureCount > QGPU_GRAPHICS_TEXTURE_COUNT || (p.flags & ~(16777215u|QGPU_FRAGMENT_FLAGS|QGPU_BUFFER_SIZE_CONSTANTS|QGPU_CONSTANT_WINDOWS_REQUIRED|QGPU_FRAMEBUFFER_TILE_ORIGIN|QGPU_TILE_SHADER|QGPU_SIMD_MATRIX|QGPU_SOFTWARE_TRIANGLE_PATCH)) ||
+        ((p.flags&QGPU_SOFTWARE_TRIANGLE_PATCH) && (p.stage!=Shader::Vertex || p.attributeMask!=1)) ||
         ((p.flags&QGPU_FRAMEBUFFER_TILE_ORIGIN) && (p.stage!=Shader::Fragment || !p.framebufferMask)) ||
         (p.stage==Shader::Compute ? (p.flags&19u) : p.stage==Shader::Vertex ? (p.flags&119u) : (p.flags&100u)) ||
         p.localID > 252 || p.groupID > 252 || p.vertexID > 252 || p.position > 252 ||
@@ -151,7 +152,7 @@ inline bool valid(const QGPUProgramImage &image, uint64_t registry) {
     if (m.stage!=p.stage || !(m.sampleFlags&QGPU_SAMPLE_MSAA) || (m.flags&QGPU_CONSTANT_WINDOWS_REQUIRED) || !validDescription(m) ||
         bool(p.sampleFlags&QGPU_FRONT_FACE_REG_MASK)!=bool(m.sampleFlags&QGPU_FRONT_FACE_REG_MASK) ||
         m.bufferMask!=p.bufferMask || m.writeMask!=p.writeMask || m.instanceMask!=p.instanceMask || m.varyingCount!=p.varyingCount || m.framebufferMask!=p.framebufferMask || m.textureBindings!=p.textureBindings || m.bufferBindings!=p.bufferBindings ||
-        ((m.flags^p.flags)&(QGPU_FRAMEBUFFER_TILE_ORIGIN|QGPU_TILE_SHADER|QGPU_SIMD_MATRIX))) return false;
+        ((m.flags^p.flags)&(QGPU_FRAMEBUFFER_TILE_ORIGIN|QGPU_TILE_SHADER|QGPU_SIMD_MATRIX|QGPU_SOFTWARE_TRIANGLE_PATCH))) return false;
     for (unsigned i=0;i<8;++i) if (m.strides[i]!=p.strides[i]) return false;
     if(m.constantWindowCount!=p.constantWindowCount)return false;
     for(unsigned i=0;i<QGPU_MAX_CONSTANT_WINDOWS;++i)
