@@ -937,7 +937,7 @@ struct QcomMTLDrawArguments {
 @public QcomMTLDevice *_owner; const GPU::Shader::Program *_program; id _dynamicProgram; NSUInteger _maxThreads;
     NSString *_declaredName;NSDictionary *_constantInfo;unsigned _reflectedStage;
     NSData *_air;std::vector<GPU::Compiler::FunctionConstantValue> _airConstants;
-    BOOL _usesStageInput;
+    BOOL _usesStageInput,_usesPostTessellation;
     // Metadata remains queryable even when this GPU has no native code yet.
     QcomMTLFunction *(^_materialize)(NSError **);
     NSString *_archiveEntryName;
@@ -1025,6 +1025,7 @@ static bool visibleTableMatches(QcomMTLBuffer *,QcomMTLFunction *);
 @public QcomMTLFunction *_tile;NSUInteger _tileMaxThreads;BOOL _tileMatches;
     MTLRenderPipelineDescriptor *_descriptor;MTLTileRenderPipelineDescriptor *_tileDescriptor;
     QcomMTLFunction *_vertex, *_fragment; MTLPixelFormat _formats[QGPU_COLOR_TARGET_COUNT],_depthFormat,_stencilFormat;
+    GPU::Compiler::PostTessellationLayout _postTessellation;
     GPU::Shader::ColorState _colorStates[QGPU_COLOR_TARGET_COUNT];
     uint32_t _samples,_alphaToCoverage;
     GPU::Shader::RenderState _state;
@@ -4266,7 +4267,10 @@ static MTLArgument *reflectArgumentBuffer(const GPU::Compiler::ArgumentBufferLay
     unsigned stage=_program?_program->stage:_reflectedStage;
     return stage==3?MTLFunctionTypeVisible:stage == GPU::Shader::Compute ? MTLFunctionTypeKernel : stage == GPU::Shader::Vertex ? MTLFunctionTypeVertex : MTLFunctionTypeFragment;
 }
-- (MTLPatchType)patchType {return _program && (_program->flags&QGPU_SOFTWARE_TRIANGLE_PATCH)?MTLPatchTypeTriangle:MTLPatchTypeNone;}
+- (MTLPatchType)patchType {
+    return _usesPostTessellation || (_program && (_program->flags&QGPU_SOFTWARE_TRIANGLE_PATCH))?
+        MTLPatchTypeTriangle:MTLPatchTypeNone;
+}
 - (NSInteger)patchControlPointCount {return self.patchType==MTLPatchTypeTriangle?GPU::MetalTessellation::ControlPoints:0;}
 - (NSArray *)vertexAttributes { return @[]; }
 - (NSArray *)stageInputAttributes { return @[]; }
@@ -4608,6 +4612,7 @@ static MTLArgument *reflectArgumentBuffer(const GPU::Compiler::ArgumentBufferLay
         unsigned expectedLinkage=selected->type==4?3:selected->type==0?1:selected->type==1?2:0;
         if(linkageStage!=expectedLinkage) {[_entryLock unlock];if(error)*error=shaderFailure(@"MTLB TYPE disagrees with AIR linkage stage");return nil;}
         bool stageInput=[linkage[@"stageInput"] boolValue];
+        bool postTessellation=[linkage[@"postTessellation"] boolValue];
         if(!linkage) {
             if(!linkageStage && !hasTables && !hasArgumentBuffers && (!system || !system->variantCount)) {
                 std::string diagnostic;
@@ -4615,9 +4620,16 @@ static MTLArgument *reflectArgumentBuffer(const GPU::Compiler::ArgumentBufferLay
                     [_entryLock unlock];*error=shaderFailure([NSString stringWithUTF8String:diagnostic.c_str()]);return nil;
                 }
             }
-            _linkageCache[name]=@{@"stage":@(linkageStage),@"tables":@(hasTables),@"argumentBuffers":@(hasArgumentBuffers),@"stageInput":@(stageInput)};
+            if(linkageStage==GPU::Shader::Vertex && (!system || !system->variantCount)) {
+                std::string diagnostic;
+                if(!GPU::Compiler::inspectAIRPostTessellation(airBytes,selected->size,selected->name,postTessellation,diagnostic)) {
+                    [_entryLock unlock];*error=shaderFailure([NSString stringWithUTF8String:diagnostic.c_str()]);return nil;
+                }
+            }
+            _linkageCache[name]=@{@"stage":@(linkageStage),@"tables":@(hasTables),@"argumentBuffers":@(hasArgumentBuffers),
+                @"stageInput":@(stageInput),@"postTessellation":@(postTessellation)};
         }
-        if(linkageStage==3 || hasTables || stageInput) {
+        if(linkageStage==3 || hasTables || stageInput || postTessellation) {
             NSData *sourceAIR=[NSData dataWithBytes:airBytes length:selected->size];
             std::vector<GPU::Compiler::FunctionConstant> declarations;unsigned stage;std::string diagnostic;
             if(!GPU::Compiler::inspectAIRConstants(sourceAIR.bytes,sourceAIR.length,selected->name,declarations,stage,diagnostic)) {
@@ -4641,8 +4653,12 @@ static MTLArgument *reflectArgumentBuffer(const GPU::Compiler::ArgumentBufferLay
             if(stageInput && fail) {
                 [_entryLock unlock];*error=archiveFailure(@"Stage-in specialization requires a compute pipeline descriptor");return nil;
             }
-            if(!stageInput || specialized || declarations.empty())function->_air=sourceAIR;
-            function->_usesStageInput=stageInput;function->_airConstants=effective;
+            if(postTessellation && fail) {
+                [_entryLock unlock];*error=archiveFailure(@"Post-tessellation specialization requires a render pipeline descriptor");return nil;
+            }
+            if((!stageInput && !postTessellation) || specialized || declarations.empty())function->_air=sourceAIR;
+            function->_usesStageInput=stageInput;function->_usesPostTessellation=postTessellation;
+            function->_archiveEntryName=name;function->_airConstants=effective;
             function->_maxThreads=MIN(function->_maxThreads,_maxThreads);
             function->_binaryKey=functionBinaryKey(_binaryIdentity,constantCacheKey(name,effective),_maxThreads);
             [_entryLock unlock];return function;
@@ -5054,7 +5070,49 @@ static bool visibleTableMatches(QcomMTLBuffer *buffer,QcomMTLFunction *function)
             fragment=[[QcomMTLFunction alloc] initWithDevice:device program:&program binaryKey:key];break;
         }
     }
-    vertex=linkedAIRFunction(device,vertex,d.vertexLinkedFunctions,error);
+    const bool stockPatch=vertex && vertex->_usesPostTessellation;
+    if(stockPatch) {
+        auto attributes=d.vertexDescriptor.attributes;
+        auto attribute=attributes[0];
+        const NSUInteger binding=attribute.bufferIndex;
+        auto layout=binding<GPU::MetalTessellation::VertexBuffer?d.vertexDescriptor.layouts[binding]:nil;
+        constexpr unsigned attributeBytes=3*sizeof(float);
+        if(vertex->_owner!=device || !vertex->_air.length || !device->_jit ||
+            !emptyLinkedFunctions(d.vertexLinkedFunctions) || !layout || attribute.format!=MTLVertexFormatFloat3 ||
+            layout.stepFunction!=MTLVertexStepFunctionPerPatchControlPoint || layout.stepRate!=1 ||
+            layout.stride<attributeBytes || layout.stride>GPU::MaxBufferBytes || (layout.stride&3) ||
+            attribute.offset>layout.stride-attributeBytes || (attribute.offset&3)) {
+            if(error)*error=shaderFailure(@"A540 AIR triangle patches require a bound Float3 per-patch control point at attribute zero");
+            return nil;
+        }
+        _postTessellation={unsigned(binding),unsigned(layout.stride),unsigned(attribute.offset)};
+        std::vector<GPU::Compiler::Entry> entries;
+        std::vector<QGPUProgramImage> images;
+        std::string diagnostic;
+        [device->_compilerLock lock];
+        bool compiled;
+        @try {
+            compiled=GPU::Compiler::lowerAIRPostTessellation(vertex->_air.bytes,vertex->_air.length,entries,diagnostic,
+                vertex->_archiveEntryName.UTF8String,vertex->_airConstants,_postTessellation) &&
+                GPU::Compiler::compile(entries,GPUPrograms::Registry,images,diagnostic);
+        } @finally {[device->_compilerLock unlock];}
+        if(!compiled || images.size()!=1 || !(images.front().info.flags&QGPU_SOFTWARE_TRIANGLE_PATCH)) {
+            if(error)*error=shaderFailure(diagnostic.empty()?@"A540 post-tessellation compilation did not emit a triangle vertex program":
+                [NSString stringWithUTF8String:diagnostic.c_str()]);
+            return nil;
+        }
+        auto owner=[[QcomMTLProgram alloc] initWithDevice:device image:images.front() error:error];
+        if(!owner)return nil;
+        NSMutableData *layoutKey=[NSMutableData dataWithData:vertex->_binaryKey];
+        archiveWord(layoutKey,binding);archiveWord(layoutKey,layout.stride);archiveWord(layoutKey,attribute.offset);
+        auto identity=keyData(archiveHash(layoutKey.bytes,layoutKey.length));
+        auto binaryKey=functionBinaryKey(identity,vertex.name,vertex->_maxThreads);
+        auto specialized=[[QcomMTLFunction alloc] initWithDevice:device program:&owner->program binaryKey:binaryKey];
+        if(!specialized)return nil;
+        specialized->_dynamicProgram=owner;specialized->_declaredName=vertex->_declaredName;
+        specialized->_maxThreads=MIN(vertex->_maxThreads,specialized->_maxThreads);
+        vertex=specialized;
+    } else vertex=linkedAIRFunction(device,vertex,d.vertexLinkedFunctions,error);
     if(!vertex)return nil;
     fragment=linkedAIRFunction(device,fragment,d.fragmentLinkedFunctions,error);
     if (!vertex || !fragment || !vertex->_program || !fragment->_program || vertex.device != device || fragment.device != device ||
@@ -5072,7 +5130,7 @@ static bool visibleTableMatches(QcomMTLBuffer *buffer,QcomMTLFunction *function)
             !d.maxTessellationFactor || d.maxTessellationFactor>GPU::MetalTessellation::MaxFactor)return nil;
         // The internal barycentric attribute replaces vertex fetch. User
         // control points can still be read through ordinary Metal buffers.
-        if(d.vertexDescriptor)for(unsigned i=0;i<QGPU_MAX_ATTRIBUTES;++i)
+        if(d.vertexDescriptor)for(unsigned i=stockPatch?1:0;i<QGPU_MAX_ATTRIBUTES;++i)
             if(d.vertexDescriptor.attributes[i].format!=MTLVertexFormatInvalid)return nil;
     } else if(d.tessellationPartitionMode!=MTLTessellationPartitionModePow2) return nil;
     if(d.maxVertexAmplificationCount>1 ||
@@ -8764,6 +8822,15 @@ bool snapshotICB(NSArray *resources,NSRange range,const uint32_t *indirect,std::
         [_buffer fail:failure(@"Invalid or unsupported triangle patch draw")];return;
     }
     if(!count || !instances || !_scissor.width || !_scissor.height || _emptyViewport)return;
+    const auto &control=pipeline->_postTessellation;
+    if(control.controlPointBuffer!=UINT32_MAX) {
+        const uint64_t last=(uint64_t(start)+count)*ControlPoints-1;
+        const uint64_t required=last*control.stride+control.offset+3*sizeof(float);
+        auto controlBuffer=_buffers[control.controlPointBuffer].get();
+        if(!controlBuffer || !validRange(controlBuffer.length,_offsets[control.controlPointBuffer],required)) {
+            [_buffer fail:failure(@"Patch control points exceed the bound vertex buffer",MTLCommandBufferErrorInvalidResource)];return;
+        }
+    }
     auto factors=_tessellationFactors.get();
     auto live=[self copyLiveBindings];
     if(!factors || !live) {

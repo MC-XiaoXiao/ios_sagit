@@ -40,6 +40,14 @@ inline std::vector<LLVMValueRef> node(LLVMValueRef v) {
     std::vector<LLVMValueRef> a(LLVMGetMDNodeNumOperands(v));LLVMGetMDNodeOperands(v,a.data());return a;
 }
 inline std::string text(LLVMValueRef v){unsigned n=0;auto s=v?LLVMGetMDString(v,&n):nullptr;return s?std::string(s,n):std::string();}
+inline bool patchEntry(const std::vector<LLVMValueRef> &entry) {
+    if(entry.size()!=4 || !entry[3] || !LLVMIsAMDNode(entry[3]))return false;
+    const auto patch=node(entry[3]);
+    return !patch.empty() && text(patch[0])=="air.patch";
+}
+inline bool validStageEntry(const std::vector<LLVMValueRef> &entry,unsigned stage) {
+    return (entry.size()==3 || (stage==1 && patchEntry(entry))) && entry[0] && LLVMIsAFunction(entry[0]);
+}
 inline std::string name(LLVMValueRef v){size_t n=0;auto s=LLVMGetValueName2(v,&n);return {s,n};}
 inline uint64_t number(LLVMValueRef v) {
     if(!v || !LLVMIsAConstantInt(v) || LLVMGetIntTypeWidth(LLVMTypeOf(v))>64)fail("expected constant integer");
@@ -459,7 +467,7 @@ public:
         for(unsigned stage=0;stage<3;++stage) {
             auto key=stage==0?"air.kernel":stage==1?"air.vertex":"air.fragment";unsigned n=LLVMGetNamedMetadataNumOperands(module,key);
             if(n>64)fail("too many AIR stage entries");std::vector<LLVMValueRef> list(n);LLVMGetNamedMetadataOperands(module,key,list.data());
-            for(auto md:list) {auto a=node(md);if(a.size()!=3 || !LLVMIsAFunction(a[0]))fail("invalid AIR stage metadata");
+            for(auto md:list) {auto a=node(md);if(!validStageEntry(a,stage))fail("invalid AIR stage metadata");
                 if(selected.empty() || selected.count(name(a[0]))){entries.push_back(a[0]);entryMetadata.push_back(md);}}
         }
         if(entries.empty() && visible) {

@@ -41,6 +41,12 @@ bool has(LLVMValueRef n,const std::string &key) { for (auto v:node(n)) if (text(
 LLVMValueRef field(LLVMValueRef n,const std::string &key) {
     auto a=node(n);for (size_t i=0;i+1<a.size();++i) if (text(a[i])==key) return a[i+1];return nullptr;
 }
+bool trianglePatch(const std::vector<LLVMValueRef> &desc) {
+    if(!AIRSpecialization::patchEntry(desc))return false;
+    const auto patch=node(desc[3]);
+    return patch.size()==4 && text(patch[1])=="triangle" && text(patch[2])=="air.patch_control_point" &&
+        number(patch[3])==3;
+}
 Shader::BufferBindingMap airBufferBindings(LLVMValueRef function,const std::vector<LLVMValueRef> &declarations) {
     uint32_t logicalMask=0;
     for(auto md:declarations) {
@@ -116,9 +122,65 @@ class Lower {
     bool system=false,instance=false;
     std::vector<std::string> outputTargets;
     const StageInputLayout *stageInput=nullptr;
+    const PostTessellationLayout *postTessellation=nullptr;
+    LLVMValueRef patchHandle=nullptr,patchControlPointFunction=nullptr;
+    unsigned patchControlPointSlot=Shader::MaxBindings;
+    bool patchPosition=false;
     std::map<unsigned,const StageInputAttribute *> stageAttributes;
     std::string stageInputCode;
     uint32_t stageStorageMask=0, stageIndex16Mask=0, ordinaryStorageMask=0;
+
+    void reservePostTessellation(const std::vector<LLVMValueRef> &desc,Shader::BufferBindingMap &slots) {
+        if(!AIRSpecialization::patchEntry(desc)) {
+            if(postTessellation)fail("post-tessellation requires an AIR patch vertex entry");
+            return;
+        }
+        if(!postTessellation)fail("AIR patch vertex entry requires a post-tessellation layout");
+        if(!trianglePatch(desc))fail("only three-control-point triangle patches are supported");
+        const auto &input=*postTessellation;
+        // Metal binding 30 is reserved for the generated per-vertex patch data.
+        if(input.controlPointBuffer>=QGPU_METAL_BUFFER_BINDING_COUNT-1 || input.stride<12 || input.stride>GPU::MaxBufferBytes ||
+            input.offset>input.stride-12 || (input.stride&3) || (input.offset&3))
+            fail("invalid post-tessellation control-point buffer, stride or offset");
+        patchControlPointSlot=slots.add(input.controlPointBuffer);
+        if(patchControlPointSlot>=Shader::MaxBindings)fail("post-tessellation requires a free control-point buffer binding");
+        stageStorageMask|=1u<<patchControlPointSlot;
+        e.reflection.flags|=QGPU_SOFTWARE_TRIANGLE_PATCH;
+        header+="layout(location=0) in vec4 _qpatch;\n";
+    }
+
+    void patchControlPointInput(LLVMValueRef arg,LLVMValueRef md) {
+        const auto input=node(md);
+        const auto t=LLVMTypeOf(arg);
+        if(!postTessellation || patchHandle || input.size()!=4 || LLVMGetTypeKind(t)!=LLVMPointerTypeKind ||
+            LLVMGetPointerAddressSpace(t)!=0)fail("invalid post-tessellation control point input");
+        const auto accessor=node(input[2]),attribute=node(input[3]);
+        if(accessor.size()!=2 || text(accessor[0])!="air.patch_control_point_function" ||
+            !accessor[1] || !LLVMIsAFunction(accessor[1]) || LLVMCountBasicBlocks(accessor[1]) ||
+            attribute.size()<5 || text(attribute[0])!="air.location_index" || number(attribute[1])!=0 ||
+            number(attribute[2])!=1 || text(field(input[3],"air.arg_type_name"))!="float3")
+            fail("only one float3 control-point attribute at location zero is supported");
+        patchHandle=arg;
+        patchControlPointFunction=accessor[1];
+    }
+
+    void patchControlPoint(LLVMValueRef call) {
+        const auto result=LLVMTypeOf(call);
+        if(LLVMGetNumArgOperands(call)!=2 || LLVMGetOperand(call,1)!=patchHandle ||
+            LLVMGetTypeKind(result)!=LLVMStructTypeKind || LLVMCountStructElementTypes(result)!=1)
+            fail("invalid AIR control-point accessor");
+        const auto t=LLVMStructGetTypeAtIndex(result,0);
+        const auto corner=LLVMGetOperand(call,0);
+        if(LLVMGetTypeKind(t)!=LLVMVectorTypeKind || lanes(t)!=3 || !floating(t) || half(t) ||
+            !LLVMIsAConstantInt(corner) || !integer(LLVMTypeOf(corner),32) || number(corner)>=3)
+            fail("AIR control-point accessor requires a constant triangle corner and a float3 record");
+        const auto address="_q_addr_add(_q_addr_mul(uvec2(uint(_qpatch.w)*3u+"+
+            std::to_string(number(corner))+"u,0u),"+std::to_string(postTessellation->stride)+
+            "u),"+addressConstant(postTessellation->offset)+")";
+        auto value=controlFlow?storage.at(call).members[0]:data("v"+std::to_string(serial++));
+        body+=(controlFlow?"":"vec3 ")+value.text+" = uintBitsToFloat("+bufferLoad(patchControlPointSlot,address,3)+");\n";
+        Value record;record.kind=Value::Aggregate;record.members.push_back(std::move(value));values[call]=std::move(record);
+    }
 
     void reserveStageInputs(Shader::BufferBindingMap &bufferSlots,const std::vector<LLVMValueRef> &arguments) {
         bool indexed=false;
@@ -480,6 +542,7 @@ class Lower {
     }
     void call(LLVMValueRef i) {
         auto fn=LLVMGetCalledValue(i);if (!LLVMIsAFunction(fn) || LLVMCountBasicBlocks(fn)) fail("inline helper/indirect calls before AIR import");
+        if(fn==patchControlPointFunction){patchControlPoint(i);return;}
         auto n=name(fn);unsigned count=LLVMGetNumArgOperands(i);
         if (n.rfind("llvm.dbg.",0)==0 || n.rfind("llvm.lifetime.",0)==0) return;
         for(unsigned width=2;width<=4;++width)for(bool all:{false,true})
@@ -977,8 +1040,9 @@ class Lower {
         body=prologue+globals+lowered;
     }
 public:
-    Lower(LLVMValueRef function,unsigned kind,LLVMTargetDataRef data,const StageInputLayout *inputs):
-        f(function),layout(data),stage(kind),stageInput(inputs) { e.name=name(f);e.reflection.stage=stage; }
+    Lower(LLVMValueRef function,unsigned kind,LLVMTargetDataRef data,const StageInputLayout *inputs,
+        const PostTessellationLayout *patch=nullptr):
+        f(function),layout(data),stage(kind),stageInput(inputs),postTessellation(patch) { e.name=name(f);e.reflection.stage=stage; }
     Entry run(LLVMValueRef metadata) {
         auto blockCount=LLVMCountBasicBlocks(f);
         if (!blockCount || blockCount>512 || e.name.empty() || e.name.size()>=96) fail("entry must be a named function with at most 512 basic blocks");
@@ -988,7 +1052,8 @@ public:
         usesHalf=containsHalf(LLVMGetReturnType(LLVMGlobalGetValueType(f)));
         for(unsigned n=0;n<LLVMCountParams(f);++n)usesHalf|=containsHalf(LLVMTypeOf(LLVMGetParam(f,n)));
         for(auto b=LLVMGetFirstBasicBlock(f);b;b=LLVMGetNextBasicBlock(b))for(auto i=LLVMGetFirstInstruction(b);i;i=LLVMGetNextInstruction(i))usesHalf|=containsHalf(LLVMTypeOf(i));
-        auto desc=node(metadata);if (desc.size()!=3) fail("invalid entry metadata");auto outputs=node(desc[1]);
+        auto desc=node(metadata);if (!AIRSpecialization::validStageEntry(desc,stage)) fail("invalid entry metadata");
+        auto outputs=node(desc[1]);
         if (!stage) { if (!outputs.empty() || LLVMGetTypeKind(LLVMGetReturnType(LLVMGlobalGetValueType(f)))!=LLVMVoidTypeKind) fail("invalid compute output"); }
         else {
             auto result=LLVMGetReturnType(LLVMGlobalGetValueType(f));
@@ -1028,6 +1093,7 @@ public:
         const auto arguments=node(desc[2]);
         auto bufferSlots=airBufferBindings(f,arguments);
         reserveStageInputs(bufferSlots,arguments);
+        reservePostTessellation(desc,bufferSlots);
         std::set<unsigned> seen,threadgroupSlots,attributeSlots;
         std::set<std::string> computeInputs;
         GraphicsTextureBindings textureSlots;
@@ -1088,7 +1154,15 @@ public:
                 if(slot>=QGPU_STAGE_SAMPLER_COUNT || LLVMGetTypeKind(t)!=LLVMPointerTypeKind || LLVMGetPointerAddressSpace(t)!=2)fail("invalid sampler metadata");
                 for(const auto &bound:samplerBindings)if(bound.second==slot)fail("duplicate sampler slot");
                 samplerBindings[arg]=(unsigned)slot;v.kind=Value::Sampler;v.root=arg;
+            } else if (has(md,"air.patch_control_point_input")) {
+                patchControlPointInput(arg,md);v.kind=Value::Unavailable;
+            } else if (has(md,"air.position_in_patch")) {
+                if(!postTessellation || patchPosition || LLVMGetTypeKind(t)!=LLVMVectorTypeKind ||
+                    lanes(t)!=3 || !floating(t) || half(t) || text(field(md,"air.arg_type_name"))!="float3")
+                    fail("invalid triangle patch coordinates");
+                patchPosition=true;v.text="_qpatch.xyz";
             } else if (stage==1 && has(md,"air.vertex_input")) {
+                if(postTessellation)fail("vertex attributes must be part of the control-point record");
                 auto slot=number(field(md,"air.location_index"));auto kind=has(md,"air.visible_function_table")?std::string("uint"):text(field(md,"air.arg_type_name"));bool sign=kind.rfind("int",0)==0;
                 if (slot>=QGPU_MAX_ATTRIBUTES || !attributeSlots.insert((unsigned)slot).second ||
                     (!floating(t) && !integer(scalar(t),32)) || lanes(t)>4 ||
@@ -1133,7 +1207,7 @@ public:
                 if(integer(scalar(t),16))v.text=airIntegerMask(v.text,16,lanes(t));
                 if (input=="thread_position_in_grid") { system=true;v.linear=integer(scalar(t),32); }
             } else if (has(md,"air.thread_position_in_grid") || has(md,"air.vertex_id")) {
-                if (system || stage==2 || !has(md,stage==0?"air.thread_position_in_grid":"air.vertex_id") || !(integer(scalar(t),32) || (stage==1 && integer(t,16))) || (lanes(t)!=1 && (stage!=0 || lanes(t)!=3))) fail("invalid system index");
+                if (system || stage==2 || postTessellation || !has(md,stage==0?"air.thread_position_in_grid":"air.vertex_id") || !(integer(scalar(t),32) || (stage==1 && integer(t,16))) || (lanes(t)!=1 && (stage!=0 || lanes(t)!=3))) fail("invalid system index");
                 system=true;v.text=lanes(t)==1?"_qindex":"uvec3(_qindex,0u,0u)";
                 if(integer(t,16))v.text=airIntegerMask(v.text,16,1);v.linear=integer(scalar(t),32);
             } else if (has(md,"air.instance_id") && stage==1 && !instance && (integer(t,32) || integer(t,16))) {
@@ -1145,6 +1219,7 @@ public:
             values[arg]=v;
         }
         if (seen.size()!=LLVMCountParams(f)) fail("incomplete AIR interface");
+        if(postTessellation && (!patchHandle || !patchPosition))fail("missing AIR triangle control points or coordinates");
         for(unsigned slot=0;slot<Shader::MaxBindings;++slot)if(stageStorageMask&(1u<<slot)) {
             e.reflection.bufferMask|=1u<<slot;
             if(!(ordinaryStorageMask&(1u<<slot))) {
@@ -1243,7 +1318,7 @@ bool inspectAIRArgumentBuffers(const void *bytes,size_t size,const std::string &
         LLVMGetNamedMetadataOperands(m.module,key,entries.data());
         for(auto entry:entries) {
             auto desc=node(entry);
-            if(desc.size()!=3 || !LLVMIsAFunction(desc[0]))fail("argument-buffer entry metadata");
+            if(!AIRSpecialization::validStageEntry(desc,stage))fail("argument-buffer entry metadata");
             if(name(desc[0])!=selected)continue;
             auto declarations=node(desc[2]);
             auto slots=airBufferBindings(desc[0],declarations);
@@ -1257,12 +1332,13 @@ bool inspectAIREntries(const void *bytes,size_t length,std::vector<std::string> 
     out.clear();error.clear();
     try {
         Module m;initializeModule(bytes,length,m);std::set<std::string> names;
-        for(const char *key:{"air.kernel","air.vertex","air.fragment"}) {
+        for(unsigned stage=0;stage<3;++stage) {
+            auto key=stage==0?"air.kernel":stage==1?"air.vertex":"air.fragment";
             unsigned count=LLVMGetNamedMetadataNumOperands(m.module,key);
             if(count>64 || out.size()+count>64)fail("AIR entry limit exceeded");
             std::vector<LLVMValueRef> entries(count);LLVMGetNamedMetadataOperands(m.module,key,entries.data());
             for(auto entry:entries) {
-                auto md=node(entry);if(md.size()!=3 || !LLVMIsAFunction(md[0]))fail("invalid AIR stage entry");
+                auto md=node(entry);if(!AIRSpecialization::validStageEntry(md,stage))fail("invalid AIR stage entry");
                 auto n=name(md[0]);if(!names.insert(n).second)fail("duplicate AIR stage entry");
                 out.push_back(n);
             }
@@ -1302,8 +1378,28 @@ bool inspectAIRStageInput(const void *bytes,size_t length,const std::string &nam
     } catch(const std::exception &exception) { error=exception.what();return false; }
 }
 
+bool inspectAIRPostTessellation(const void *bytes,size_t length,const std::string &selected,bool &present,std::string &error) {
+    present=false;
+    try {
+        Module m;initializeModule(bytes,length,m);
+        const unsigned count=LLVMGetNamedMetadataNumOperands(m.module,"air.vertex");
+        if(count>64)fail("AIR entry limit exceeded");
+        std::vector<LLVMValueRef> entries(count);
+        LLVMGetNamedMetadataOperands(m.module,"air.vertex",entries.data());
+        for(auto entry:entries) {
+            const auto md=node(entry);
+            if(!AIRSpecialization::validStageEntry(md,Shader::Vertex))fail("invalid AIR vertex entry");
+            if(name(md[0])!=selected)continue;
+            present=trianglePatch(md);
+            return true;
+        }
+        fail("selected AIR vertex entry is absent");
+    } catch(const std::exception &exception) { error=exception.what();return false; }
+}
+
 static bool lowerAIRWithInputs(const void *bytes,size_t length,std::vector<Entry> &out,std::string &error,
-    const std::string &selected,const std::vector<FunctionConstantValue> &constants,const StageInputLayout *layout) {
+    const std::string &selected,const std::vector<FunctionConstantValue> &constants,const StageInputLayout *layout,
+    const PostTessellationLayout *postTessellation=nullptr) {
     out.clear();
     try {
         Module m;initializeModule(bytes,length,m);
@@ -1316,11 +1412,11 @@ static bool lowerAIRWithInputs(const void *bytes,size_t length,std::vector<Entry
             unsigned count=LLVMGetNamedMetadataNumOperands(m.module,key);if (count>64) fail("entry limit exceeded");
             std::vector<LLVMValueRef> entries(count);LLVMGetNamedMetadataOperands(m.module,key,entries.data());
             for (auto entry:entries) {
-                auto md=node(entry);if (md.size()!=3 || !LLVMIsAFunction(md[0])) fail("invalid AIR stage entry");
+                auto md=node(entry);if (!AIRSpecialization::validStageEntry(md,stage)) fail("invalid AIR stage entry");
                 auto n=name(md[0]);if (!names.insert(n).second) fail("duplicate AIR stage entry");
                 if(!selected.empty() && n!=selected)continue;
                 if(out.size()==64)fail("AIR entry limit exceeded");
-                try { out.push_back(Lower(md[0],stage,m.layout,layout).run(entry)); }
+                try { out.push_back(Lower(md[0],stage,m.layout,layout,postTessellation).run(entry)); }
                 catch (const std::exception &e) { throw std::runtime_error(n+": "+e.what()); }
             }
         }
@@ -1336,5 +1432,9 @@ bool lowerAIR(const void *bytes,size_t length,std::vector<Entry> &out,std::strin
 bool lowerAIRStageInput(const void *bytes,size_t length,std::vector<Entry> &out,std::string &error,
     const std::string &entry,const std::vector<FunctionConstantValue> &constants,const StageInputLayout &layout) {
     return lowerAIRWithInputs(bytes,length,out,error,entry,constants,&layout);
+}
+bool lowerAIRPostTessellation(const void *bytes,size_t length,std::vector<Entry> &out,std::string &error,
+    const std::string &entry,const std::vector<FunctionConstantValue> &constants,const PostTessellationLayout &layout) {
+    return lowerAIRWithInputs(bytes,length,out,error,entry,constants,nullptr,&layout);
 }
 } }

@@ -31,7 +31,8 @@ bool inspectAIRLinkage(const void *bytes,size_t size,const std::string &selected
             std::vector<LLVMValueRef> list(count);LLVMGetNamedMetadataOperands(m.module,key,list.data());
             for(auto md:list) {
                 auto entry=node(md);
-                if(entry.size()!=(s==3?4u:3u) || !LLVMIsAFunction(entry[0]))fail("AIR linkage metadata");
+                if(s==3?(entry.size()!=4 || !LLVMIsAFunction(entry[0])):!AIRSpecialization::validStageEntry(entry,s))
+                    fail("AIR linkage metadata");
                 if(name(entry[0])!=selected)continue;
                 if(stage!=UINT32_MAX)fail("duplicate AIR linkage entry");stage=s;
                 for(auto argument:node(entry[2])) {

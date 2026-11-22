@@ -27,6 +27,12 @@ struct StageInputLayout {
 bool lowerAIRStageInput(const void *,size_t,std::vector<Entry> &,std::string &,const std::string &,
     const std::vector<FunctionConstantValue> &,const StageInputLayout &);
 bool inspectAIRStageInput(const void *,size_t,const std::string &,bool &,std::string &);
+struct PostTessellationLayout {
+    unsigned controlPointBuffer=UINT32_MAX, stride=0, offset=0;
+};
+bool inspectAIRPostTessellation(const void *,size_t,const std::string &,bool &,std::string &);
+bool lowerAIRPostTessellation(const void *,size_t,std::vector<Entry> &,std::string &,const std::string &,
+    const std::vector<FunctionConstantValue> &,const PostTessellationLayout &);
 enum class ArgumentResource : uint8_t {
     Constant, Buffer, Texture, Sampler, IndirectCommands, RenderPipeline, ComputePipeline
 };
