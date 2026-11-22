@@ -806,7 +806,10 @@ struct QcomMTLDrawArguments {
     BOOL _blocked, _eventPending, _eventReady, _readyForExecution;
     BOOL _awaitingRetirement,_inRetirement,_nativeAdmitted;
     BOOL _presentationsSubmitted,_writesDrawable;
-    BOOL _cleanupStarted,_cleanupFinished;
+    BOOL _cleanupStarted,_cleanupFinished,_resourceWorkFinished;
+    // Immutable after commit. Numeric allocation identities never extend the
+    // lifetime of a command buffer's unretained Metal references.
+    std::vector<uint64_t> _completionResources;
     uint64_t _completionToken,_timingIdentity,_completionPublished,_nativeWakeRequests,_nativeTokenWaits;
     MetalExecutionTiming::Interval *_gpuTiming;
     uint64_t _localEventDeadline;
@@ -829,6 +832,8 @@ struct QcomMTLDrawArguments {
 - (void)record:(QcomMTLOperation *)operation;
 - (BOOL)run;
 - (BOOL)completeRetirement;
+- (BOOL)resourceWorkFinished;
+- (void)waitForResourceWork;
 - (BOOL)blocked;
 - (void)wake;
 - (void)resumeEvent:(kern_return_t)status;
@@ -918,6 +923,77 @@ struct QcomMTLDrawArguments {
 - (BOOL)blitPlane:(MTLBlitOption)options level:(NSUInteger)level descriptor:(GPU::Shader::Texture *)plane;
 - (BOOL)blitPlane:(MTLBlitOption)options level:(NSUInteger)level slice:(NSUInteger)slice descriptor:(GPU::Shader::Texture *)plane;
 @end
+
+namespace {
+constexpr uint64_t IOSurfaceCompletionKey=uint64_t(1)<<63;
+
+void appendCompletionResource(std::vector<uint64_t> &keys,id resource) {
+    QcomMTLBuffer *backing=nil;
+    if([resource isKindOfClass:[QcomMTLBuffer class]])backing=resource;
+    else if([resource isKindOfClass:[QcomMTLTexture class]])backing=((QcomMTLTexture *)resource)->_backing;
+    else if([resource isKindOfClass:[QcomMTLHeap class]])backing=((QcomMTLHeap *)resource)->_backing;
+    if(!backing || !backing->_resource.id)return;
+    keys.push_back(backing->_resource.id);
+    if(backing->_surface)keys.push_back(IOSurfaceCompletionKey|IOSurfaceGetID(backing->_surface));
+}
+
+NSArray<QcomMTLCommandBuffer *> *resourceSubmissions(QcomMTLBuffer *backing) {
+    if(!backing || !backing->_resource.id)return @[];
+    auto device=backing->_owner;
+    const uint64_t allocation=backing->_resource.id;
+    const uint64_t surface=backing->_surface?IOSurfaceCompletionKey|IOSurfaceGetID(backing->_surface):0;
+    NSArray<QcomMTLCommandQueue *> *queues;
+    [device->_transportLock lock];
+    @try {queues=device->_nativeQueues.allObjects;}
+    @finally {[device->_transportLock unlock];}
+    auto result=[NSMutableArray<QcomMTLCommandBuffer *> new];
+    for(QcomMTLCommandQueue *queue in queues) {
+        [queue->_orderLock lock];
+        auto append=[&](NSArray<QcomMTLCommandBuffer *> *buffers) {
+            for(QcomMTLCommandBuffer *buffer in buffers) {
+                const auto &keys=buffer->_completionResources;
+                if(std::binary_search(keys.begin(),keys.end(),allocation) ||
+                    (surface && std::binary_search(keys.begin(),keys.end(),surface)))
+                    [result addObject:buffer];
+            }
+        };
+        // The order lock covers the transfer from admission to retirement.
+        // An enqueue reservation, including work stalled behind it, has no
+        // submitted resource event and must not block this synchronization.
+        @try {append(queue->_ready);append(queue->_retiring);}
+        @finally {[queue->_orderLock unlock];}
+    }
+    return result;
+}
+
+thread_local bool executingMetalBuffer=false;
+struct MetalResourceExecutionScope {
+    bool previous=executingMetalBuffer;
+    MetalResourceExecutionScope(){executingMetalBuffer=true;}
+    ~MetalResourceExecutionScope(){executingMetalBuffer=previous;}
+};
+
+BOOL resourceIsComplete(QcomMTLBuffer *backing) {
+    if(!backing)return YES;
+    // Synchronous reentry may already own the device transport lock.
+    if(executingMetalBuffer)return NO;
+    for(QcomMTLCommandBuffer *buffer in resourceSubmissions(backing))
+        if(![buffer resourceWorkFinished])return NO;
+    return YES;
+}
+
+void waitForResourceCompletion(QcomMTLBuffer *backing) {
+    if(!backing)return;
+    if(executingMetalBuffer) {
+        [NSException raise:NSInternalInconsistencyException format:@"Resource completion from the Metal executor"];
+        return;
+    }
+    __attribute__((objc_precise_lifetime)) QcomMTLBuffer *allocation=backing;
+    for(QcomMTLCommandBuffer *buffer in resourceSubmissions(allocation))
+        [buffer waitForResourceWork];
+    publishCPU();
+}
+}
 
 @interface QcomMTLTextureLayout : QcomMTLObject <QcomNativeTextureLayout> {
     GPU::MetalTexture::MemoryLayout _memoryLayout;
@@ -2907,6 +2983,8 @@ static void reportUnsupportedMetalCall(id object,SEL selector) {
 
 @implementation QcomMTLBuffer
 + (Protocol *)metalProtocol { return @protocol(MTLBuffer); }
+- (BOOL)isComplete {return resourceIsComplete(self);}
+- (void)waitUntilComplete {waitForResourceCompletion(self);}
 - (instancetype)initWithDevice:(QcomMTLDevice *)device bytesNoCopy:(void *)bytes length:(NSUInteger)length
     options:(MTLResourceOptions)options deallocator:(void (^)(void *, NSUInteger))deallocator {
     if(!(self=[super init]))return nil;
@@ -3571,6 +3649,8 @@ static void reportUnsupportedMetalCall(id object,SEL selector) {
     return uint32_t(channels.red) | uint32_t(channels.green)<<8 |
         uint32_t(channels.blue)<<16 | uint32_t(channels.alpha)<<24;
 }
+- (BOOL)isComplete {return resourceIsComplete(_backing);}
+- (void)waitUntilComplete {waitForResourceCompletion(_backing);}
 - (BOOL)validRegion:(MTLRegion)r level:(NSUInteger)level slice:(NSUInteger)slice pitch:(NSUInteger)pitch {
     auto plane=[self nativeTextureAtLevel:level slice:slice];
     GPU::Shader::TextureCopyRegion copy;
@@ -6252,6 +6332,11 @@ static bool makeBlitDispatch(const GPU::Blit::ComputePlan &plan,GPU::Shader::Dis
         if(!valid){if(!_error)_error=failure(@"An unretained command resource expired before commit",MTLCommandBufferErrorInvalidResource);continue;}
         if(!_error && !bindArgumentsAtCommit(operation,commitResources))
             _error=failure(@"Missing or changed argument-buffer resource binding",MTLCommandBufferErrorInvalidResource);
+        if(!operation->_borrowed) {
+            appendCompletionResource(_completionResources,operation.source);
+            appendCompletionResource(_completionResources,operation.destination);
+            for(id resource in operation.resources)appendCompletionResource(_completionResources,resource);
+        }
         NSArray *validate=operation.residencyOnly && _retainedReferences?operation.resources:live;
         for (id declared in validate) {
             id resource=[declared isKindOfClass:[QcomMTLHeap class]]?((QcomMTLHeap *)declared)->_backing:declared;
@@ -6272,6 +6357,9 @@ static bool makeBlitDispatch(const GPU::Blit::ComputePlan &plan,GPU::Shader::Dis
         }
     }
     [device->_dependencyLock unlock];
+    for(id resource in commitResources)appendCompletionResource(_completionResources,resource);
+    std::sort(_completionResources.begin(),_completionResources.end());
+    _completionResources.erase(std::unique(_completionResources.begin(),_completionResources.end()),_completionResources.end());
     if (_error) for (QcomMTLOperation *operation in _operations) if (operation.signalFence)
         [operation.fencePoint finish:kIOReturnAborted queue:0 token:0];
     return commitResources;
@@ -6463,6 +6551,24 @@ static bool makeBlitDispatch(const GPU::Blit::ComputePlan &plan,GPU::Shader::Dis
 - (void)waitUntilCompleted {
     [_condition lock];while(_status<MTLCommandBufferStatusCompleted || _scheduledCallbacks || _completedCallbacks)[_condition wait];[_condition unlock];
 }
+- (BOOL)resourceWorkFinished {
+    [_condition lock];BOOL finished=_resourceWorkFinished;[_condition unlock];return finished;
+}
+- (void)waitForResourceWork {
+    for(;;) {
+        if([self resourceWorkFinished])return;
+        // Admission can make progress here if the wait occupies the
+        // queue's custom submission target. After admission, native progress
+        // is independent of that target and of application handlers.
+        if(self.status<MTLCommandBufferStatusScheduled)[_queue drainThrough:self];
+        [_condition lock];
+        if(!_resourceWorkFinished) {
+            if(_status>=MTLCommandBufferStatusScheduled)[_condition wait];
+            else [_condition waitUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.001]];
+        }
+        [_condition unlock];
+    }
+}
 - (NSDictionary *)qcomCompletionObservation {
     [_condition lock];
     NSDictionary *result=nil;
@@ -6519,13 +6625,14 @@ static bool makeBlitDispatch(const GPU::Blit::ComputePlan &plan,GPU::Shader::Dis
     _nativeAdmitted=YES;[_condition broadcast];[_condition unlock];
 }
 - (BOOL)run {
+    MetalResourceExecutionScope resourceExecution;
     MetalTimingScope timing(_queue->_owner,GPU::MetalTiming::QueueRun,_timingIdentity);
     if(self.status>=MTLCommandBufferStatusCompleted)return YES;
     if(_cleanupStarted) {
         [_condition lock];BOOL ready=_cleanupFinished;if(!ready)_blocked=YES;[_condition unlock];
         return ready?[self completeRetirement]:NO;
     }
-    BOOL paused=NO,inlineRetired=NO;kern_return_t status=KERN_SUCCESS;
+    BOOL paused=NO,inlineRetired=NO,nativeFinished=NO;kern_return_t status=KERN_SUCCESS;
     // Native admission owns the transport lock. Keep borrowed snapshots alive
     // until run returns after unlocking, including partial failed snapshots.
     __attribute__((objc_precise_lifetime)) NSMutableArray *cpuResources=[NSMutableArray new];
@@ -6857,7 +6964,7 @@ static bool makeBlitDispatch(const GPU::Blit::ComputePlan &plan,GPU::Shader::Dis
         auto retired=[_queue waitNative:_completionToken buffer:self allQueues:NO];
         inlineRetired=!retired && !_queue->_completionError && _queue->_retiredToken>=_completionToken;
         if(retired==kIOReturnNotReady && !_queue->_completionError){paused=YES;status=0;}
-        else if(retired)status=retired;
+        else {nativeFinished=YES;if(retired)status=retired;}
         if(!_inRetirement) {
             if(status){[_condition lock];if(!_error)_error=transportError(status);[_condition unlock];}
             // Every terminal buffer, including an already-retired or failed
@@ -6866,6 +6973,11 @@ static bool makeBlitDispatch(const GPU::Blit::ComputePlan &plan,GPU::Shader::Dis
         }
       }
     } @finally {_queue->_markerOnly=NO;_queue->_executing=nil;publishCPU();[_queue->_owner->_transportLock unlock];}
+    if(nativeFinished) {
+        // This resource event belongs to the terminal native token. Neither
+        // FIFO callback delivery nor detached resource cleanup delays it.
+        [_condition lock];_resourceWorkFinished=YES;[_condition broadcast];[_condition unlock];
+    }
     if(paused && !status)return NO;
     if(status){[_condition lock];if(!_error)_error=transportError(status);[_condition unlock];}
     if(self.error) for(QcomMTLOperation *operation in _operations)if(operation.signalFence)
