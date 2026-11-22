@@ -29,7 +29,9 @@ static int metalIndirectDrawTest(id<MTLDevice> device) {
     const uint32_t records[][5]={
         {3,1,3,1,0}, {3,1,2,UINT32_MAX,1}, {3,1,3,UINT32_MAX,1},
         {0,1,UINT32_MAX,UINT32_MAX,0}, {UINT32_MAX,0,UINT32_MAX,UINT32_MAX,UINT32_MAX},
-        {3,1,9,1,0},
+        // The vertex shader can use robust buffer accesses. Exercise an
+        // invalid argument range independent of the shader's bounds behavior.
+        {3,1,UINT32_MAX,1,0},
     };
     for(unsigned i=0;i<sizeof(records)/sizeof(records[0]);++i)memcpy(parameters+4+i*8,records[i],sizeof(records[i]));
     // The compiled GPU kernel adds seven to each input word. The actual
@@ -52,15 +54,21 @@ static int metalIndirectDrawTest(id<MTLDevice> device) {
         [draw setVertexBuffer:vertices offset:0 atIndex:0];[draw setVertexBuffer:offsets offset:0 atIndex:1];
         return draw;
     };
+    auto failed=[&](const char *phase,id<MTLCommandBuffer> commands) {
+        fprintf(stderr,"Indirect draw phase=%s status=%lu code=%ld detail=%s\n",phase,(unsigned long)commands.status,
+            (long)commands.error.code,commands.error.localizedDescription.UTF8String ?: "-");
+        return 1;
+    };
     auto commands=[queue commandBuffer];
-    auto fill=[commands blitCommandEncoder];if(!fill)return 1;
+    auto fill=[commands blitCommandEncoder];if(!fill)return failed("initial-blit",commands);
     [fill fillBuffer:arguments range:NSMakeRange(0,arguments.length) value:0x55];[fill endEncoding];
-    auto compute=[commands computeCommandEncoder];if(!compute)return 1;
+    auto compute=[commands computeCommandEncoder];if(!compute)return failed("argument-producer",commands);
     [compute setComputePipelineState:kernel];[compute setBuffer:input offset:0 atIndex:0];[compute setBuffer:arguments offset:0 atIndex:1];
     [compute dispatchThreadgroups:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(64,1,1)];[compute endEncoding];
     auto draw=renderPass(commands);
     if(!draw || ![draw respondsToSelector:@selector(drawPrimitives:indirectBuffer:indirectBufferOffset:)] ||
-        ![draw respondsToSelector:@selector(drawIndexedPrimitives:indexType:indexBuffer:indexBufferOffset:indirectBuffer:indirectBufferOffset:)])return 1;
+        ![draw respondsToSelector:@selector(drawIndexedPrimitives:indexType:indexBuffer:indexBufferOffset:indirectBuffer:indirectBufferOffset:)])
+        return failed("render-setup",commands);
     auto scissor=[&](unsigned section){[draw setScissorRect:MTLScissorRect{section*8,8,8,8}];};
     scissor(0);
     [draw drawPrimitives:MTLPrimitiveTypeTriangle indirectBuffer:arguments indirectBufferOffset:16];
@@ -78,7 +86,7 @@ static int metalIndirectDrawTest(id<MTLDevice> device) {
     scissor(5);
     [draw drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:3 vertexCount:3 instanceCount:1 baseInstance:1];
     [draw endEncoding];
-    if(!completed(commands))return 1;
+    if(!completed(commands))return failed("GPU-arguments-and-draws",commands);
     uint8_t pixels[64*64*4];
     [color getBytes:pixels bytesPerRow:64*4 fromRegion:MTLRegionMake2D(0,0,64,64) mipmapLevel:0];
     for(unsigned y=0;y<64;++y)for(unsigned x=0;x<64;++x) {
@@ -89,14 +97,15 @@ static int metalIndirectDrawTest(id<MTLDevice> device) {
         }
     }
     auto rejected=[queue commandBuffer];
-    auto invalid=renderPass(rejected);if(!invalid)return 1;
+    auto invalid=renderPass(rejected);if(!invalid)return failed("invalid-render-setup",rejected);
     [invalid drawPrimitives:MTLPrimitiveTypeTriangle indirectBuffer:arguments indirectBufferOffset:176];
     [invalid endEncoding];[rejected commit];[rejected waitUntilCompleted];
-    if(rejected.status!=MTLCommandBufferStatusError || rejected.error.code!=MTLCommandBufferErrorInvalidResource)return 1;
+    if(rejected.status!=MTLCommandBufferStatusError || rejected.error.code!=MTLCommandBufferErrorInvalidResource)
+        return failed("reject-unsigned-overflow",rejected);
     auto healthy=[queue commandBuffer];
-    auto verify=[healthy blitCommandEncoder];if(!verify)return 1;
+    auto verify=[healthy blitCommandEncoder];if(!verify)return failed("queue-recovery-setup",healthy);
     [verify fillBuffer:input range:NSMakeRange(0,input.length) value:0x38];[verify endEncoding];
-    if(!completed(healthy) || static_cast<const uint8_t *>(input.contents)[0]!=0x38)return 1;
+    if(!completed(healthy) || static_cast<const uint8_t *>(input.contents)[0]!=0x38)return failed("queue-recovery",healthy);
     puts("Metal indirect draw: private GPU arguments, indexed starts, base vertex/instance, zero work, memoryless depth, and queue recovery passed");
     return 0;
 }
