@@ -715,6 +715,9 @@ struct QcomMTLDrawArguments {
     GPU::Native::ResourceData _blitParameters;
     kern_return_t _completionError;
     uint64_t _token, _retiredToken;
+    // Under the device transport lock. Only an already-submitted native
+    // presentation admits one additional command buffer before retirement.
+    uint64_t _fencedPresentationToken,_presentationOverlapToken;
     GPU::Native::CompletionWindow _completions;
     MetalExecutionTiming::Interval *_timingOwners[GPU::MaxJobs];
     uint64_t _timingTokens[GPU::MaxJobs];
@@ -5399,7 +5402,10 @@ static bool makeBlitDispatch(const GPU::Blit::ComputePlan &plan,GPU::Shader::Dis
             if(!finished) {
                 next->_inRetirement=YES;
                 [_retiring addObject:next];
-                if(next->_presentations.count)_presentationBarrier=next;
+                // Legacy presentation calls still belong to the retiring
+                // buffer. A fenced surface already submitted its presents;
+                // native IOSurface access fences order any later users.
+                if(next->_presentations.count && !next->_presentationsSubmitted)_presentationBarrier=next;
             }
             [_ready removeObjectAtIndex:0];
         }
@@ -5609,7 +5615,9 @@ static bool makeBlitDispatch(const GPU::Blit::ComputePlan &plan,GPU::Shader::Dis
     // starts, let its passes enter the native queue together: throttling each
     // small clear/draw separately makes one compositor frame repeatedly wait
     // behind unrelated producers. The kernel's normal job limit still applies.
-    if(_owner->_pipelinedAdmission && _completions.pending() && !_executing.nativeAdmitted)
+    const bool overlap=_executing && _fencedPresentationToken==_completions.issued() &&
+        _retiredToken>=_presentationOverlapToken;
+    if(_owner->_pipelinedAdmission && _completions.pending() && !_executing.nativeAdmitted && !overlap)
         return kern_return_t(GPU::Native::AdmissionDeferredStatus);
     if(_completions.full() || _owner->_nativeJobs>=GPU::MaxJobs)
         return _owner->_pipelinedAdmission?kern_return_t(GPU::Native::AdmissionDeferredStatus):kIOReturnNotReady;
@@ -6321,7 +6329,12 @@ static bool makeBlitDispatch(const GPU::Blit::ComputePlan &plan,GPU::Shader::Dis
     [_condition unlock];
 }
 - (BOOL)nativeAdmitted {[_condition lock];BOOL admitted=_nativeAdmitted;[_condition unlock];return admitted;}
-- (void)markNativeAdmitted {[_condition lock];_nativeAdmitted=YES;[_condition broadcast];[_condition unlock];}
+- (void)markNativeAdmitted {
+    [_condition lock];
+    if(!_nativeAdmitted && _queue->_fencedPresentationToken>_queue->_retiredToken)
+        _queue->_presentationOverlapToken=_queue->_fencedPresentationToken;
+    _nativeAdmitted=YES;[_condition broadcast];[_condition unlock];
+}
 - (BOOL)run {
     MetalTimingScope timing(_queue->_owner,GPU::MetalTiming::QueueRun,_timingIdentity);
     if(self.status>=MTLCommandBufferStatusCompleted)return YES;
@@ -6645,11 +6658,13 @@ static bool makeBlitDispatch(const GPU::Blit::ComputePlan &plan,GPU::Shader::Dis
                 // Whole-list admission registered real IOSurface access
                 // fences. Native display preparation now waits on the GPU
                 // producer while CPU retirement proceeds independently.
-                // Keep drawable/resource references and the FIFO presentation
-                // barrier until real end-token retirement as before.
+                // Drawable and resource references stay with this buffer
+                // until FIFO retirement of its real end token.
                 _queue->_executing=nil;publishCPU();[_queue->_owner->_transportLock unlock];
                 @try {[self submitPresentations];}
                 @finally {[_queue->_owner->_transportLock lock];_queue->_executing=self;publishCPU();}
+                if(!self.error && self.status==MTLCommandBufferStatusScheduled)
+                    _queue->_fencedPresentationToken=_queue->_completions.issued();
             }
         }
         if(!_awaitingRetirement) {

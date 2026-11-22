@@ -99,7 +99,17 @@ static int metalIndirectDrawTest(id<MTLDevice> device) {
     auto rejected=[queue commandBuffer];
     auto invalid=renderPass(rejected);if(!invalid)return failed("invalid-render-setup",rejected);
     [invalid drawPrimitives:MTLPrimitiveTypeTriangle indirectBuffer:arguments indirectBufferOffset:176];
-    [invalid endEncoding];[rejected commit];[rejected waitUntilCompleted];
+    [invalid endEncoding];
+    auto sibling=[queue commandBuffer];
+    auto independent=[device newBufferWithLength:64 options:MTLResourceStorageModeShared];
+    auto siblingBlit=[sibling blitCommandEncoder];
+    if(!independent || !siblingBlit)return failed("concurrent-sibling-setup",sibling);
+    [siblingBlit fillBuffer:independent range:NSMakeRange(0,independent.length) value:0x62];
+    [siblingBlit endEncoding];
+    [rejected commit];[sibling commit];
+    [rejected waitUntilCompleted];[sibling waitUntilCompleted];
+    if(sibling.status!=MTLCommandBufferStatusCompleted ||
+        static_cast<const uint8_t *>(independent.contents)[0]!=0x62)return failed("concurrent-sibling",sibling);
     if(rejected.status!=MTLCommandBufferStatusError || rejected.error.code!=MTLCommandBufferErrorInvalidResource)
         return failed("reject-unsigned-overflow",rejected);
     auto healthy=[queue commandBuffer];
