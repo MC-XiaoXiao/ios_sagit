@@ -1379,14 +1379,13 @@ bool nativeFunctionConstantABI() {
     }
     return true;
 }
-bool snapshotConstants(MTLFunctionConstantValues *values,std::vector<GPU::Compiler::FunctionConstantValue> &out,NSError **error) {
-    out.clear();if(!values)return true;
+bool readConstantSnapshot(MTLFunctionConstantValues *snapshot,std::vector<GPU::Compiler::FunctionConstantValue> &out,NSError **error) {
+    out.clear();if(!snapshot)return true;
     auto reject=[&](NSString *message){if(error)*error=shaderFailure(message);out.clear();return false;};
-    if(!nativeFunctionConstantABI() || ![values isKindOfClass:[MTLFunctionConstantValues class]])return reject(@"Unsupported native function constant ABI");
-    // Original Metal creates independent value objects, preserving public
-    // set-by-name/index/range/reset/copy semantics without driver interposing.
-    MTLFunctionConstantValues *copy=[values copy];
-    NSArray *indexed=[copy newIndexedConstantArray],*named=[copy newNamedConstantArray];
+    if(!nativeFunctionConstantABI() || ![snapshot isKindOfClass:[MTLFunctionConstantValues class]])return reject(@"Unsupported native function constant ABI");
+    // Only the stock implementation is known to own independent constant storage.
+    if(object_getClass(snapshot)!=objc_getClass("MTLFunctionConstantValuesInternal"))snapshot=[snapshot copy];
+    NSArray *indexed=[snapshot newIndexedConstantArray],*named=[snapshot newNamedConstantArray];
     if(indexed.count>GPU::Compiler::MaxConstantValues || named.count>GPU::Compiler::MaxConstantValues-indexed.count)
         return reject(@"Too many supplied function constants");
     for(unsigned group=0;group<2;++group)for(id object in group?named:indexed) {
@@ -4657,8 +4656,9 @@ static MTLArgument *reflectArgumentBuffer(const GPU::Compiler::ArgumentBufferLay
     if (![_names containsObject:name]) {if(error)*error=shaderFailure(@"Function is not in this Metal library");return nil;}
     std::vector<GPU::Compiler::FunctionConstantValue> supplied;
     if(specialized && _archive) {
+        // Deferred compilation must see the same values used for this lookup.
         values=[values copy];
-        if(!snapshotConstants(values,supplied,error))return nil;
+        if(!readConstantSnapshot(values,supplied,error))return nil;
     }
     [_entryLock lock];NSString *key=name;NSData *binaryKey=nil;
     std::shared_ptr<const std::vector<GPU::Compiler::ArgumentBufferLayout>> argumentLayouts;
