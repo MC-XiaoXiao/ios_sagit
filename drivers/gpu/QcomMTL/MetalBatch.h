@@ -10,14 +10,25 @@ namespace GPU { namespace MetalBatch {
 // actual resources. Repeated bindings/views of one native ID consume one
 // resource slot, just as submitNative's retainBuffer does.
 class Plan {
+    static constexpr unsigned BucketBits=7;
+    static_assert(Native::Memory::ResourcesPerJob<=UINT8_MAX,"resource links must fit in one byte");
     uint32_t ids_[Native::Memory::ResourcesPerJob]{};
+    uint8_t previous_[Native::Memory::ResourcesPerJob]{},heads_[1u<<BucketBits]{};
     uint32_t resources_=0,commands_=0,offset_=0,capacity_=0,payloadBytes_=0,commandLimit_=0,version_=0;
     uint64_t indexBytes_=0;
+    static unsigned bucket(uint32_t id) {
+        return (id*0x9e3779b9u)>>(32-BucketBits);
+    }
     bool resource(uint32_t id) {
         if(!id)return true;
-        for(unsigned i=0;i<resources_;++i)if(ids_[i]==id)return true;
+        auto &head=heads_[bucket(id)];
+        for(unsigned link=head;link;link=previous_[link-1])
+            if(ids_[link-1]==id)return true;
         if(resources_==Native::Memory::ResourcesPerJob)return false;
-        ids_[resources_++]=id;return true;
+        ids_[resources_]=id;
+        previous_[resources_]=head;
+        head=uint8_t(++resources_);
+        return true;
     }
 public:
     explicit Plan(uint32_t capacity,uint32_t tasks=0,uint32_t version=Native::BatchCommandVersion):offset_(Native::commandOffset(tasks,version)),
@@ -44,7 +55,14 @@ public:
             for(unsigned i=0;i<Shader::MaxBindings && fits;++i)fits=resource(d.buffers[i].resource);
             for(unsigned i=0;i<QGPU_COMPUTE_IMAGE_COUNT && fits;++i)fits=resource(d.images[i].resource);
         }
-        if(!fits){resources_=saved;return false;}
+        if(!fits) {
+            // Each insertion became its bucket's head. Undo this command in reverse order.
+            while(resources_>saved) {
+                const auto index=--resources_;
+                heads_[bucket(ids_[index])]=previous_[index];
+            }
+            return false;
+        }
         ++commands_;payloadBytes_+=uint32_t(size);indexBytes_=indices;return true;
     }
 };
