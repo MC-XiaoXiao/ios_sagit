@@ -1093,10 +1093,19 @@ public:
             auto *shmem=device()->copyShmem(args.commands);
             if(shmem) {
                 const auto length=shmem->length();auto *bytes=shmem->mapKernel();
-                const UInt32 copied=UInt32(length<GPU::Native::MaxShmemBytes?length:GPU::Native::MaxShmemBytes);
-                OSData *copy=bytes && copied>=sizeof(GPU::Native::CommandHeader)?OSData::withBytes(bytes,copied):nullptr;
+                const UInt32 available=UInt32(length<GPU::Native::MaxShmemBytes?length:GPU::Native::MaxShmemBytes);
+                UInt32 copyBytes=available;
+                if(bytes && available>=sizeof(GPU::Native::CommandHeader)) {
+                    // A shared header only bounds the copy. All layout
+                    // decisions below use the immutable copy and its length.
+                    GPU::Native::CommandHeader hint;
+                    memcpy(&hint,bytes,sizeof(hint));
+                    if(const auto bound=GPU::Native::commandSnapshotBytes(hint,available))copyBytes=bound;
+                }
+                OSData *copy=bytes && copyBytes>=sizeof(GPU::Native::CommandHeader)?OSData::withBytes(bytes,copyBytes):nullptr;
                 if(bytes)shmem->unmapKernel();shmem->release();
                 if(copy) {
+                    const auto copied=copy->getLength();
                     const auto *h=static_cast<const GPU::Native::CommandHeader *>(copy->getBytesNoCopy());
                     const UInt32 commandsOffset=GPU::Native::commandOffset(h->responsibleTaskCount,h->version);
                     const auto *commands=commandsOffset && h->count && h->count<=GPU::Native::commandLimit(h->version)?
