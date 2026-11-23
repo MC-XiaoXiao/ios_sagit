@@ -650,6 +650,8 @@ class QcomGPUDeviceUserClient : public IOGPUDeviceUserClient {
     GPU::Native::Memory::ResourceTable<> fResources;
     UInt32 fQueues[GPU::MaxQueues] = {}, fShmem[GPU::MaxBuffers] = {}, fNotifications[GPU::MaxQueues] = {};
     QcomGPUProgram *fPrograms[GPU::JIT::MaxPrograms] = {};
+    static_assert(GPU::JIT::MaxPrograms<=UINT8_MAX+1,"JIT program slot index capacity");
+    UInt8 fProgramSlotsByID[GPU::JIT::MaxPrograms] = {};
     UInt32 fNextProgram = GPU::JIT::FirstID;
     // Internal gate operation, never accepted by externalMethod.
     static constexpr UInt32 RegisterCompletionPort = UINT32_MAX - 3;
@@ -768,6 +770,9 @@ public:
         return true;
     }
     const GPU::Shader::Program *lookupProgram(UInt32 id) const {
+        // A deletion or a low-ID-bit collision can leave the hint stale.
+        const auto *hint=fPrograms[fProgramSlotsByID[id%GPU::JIT::MaxPrograms]];
+        if (hint && hint->program.id==id) return &hint->program;
         for (auto *p : fPrograms) if (p && p->program.id == id) return &p->program;
         return nullptr;
     }
@@ -996,6 +1001,7 @@ public:
             image->release();
             if (!ok) { if (program) program->release(); return kIOReturnBadArgument; }
             fPrograms[slot] = program;
+            fProgramSlotsByID[fNextProgram%GPU::JIT::MaxPrograms]=UInt8(slot);
             *static_cast<GPU::JIT::ProgramData *>(a->structureOutput) = {GPU::JIT::Version, fNextProgram++};
             return kIOReturnSuccess;
         }
@@ -2018,16 +2024,15 @@ IOReturn QcomGPU::submitNative(QcomGPUCommandQueue *queue, IOGPUDevice *device,
         }
         return true;
     };
+    QcomGPUDeviceUserClient *nativeClient=nullptr;
+    for(auto *object:fNativeClientRegistry)if(auto *client=OSDynamicCast(QcomGPUDeviceUserClient,object))
+        if(client->device()==device){nativeClient=client;break;}
     auto lookupProgram = [&](UInt32 id) -> const GPU::Shader::Program * {
         // The gate protects this lookup and the encoder's code/constant copy.
         // Once the wait releases the gate, the private IB owns all GPU bytes;
         // deletion/client close cannot invalidate an in-flight program.
         if (id < GPU::JIT::FirstID) return GPUPrograms::lookup(id);
-        for (auto *native : fNativeClientRegistry) {
-            auto *client = OSDynamicCast(QcomGPUDeviceUserClient, native);
-            if (client && client->device() == device) return client->lookupProgram(id);
-        }
-        return nullptr;
+        return nativeClient?nativeClient->lookupProgram(id):nullptr;
     };
     // Compute-only batches need private flush timestamps and GPU progress too.
     UInt32 scratchBytes=renderPass || header.count>1 || fOperationActivity?GPU::PageBytes:0;
@@ -2167,9 +2172,7 @@ IOReturn QcomGPU::submitNative(QcomGPUCommandQueue *queue, IOGPUDevice *device,
         if(bank.bytes)pipeline.setUniformMemory(stage,job.scratch->address+bank.offset,bank.bytes);
     }
     if(result==kIOReturnSuccess && visibilityQueries)pipeline.setVisibilityMemory(job.scratch->address+scratch.visibility.offset);
-    bool uniformBuffers=false;
-    for(auto *object:fNativeClientRegistry)if(auto *client=OSDynamicCast(QcomGPUDeviceUserClient,object))
-        if(client->device()==device){uniformBuffers=client->uniformBuffers();break;}
+    const bool uniformBuffers=nativeClient && nativeClient->uniformBuffers();
     auto recordUniforms=[&](const GPU::Shader::Program &program) {
         const auto selected=program.ubo.mask&pipeline.uniformMask(program.stage);
         job.uniformBindings+=__builtin_popcount(selected);
