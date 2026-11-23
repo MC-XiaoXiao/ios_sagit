@@ -8695,11 +8695,12 @@ bool snapshotICB(NSArray *resources,NSRange range,const uint32_t *indirect,std::
     checkEncoder(_ended);
     __attribute__((objc_precise_lifetime)) NSArray *live=[self copyLiveBindings];
     if(!live){[_buffer fail:failure(@"An unretained render binding expired",MTLCommandBufferErrorInvalidResource)];return;}
-    if(_pipeline.get() && _pipeline.get()->_vertex &&
-        bool(_pipeline.get()->_vertex->_program->flags&QGPU_SOFTWARE_TRIANGLE_PATCH)!=bool(_expandedPatch)) {
+    QcomMTLRenderPipeline *pipeline = _pipeline.get();
+    if(pipeline && pipeline->_vertex &&
+        bool(pipeline->_vertex->_program->flags&QGPU_SOFTWARE_TRIANGLE_PATCH)!=bool(_expandedPatch)) {
         [_buffer fail:failure(@"Patch pipelines require drawPatches encoding")];return;
     }
-    if (!_pipeline.get() || _pipeline.get()->_tile || (primitive != MTLPrimitiveTypeLine && primitive != MTLPrimitiveTypeTriangle && primitive != MTLPrimitiveTypeTriangleStrip) ||
+    if (!pipeline || pipeline->_tile || (primitive != MTLPrimitiveTypeLine && primitive != MTLPrimitiveTypeTriangle && primitive != MTLPrimitiveTypeTriangleStrip) ||
         start > UINT32_MAX || count > GPU::Shader::MaxDrawVertices || start+count > UINT32_MAX ||
         instances > GPU::Shader::MaxDrawInstances || uint64_t(count)*instances > GPU::Shader::MaxDrawInvocations ||
         baseInstance > UINT32_MAX || baseInstance+instances > UINT32_MAX ||
@@ -8708,7 +8709,7 @@ bool snapshotICB(NSArray *resources,NSRange range,const uint32_t *indirect,std::
             (indexOffset & (indexSize-1)) || indexOffset > UINT32_MAX ||
             !validRange(indices.length,indexOffset,arguments?0:uint64_t(count)*indexSize)))) {
         [_buffer fail:failure([NSString stringWithFormat:@"Invalid draw: pipeline=%u primitive=%lu start=%lu count=%lu instances=%lu base_instance=%lu base_vertex=%lld index_size=%lu index_offset=%lu index_length=%lu",
-            _pipeline.get()!=nil,(unsigned long)primitive,(unsigned long)start,(unsigned long)count,(unsigned long)instances,
+            pipeline!=nil,(unsigned long)primitive,(unsigned long)start,(unsigned long)count,(unsigned long)instances,
             (unsigned long)baseInstance,(long long)baseVertex,(unsigned long)indexSize,(unsigned long)indexOffset,(unsigned long)indices.length])]; return;
     }
     if (!count || !instances || !_scissor.width || !_scissor.height || _emptyViewport) return;
@@ -8721,7 +8722,8 @@ bool snapshotICB(NSArray *resources,NSRange range,const uint32_t *indirect,std::
     int64_t bottom = std::min<int64_t>(_scissor.y+_scissor.height,(int64_t)__builtin_ceil(_viewport.originY+_viewport.height-0.5));
     if (left >= right || top >= bottom) return;
     GPU::Shader::Draw draw{}; draw.registry = GPUPrograms::Registry; draw.version = GPU::Shader::Version;
-    draw.vertex = _pipeline.get()->_vertex->_program->id; draw.fragment = _pipeline.get()->_fragment->_program->id;
+    auto vertexFunction=pipeline->_vertex,fragmentFunction=pipeline->_fragment;
+    draw.vertex = vertexFunction->_program->id; draw.fragment = fragmentFunction->_program->id;
     draw.primitive = (uint32_t)primitive; draw.start = (uint32_t)start; draw.count = (uint32_t)count;
     draw.instances = (uint32_t)instances; draw.baseInstance = (uint32_t)baseInstance; draw.baseVertex = (int32_t)baseVertex;
     draw.indexSize = (uint32_t)indexSize;
@@ -8730,7 +8732,7 @@ bool snapshotICB(NSArray *resources,NSRange range,const uint32_t *indirect,std::
         draw.indices={indices->_resource.id,uint32_t(indices->_nativeOffset+indexOffset),uint32_t(indexBytes),0};
     }
     draw.target=_attachments[0];draw.depth=_attachments[QGPU_COLOR_TARGET_COUNT];draw.stencil=_attachments[QGPU_COLOR_TARGET_COUNT+1];
-    for(unsigned i=1;i<QGPU_COLOR_TARGET_COUNT;++i)if(_targets[i].get()){draw.colorTargets[i-1]=_attachments[i];draw.colorStates[i-1]=_pipeline.get()->_colorStates[i];}
+    for(unsigned i=1;i<QGPU_COLOR_TARGET_COUNT;++i)if(_targets[i].get()){draw.colorTargets[i-1]=_attachments[i];draw.colorStates[i-1]=pipeline->_colorStates[i];}
     draw.depthStencil=_depthStencil;
     draw.depthBiasConstant=_depthBiasBits[0];draw.depthBiasSlope=_depthBiasBits[1];draw.depthBiasClamp=_depthBiasBits[2];
     draw.rasterOptions=_lineHalfWidth|_primitiveRestart|(_provokingVertexLast?GPU::Shader::RasterProvokingVertexLast:0);
@@ -8739,22 +8741,21 @@ bool snapshotICB(NSArray *resources,NSRange range,const uint32_t *indirect,std::
         const float farDepth=_viewport.zfar<=0 ? 0.0f : float(_viewport.zfar);
         memcpy(&draw.depthClampFar,&farDepth,sizeof(farDepth));
     }
-    memcpy(draw.attributes,_pipeline.get()->_vertexInput.attributes,sizeof(draw.attributes));
-    memcpy(draw.layouts,_pipeline.get()->_vertexInput.layouts,sizeof(draw.layouts));
-    draw.state = _pipeline.get()->_state;draw.rasterSamples=_samples>1?_samples:0;draw.alphaToCoverage=_pipeline.get()->_alphaToCoverage;
+    memcpy(draw.attributes,pipeline->_vertexInput.attributes,sizeof(draw.attributes));
+    memcpy(draw.layouts,pipeline->_vertexInput.layouts,sizeof(draw.layouts));
+    draw.state = pipeline->_state;draw.rasterSamples=_samples>1?_samples:0;draw.alphaToCoverage=pipeline->_alphaToCoverage;
     memcpy(draw.state.viewport,_state.viewport,sizeof(draw.state.viewport));
     memcpy(draw.state.depthRange,_state.depthRange,sizeof(draw.state.depthRange));
     memcpy(draw.state.blendColor,_state.blendColor,sizeof(draw.state.blendColor));
     draw.state.cull = _state.cull; draw.state.winding = _state.winding;
     draw.scissor[0] = (uint32_t)left; draw.scissor[1] = (uint32_t)top;
     draw.scissor[2] = (uint32_t)(right-left); draw.scissor[3] = (uint32_t)(bottom-top);
-    NSMutableArray *retained = [NSMutableArray arrayWithObject:_pipeline.get()];
+    NSMutableArray *retained = [NSMutableArray arrayWithObject:pipeline];
     for(unsigned i=0;i<QGPU_COLOR_TARGET_COUNT;++i)if(_targets[i].get())[retained addObject:_targets[i].get()];if (_depth.get()) [retained addObject:_depth.get()];if (_stencil.get()) [retained addObject:_stencil.get()];
     if (indices) [retained addObject:indices];
-    for(unsigned i=0;i<QGPU_METAL_BUFFER_BINDING_COUNT;++i)if(!visibleTableMatches(_buffers[i].get(),_pipeline.get()->_vertex) || !visibleTableMatches(_fragmentBuffers[i].get(),_pipeline.get()->_fragment)) {
+    for(unsigned i=0;i<QGPU_METAL_BUFFER_BINDING_COUNT;++i)if(!visibleTableMatches(_buffers[i].get(),vertexFunction) || !visibleTableMatches(_fragmentBuffers[i].get(),fragmentFunction)) {
         [_buffer fail:failure(@"Visible function table belongs to a different render pipeline")];return;
     }
-    auto vertexFunction=_pipeline.get()->_vertex,fragmentFunction=_pipeline.get()->_fragment;
     const auto *vertex=vertexFunction->_program;
     const auto *fragment=&GPU::Shader::rasterProgram(*fragmentFunction->_program,draw.rasterSamples);
     std::unique_ptr<QcomMTLArgumentDispatch> vertexArguments,fragmentArguments;
@@ -8765,7 +8766,7 @@ bool snapshotICB(NSArray *resources,NSRange range,const uint32_t *indirect,std::
     uint32_t fetchBindings=0;
     if (!GPU::Shader::vertexLayout(*vertex,draw,fetchBindings)) { [_buffer fail:failure(@"Invalid vertex layout")];return; }
     for (NSUInteger i = 0; i < GPU::Shader::MaxBindings; ++i) if ((vertex->bufferMask|fetchBindings) & (1u<<i)) {
-        unsigned logical=GPU::Shader::bufferBinding(_pipeline.get()->_vertexBufferBindings,unsigned(i));
+        unsigned logical=GPU::Shader::bufferBinding(pipeline->_vertexBufferBindings,unsigned(i));
         uint64_t elements = (vertex->instanceMask&(1u<<i)) ? uint64_t(baseInstance)+instances : (indexSize || arguments) ? 0 : uint64_t(start)+count;
         uint64_t required=0;
         if(!arguments && !GPU::Shader::bindingBytes(*vertex,unsigned(i),elements,uint64_t(baseInstance)+instances,required)) {
@@ -8821,7 +8822,7 @@ bool snapshotICB(NSArray *resources,NSRange range,const uint32_t *indirect,std::
             const auto logical=GPU::Shader::textureBinding(*program,slot);
             auto *texture=_sampledTextures[stage][logical].get();
             if(!texture){[_buffer fail:failure([NSString stringWithFormat:@"Missing graphics texture: stage=%u slot=%u binding=%u function=%@",
-                stage,slot,logical,stage?_pipeline.get()->_fragment.name:_pipeline.get()->_vertex.name])];return;}
+                stage,slot,logical,stage?fragmentFunction.name:vertexFunction.name])];return;}
             if((GPU::Shader::graphicsReadMask(*program)&(1u<<slot)) && texture.usage && !(texture.usage&MTLTextureUsageShaderRead)) {
                 [_buffer fail:failure(@"Graphics texture usage excludes shader reads",MTLCommandBufferErrorInvalidResource)];return;
             }
