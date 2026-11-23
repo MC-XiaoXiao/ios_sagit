@@ -4841,7 +4841,8 @@ static MTLArgument *reflectArgumentBuffer(const GPU::Compiler::ArgumentBufferLay
         if(!_programs[key] && system && _owner->_jit) {
             if(const auto *variant=GPU::SystemShaders::match(*system,effective)) {
                 catalogState="restore-failed";
-                auto image=std::make_unique<QGPUProgramImage>();
+                // The catalog unpacker initializes the entire destination.
+                std::unique_ptr<QGPUProgramImage> image(new QGPUProgramImage);
                 if(GPU::SystemShaders::restore(*system,*variant,GPUPrograms::Registry,*image)) {
                     const auto begin=mach_absolute_time();
                     QcomMTLProgram *program=[[QcomMTLProgram alloc] initWithDevice:_owner image:*image error:error];
