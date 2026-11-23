@@ -2626,7 +2626,7 @@ IOReturn QcomGPU::submitNative(QcomGPUCommandQueue *queue, IOGPUDevice *device,
             drawPhase(job.drawAliasesTicks);
             const GPU::Shader::Program *snapshotProgram=nullptr;
             if(fragment->framebufferMask && !renderPass) {
-                for(const auto &program:GPUPrograms::Programs)if(!strcmp(program.name,"framebuffer_snapshot")){snapshotProgram=&program;break;}
+                snapshotProgram=GPUPrograms::lookup(GPUPrograms::FramebufferSnapshotID);
                 if(!snapshotProgram){result=kIOReturnUnsupported;break;}
             }
             const bool drawTrace=fSubmitTraceEnabled && fSubmitTraceCount<fSubmitTraceLimit && !fragment->framebufferMask;
