@@ -1069,8 +1069,8 @@ inline bool imageFootprint(const Dispatch &d,const Program &p,uint32_t (&constan
     return true;
 }
 inline bool overlap(const Texture &a,const Texture &b) {
-    uint64_t ab=0,bb=0;if (!textureBytes(a,ab) || !textureBytes(b,bb)) return false;
     if(!a.resource || a.resource!=b.resource)return false;
+    uint64_t ab=0,bb=0;if (!textureBytes(a,ab) || !textureBytes(b,bb)) return false;
     Texture as=a,bs=b;as.layers=as.cube=bs.layers=bs.cube=0;
     if(!as.depth)as.layerStride=0;if(!bs.depth)bs.layerStride=0;
     if(!textureBytes(as,ab) || !textureBytes(bs,bb))return false;
@@ -1131,17 +1131,24 @@ inline bool validAttachments(const Draw &d,uint32_t &width,uint32_t &height) {
     for(unsigned i=0;i<QGPU_COLOR_TARGET_COUNT;++i)if(colorTarget(d,i).resource){frame=&colorTarget(d,i);break;}
     width=frame->width;height=frame->height;uint64_t bytes=0;
     if (!width || !height || !validDepthStencilState(d.depthStencil)) return false;
+    const Texture *planes[QGPU_COLOR_TARGET_COUNT + 2];
+    unsigned planeCount = 0;
     for(unsigned i=0;i<QGPU_COLOR_TARGET_COUNT;++i) {
         const auto &t=colorTarget(d,i);
         if(t.resource ? (!renderableColorFormat(t.format) || t.layers || t.layerStride || t.cube || t.mipLevels>1 || !textureSize(t,bytes)) : !emptyTexture(t))return false;
+        if (t.resource) planes[planeCount++] = &t;
     }
     if (d.depth.resource ? (d.depth.layers || d.depth.mipLevels>1 || (!depthFormat(d.depth.format) || !planeSize(d.depth,d.depth.format,bytes))) : !emptyTexture(d.depth)) return false;
     if (d.stencil.resource ? (d.stencil.layers || d.stencil.mipLevels>1 || !planeSize(d.stencil,Stencil8,bytes)) : !emptyTexture(d.stencil)) return false;
-    Texture planes[QGPU_COLOR_TARGET_COUNT+2];
-    for(unsigned i=0;i<QGPU_COLOR_TARGET_COUNT;++i)planes[i]=colorTarget(d,i);
-    planes[QGPU_COLOR_TARGET_COUNT]=d.depth;planes[QGPU_COLOR_TARGET_COUNT+1]=d.stencil;
-    for (const auto &p:planes) if (p.resource && (p.width!=width || p.height!=height || p.samples!=d.rasterSamples)) return false;
-    for(unsigned i=0;i<QGPU_COLOR_TARGET_COUNT+2;++i)for(unsigned j=i+1;j<QGPU_COLOR_TARGET_COUNT+2;++j)if(overlap(planes[i],planes[j]))return false;
+    if (d.depth.resource) planes[planeCount++] = &d.depth;
+    if (d.stencil.resource) planes[planeCount++] = &d.stencil;
+    for (unsigned i = 0; i < planeCount; ++i) {
+        const Texture &plane = *planes[i];
+        if (plane.width != width || plane.height != height || plane.samples != d.rasterSamples) return false;
+        for (unsigned j = 0; j < i; ++j) {
+            if (overlap(*planes[j], plane)) return false;
+        }
+    }
     return true;
 }
 // Keep the flush timestamp page separate from color data. The entire private
