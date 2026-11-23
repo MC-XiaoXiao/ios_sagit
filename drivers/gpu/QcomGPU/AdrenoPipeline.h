@@ -561,7 +561,7 @@ class PipelineEncoder {
         p(0x30,packet,3);
     }
     void constants(const GPU::Shader::Program &program, const uint32_t *driver, uint32_t driverWords,const uint32_t *threadgroup=nullptr,const ShaderBuffers *bindings=nullptr,uint64_t indirect=0) {
-        uint32_t values[515] = {}; uint32_t n = program.constlen*4;
+        const uint32_t n = program.constlen*4;
         if (n > 512 || (program.immediateCount && program.immediateBase+program.immediateCount > n) ||
             (program.driverCount && (program.driverBase+program.driverCount > n || program.driverCount > driverWords))) {
             status = GPU::Result::Invalid; return;
@@ -573,7 +573,10 @@ class PipelineEncoder {
             status=GPU::Result::Invalid;return;
         }
         if (!n) return;
+        uint32_t values[515];
         values[0] = (block(program)<<18) | (program.constlen<<22); values[1] = 1; // direct constants
+        values[2] = 0;
+        __builtin_memset(values+3,0,n*sizeof(values[0]));
         for (uint32_t i=0;i<prefix;++i) values[3+i]=threadgroup[i];
         if(program.ubo.mask)values[3+program.ubo.flagBase]=uniformMasks[program.stage];
         for (uint32_t i=0;i<program.immediateCount;++i) values[3+program.immediateBase+i] = program.immediates[i];
