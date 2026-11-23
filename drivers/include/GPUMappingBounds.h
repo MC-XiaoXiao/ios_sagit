@@ -36,7 +36,7 @@ template<unsigned Capacity> struct Ranges {
             if(count==Capacity){overflowMask.add(matched);return true;}
             for(unsigned i=count;i>first;--i)spans[i]=spans[i-1];
             ++count;
-        } else {
+        } else if(last-first>1) {
             const auto removed=last-first-1;
             for(unsigned i=last;i<count;++i)spans[i-removed]=spans[i];
             count-=removed;
