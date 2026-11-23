@@ -26,6 +26,7 @@ public:
     }
     void cancel() {active=false;}
     const Gesture &gesture() const {return request;}
+    bool atEndpoint() const {return active && endpoint;}
     bool next(uint64_t now,Point &point) {
         if(!active)return false;
         const uint64_t duration=uint64_t(request.durationMS)*1000000;

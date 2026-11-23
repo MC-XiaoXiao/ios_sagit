@@ -212,11 +212,13 @@ static int hidSwipe(double x0,double y0,double x1,double y1,unsigned duration) {
         auto value=IORegistryEntryCreateCFProperty(service,CFSTR("TouchDiagnosticLastReleased"),nullptr,0);
         released=value==kCFBooleanTrue;if(value)CFRelease(value);if(released)break;
     }
-    const auto after=number(CFSTR("TouchDiagnosticPulses")),endReports=number(CFSTR("TouchDiagnosticReports"));
-    const bool ok=!status && released && after==before+1 && endReports>=reports+3;
-    printf("INPUT_HID_SWIPE physical_input=0 driver_report=1 from=%.6f,%.6f to=%.6f,%.6f duration_ms=%u status=0x%x released=%u reports=%llu begin=%llu end=%llu delivery_verified=%u ui_response_verified=0\n",
+    const auto endpointPulse=number(CFSTR("TouchDiagnosticEndpointPulse"));
+    const auto endReports=number(CFSTR("TouchDiagnosticReports")),after=number(CFSTR("TouchDiagnosticPulses"));
+    const bool endpointVerified=!status && after && after==before+1 && endpointPulse==after;
+    const bool ok=endpointVerified && released && endReports>=reports+3;
+    printf("INPUT_HID_SWIPE physical_input=0 driver_report=1 from=%.6f,%.6f to=%.6f,%.6f duration_ms=%u status=0x%x released=%u reports=%llu begin=%llu end=%llu delivery_verified=%u ui_response_verified=0 endpoint_verified=%u\n",
         x0,y0,x1,y1,duration,status,released,(unsigned long long)(endReports-reports),
-        (unsigned long long)begin,(unsigned long long)mach_absolute_time(),ok);
+        (unsigned long long)begin,(unsigned long long)mach_absolute_time(),ok,endpointVerified);
     IOObjectRelease(service);alarm(0);return ok?0:1;
 }
 static int monitor(unsigned seconds) {
@@ -292,7 +294,7 @@ int main(int argc,const char *argv[]) {
             @"FingerprintSecureSessionQuarantined",@"HIDInputReportBytes",@"DisplayIntegrated",@"DigitizerCollectionDispatch",
             @"Built-In",@"DeviceUsagePairs",@"HIDServiceSupport",@"IOUserClientClass",@"IOCFPlugInTypes",@"DisplayUUID",
             @"TouchActiveFrames",@"TouchDownTransitions",@"TouchUpTransitions",@"TouchLastActiveHID",@"TouchLastActiveRMI",
-            @"TouchDiagnosticPulses",@"TouchDiagnosticReports",@"TouchDiagnosticLastReleased",
+            @"TouchDiagnosticPulses",@"TouchDiagnosticReports",@"TouchDiagnosticLastReleased",@"TouchDiagnosticEndpointPulse",
             @"RMIMaxX",@"RMIMaxY",@"RMIDataAddress",@"RMILastRawFrame",@"RMILastStatus"];
         for(const char *name:classes) {
             mach_port_t iterator=0;unsigned count=0;

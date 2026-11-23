@@ -251,6 +251,8 @@ void SynapticsTouch::diagnosticRelease(OSObject *owner,IOTimerEventSource *) {
     if(s->fDiagnosticStroke.next(now,point)) {
         const auto &g=s->fDiagnosticStroke.gesture();
         if(s->diagnosticContact(point.x,point.y,g.pressure,g.width,g.height)) {
+            if (s->fDiagnosticStroke.atEndpoint())
+                s->setProperty("TouchDiagnosticEndpointPulse",s->fDiagnosticPulses,64);
             s->fDiagnosticTimer->setTimeoutMS(8);return;
         }
         s->fDiagnosticStroke.cancel();
