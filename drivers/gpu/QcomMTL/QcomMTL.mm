@@ -7507,8 +7507,10 @@ bool snapshotICB(NSArray *resources,NSRange range,const uint32_t *indirect,std::
         [_buffer fail:failure(@"Invalid A540 workgroup dimensions or thread count")]; return;
     }
     if (!groups.width || !groups.height || !groups.depth) return;
-    for(unsigned i=0;i<QGPU_METAL_BUFFER_BINDING_COUNT;++i)if(!visibleTableMatches(_buffers[i].get(),_pipeline.get()->_function)) {
-        [_buffer fail:failure(@"Visible function table belongs to a different pipeline")];return;
+    for(unsigned i=0;i<QGPU_METAL_BUFFER_BINDING_COUNT;++i) {
+        if(_buffers[i].assigned() && !visibleTableMatches(_buffers[i].get(),_pipeline.get()->_function)) {
+            [_buffer fail:failure(@"Visible function table belongs to a different pipeline")];return;
+        }
     }
     const auto *program = _pipeline.get()->_function->_program;
     GPU::Shader::DispatchIndirect indirect{};
@@ -8753,8 +8755,11 @@ bool snapshotICB(NSArray *resources,NSRange range,const uint32_t *indirect,std::
     NSMutableArray *retained = [NSMutableArray arrayWithObject:pipeline];
     for(unsigned i=0;i<QGPU_COLOR_TARGET_COUNT;++i)if(_targets[i].get())[retained addObject:_targets[i].get()];if (_depth.get()) [retained addObject:_depth.get()];if (_stencil.get()) [retained addObject:_stencil.get()];
     if (indices) [retained addObject:indices];
-    for(unsigned i=0;i<QGPU_METAL_BUFFER_BINDING_COUNT;++i)if(!visibleTableMatches(_buffers[i].get(),vertexFunction) || !visibleTableMatches(_fragmentBuffers[i].get(),fragmentFunction)) {
-        [_buffer fail:failure(@"Visible function table belongs to a different render pipeline")];return;
+    for(unsigned i=0;i<QGPU_METAL_BUFFER_BINDING_COUNT;++i) {
+        if((_buffers[i].assigned() && !visibleTableMatches(_buffers[i].get(),vertexFunction)) ||
+           (_fragmentBuffers[i].assigned() && !visibleTableMatches(_fragmentBuffers[i].get(),fragmentFunction))) {
+            [_buffer fail:failure(@"Visible function table belongs to a different render pipeline")];return;
+        }
     }
     const auto *vertex=vertexFunction->_program;
     const auto *fragment=&GPU::Shader::rasterProgram(*fragmentFunction->_program,draw.rasterSamples);
