@@ -563,10 +563,10 @@ int WLANApple80211::wirelessIoctl(unsigned long command, void *data) {
         return power[2] == 1 ? 0 : EOPNOTSUPP;
     }
     if (command == AppleGet && request.type == CardCapabilities) {
+        // 22H374 consumes a raw capability bitset, without a version header.
         uint8_t capabilities[19]{};
-        WLAN::write32(capabilities, 1);
-        capabilities[4] = 1 << 3; // CCMP
-        capabilities[5] = 1 << 6; // WPA2
+        capabilities[0] = 1 << 3; // CCMP
+        capabilities[1] = 1 << 6; // WPA2
         return reply(request, capabilities, sizeof(capabilities));
     }
     if (command == AppleGet && request.type == Power) {
@@ -597,7 +597,8 @@ int WLANApple80211::wirelessIoctl(unsigned long command, void *data) {
         if (const auto status = controller->radioRequest(WLAN::GetLinkStatus, nullptr, &link)) return bsdError(status);
         const bool joined = link.state == WLAN::LinkState::Associated;
         if (request.type == AssociateResult) {
-            request.value = joined ? 0 : link.state == WLAN::LinkState::Failed ? 1 : 0xffff;
+            // 22H374 polls value until nonzero: 1 is success, 2 is failure.
+            request.value = joined ? 1 : link.state == WLAN::LinkState::Failed ? 2 : 0;
             if (!request.data && !request.length) return 0;
             const uint32_t result[] = {1, joined ? 1u : link.state == WLAN::LinkState::Failed ? 2u : 0u};
             return reply(request, result, sizeof(result));
