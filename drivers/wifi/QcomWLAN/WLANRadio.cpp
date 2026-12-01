@@ -301,11 +301,23 @@ Result Radio::receiveHTT(Span packet) {
         boot = Boot::AllocateHTT;
         return Result::Success;
     }
-    if (kind == 3 && join == Join::WaitPeer) {
-        if (packet.size >= 10 && !packet.data[1] && same(packet.data + 4,joining.bssid,6)) {
+    if (kind == 3 && peerCreated && (join == Join::WaitPeer || join == Join::Down ||
+        join == Join::DeletePeer || join == Join::WaitPeerDelete)) {
+        if (packet.size >= 10 && !packet.data[1] && same(packet.data + 4,joining.bssid,6) &&
+            peerID == UINT16_MAX && !peerUnmapped) {
             peerID = read16(packet.data + 2);
             if (peerID == UINT16_MAX) return Result::Fault;
-            join = Join::Authenticate;
+            if (join == Join::WaitPeer) join = Join::Authenticate;
+        }
+        return Result::Success;
+    }
+    if (kind == HTTPeerUnmap) {
+        if (packet.size < 4) return Result::Fault;
+        const auto unmappedID = read16(packet.data + 2);
+        if (peerCreated && peerID != UINT16_MAX && peerID == unmappedID) {
+            peerUnmapped = true;
+            peerID = UINT16_MAX;
+            printf("[QcomWLAN] peer unmap id=%u join=%u\n", unsigned(unmappedID), unsigned(join));
         }
         return Result::Success;
     }
@@ -554,7 +566,6 @@ Result Radio::disassociate(uint64_t nowMS) {
     joinFailed = false;
     joinDeadline = nowMS + JoinTimeoutMS;
     keyPending = authorizePending = pairwiseKey = groupKey = false;
-    peerID = UINT16_MAX;
     supplicant.reset();
     return Result::Success;
 }
@@ -753,8 +764,14 @@ Result Radio::advanceJoin(uint64_t nowMS) {
     case Join::DeletePeer:
         if (!peerCreated) { join = Join::Stop; return Result::Success; }
         fixed = writer.append(PeerDeleteTag,12); copy(fixed + 4,joining.bssid,6);
-        id = WMIPeerDelete; next = Join::Stop;
+        id = WMIPeerDelete; next = Join::WaitPeerDelete;
         break;
+    case Join::WaitPeerDelete:
+        if (peerUnmapped && (!service.syncDeleteCommands || peerDeleteResponse)) {
+            peerCreated = false;
+            join = Join::Stop;
+        }
+        return Result::Success;
     case Join::Stop:
         if (!vdevStarted) { join = joinFailed ? Join::Failed : Join::Idle; return Result::Success; }
         writer.append(VdevStopTag,4);
@@ -768,8 +785,11 @@ Result Radio::advanceJoin(uint64_t nowMS) {
         join = next;
         if (id == WMIVdevUp) vdevUp = true;
         if (id == WMIVdevDown) vdevUp = false;
-        if (id == WMIPeerCreate) peerCreated = true;
-        if (id == WMIPeerDelete) peerCreated = false;
+        if (id == WMIPeerCreate) {
+            peerCreated = true;
+            peerUnmapped = peerDeleteResponse = false;
+            peerID = UINT16_MAX;
+        }
     }
     return result == Result::Busy ? Result::Success : result;
 }
@@ -779,6 +799,11 @@ Result Radio::receiveJoin(uint32_t id,Span fixed,Span frameBytes) {
         if (read32(fixed.data + 12)) { supplicant.reset(); join = Join::Failed; return Result::Success; }
         vdevStarted = true;
         join = Join::CreatePeer;
+    } else if (id == WMIPeerDeleteResponse && join == Join::WaitPeerDelete) {
+        if (fixed.size >= 12 && !read32(fixed.data) && same(fixed.data + 4,joining.bssid,6)) {
+            peerDeleteResponse = true;
+            printf("[QcomWLAN] peer delete response vdev=0\n");
+        }
     } else if (id == WMIVdevStopped && join == Join::WaitStop) {
         if (fixed.size < 4 || read32(fixed.data)) return Result::Fault;
         vdevStarted = false;
@@ -867,6 +892,7 @@ Result Radio::receiveWMI(uint32_t id,Span packet) {
     case WMIVdevStopped: fixedTag = VdevStoppedTag; break;
     case WMIKeyInstalled: fixedTag = KeyInstalledTag; break;
     case WMIPeerKickout: fixedTag = PeerKickoutTag; break;
+    case WMIPeerDeleteResponse: fixedTag = PeerDeleteResponseTag; break;
     case WMIEcho: fixedTag = EchoResponseTag; break;
     default: return Result::Success;
     }
@@ -1177,6 +1203,8 @@ Result Radio::stop(uint64_t epoch) {
     supplicant.reset();
     keyPending = authorizePending = pairwiseKey = groupKey = false;
     vdevStarted = peerCreated = vdevUp = joinFailed = false;
+    peerUnmapped = peerDeleteResponse = false;
+    peerID = UINT16_MAX;
     httRXProducer = httRXConsumer = httVersion = 0;
     for (auto &owned : httRXOwned) owned = false;
     for (auto &owned : httTXOwned) owned = false;

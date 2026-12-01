@@ -80,7 +80,7 @@ private:
         Idle, Start, WaitStart, CreatePeer, WaitPeer, Authenticate, WaitAuthentication,
         Associate, WaitAssociation, ConfigurePeer, Up, VerifyUp, WaitUp, Associated,
         AuthorizePeer, VerifyAuthorize, WaitAuthorize, Authorized,
-        Down, DeletePeer, Stop, WaitStop, Failed
+        Down, DeletePeer, WaitPeerDelete, Stop, WaitStop, Failed
     };
     RadioAssociationRequest joining{};
     WPA2Supplicant supplicant;
@@ -92,6 +92,7 @@ private:
     uint32_t joinToken = 0, echoToken = 0;
     uint8_t assocRates[32]{}, assocRatesCount = 0;
     bool vdevStarted = false, peerCreated = false, vdevUp = false, joinFailed = false;
+    bool peerUnmapped = false, peerDeleteResponse = false;
     bool keyPending = false, keyPendingPairwise = false, pairwiseKey = false, groupKey = false, authorizePending = false;
     uint8_t keyIndex = 0;
     uint8_t groupKeyMask = 0;

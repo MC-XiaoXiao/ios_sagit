@@ -58,6 +58,8 @@ constexpr unsigned WMIInstallKey = 0x5009, WMIPeerCreate = 0x6001, WMIPeerDelete
 constexpr unsigned WMIPeerSet = 0x6004, WMIPeerAssociate = 0x6005, WMIEcho = 0x1d001;
 constexpr unsigned WMIVdevStartResponse = 0x5001, WMIVdevStopped = 0x5002, WMIKeyInstalled = 0x5003;
 constexpr unsigned WMIPeerKickout = 0x6001;
+constexpr unsigned WMIPeerDeleteResponse = 0x6007, PeerDeleteResponseTag = 0x1c3;
+constexpr uint8_t HTTPeerUnmap = 0x04;
 constexpr unsigned VdevStartTag = 0x58, VdevUpTag = 0x5c, VdevStopTag = 0x5d, VdevDownTag = 0x5e;
 constexpr unsigned InstallKeyTag = 0x60, PeerCreateTag = 0x61, PeerDeleteTag = 0x62, PeerSetTag = 0x64;
 constexpr unsigned PeerAssociateTag = 0x65, VHTRatesTag = 0x66, EchoTag = 0x95;
@@ -180,6 +182,7 @@ struct ServiceReady {
     RegulatoryCapabilities capabilities{};
     bool reorder = false, wideAddress = false;
     bool managementTXHTT = false, managementTXWMI = false;
+    bool syncDeleteCommands = false;
     MemoryRequest requests[MaxMemoryChunks]{};
 };
 inline bool serviceBit(Span map,unsigned bit) {
@@ -209,6 +212,7 @@ inline bool serviceReady(Span packet,ServiceReady &out) {
     out.reorder = serviceBit(map,65);
     out.managementTXHTT = serviceBit(map,75);
     out.managementTXWMI = serviceBit(map,76);
+    out.syncDeleteCommands = serviceBit(map,92);
     const auto count = read32(fixed.data + 72);
     if (count > MaxMemoryChunks) return false;
     out.count = 0;
