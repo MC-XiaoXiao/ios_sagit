@@ -46,11 +46,13 @@ constexpr unsigned HTCTargetReady = 1, HTCConnect = 2, HTCConnected = 3, HTCSetu
 constexpr unsigned WMIInit = 1, WMIServiceReady = 1, WMIReady = 2, WMIServiceAvailable = 3;
 constexpr unsigned WMIStartScan = 0x3001, WMIStopScan = 0x3002, WMIChannelList = 0x3003;
 constexpr unsigned WMIVdevCreate = 0x5001, WMIScanEvent = 0x3001, WMIMgmtRx = 0x7001;
+constexpr unsigned WMIMgmtTXSend = 0x7008, WMIMgmtTXCompletion = 0x7006, WMIMgmtTXBundleCompletion = 0x7007;
 constexpr unsigned ArrayWords = 16, ArrayBytes = 17, ArrayStructs = 18, ArrayFixed = 19;
 constexpr unsigned ServiceReadyTag = 32, RegulatoryTag = 33, MemoryRequestTag = 34, ReadyTag = 35;
 constexpr unsigned ScanEventTag = 36, MgmtRxTag = 44, InitTag = 74, ResourcesTag = 75, MemoryChunkTag = 76;
 constexpr unsigned ScanTag = 77, StopScanTag = 78, ChannelListTag = 79, ChannelTag = 80, VdevCreateTag = 86;
 constexpr unsigned ServiceAvailableTag = 0x22f;
+constexpr unsigned MgmtTXSendTag = 0x1a6, MgmtTXCompletionTag = 0x1a7, MgmtTXBundleCompletionTag = 0x228;
 constexpr unsigned WMIVdevStart = 0x5003, WMIVdevUp = 0x5005, WMIVdevStop = 0x5006, WMIVdevDown = 0x5007;
 constexpr unsigned WMIInstallKey = 0x5009, WMIPeerCreate = 0x6001, WMIPeerDelete = 0x6002;
 constexpr unsigned WMIPeerSet = 0x6004, WMIPeerAssociate = 0x6005, WMIEcho = 0x1d001;
@@ -69,6 +71,7 @@ constexpr unsigned ScanTerminalEvents = ScanComplete | ScanDequeued | ScanStartF
 constexpr uint8_t BeaconSubtype = 0x80, ProbeResponseSubtype = 0x50;
 constexpr unsigned ScanTimeoutMS = 20000, MaxMemoryChunks = 32;
 constexpr unsigned VdevCount = 4, PeerCount = 33, MSDUCount = 1056;
+constexpr unsigned MgmtTXPrefixBytes = 64, MgmtTXBundleSupported = 1u << 9;
 
 inline bool same(const uint8_t *a,const uint8_t *b,size_t count) {
     for (size_t i = 0; i < count; ++i) if (a[i] != b[i]) return false;
@@ -176,6 +179,7 @@ struct ServiceReady {
     uint32_t bands = 0, low2G = 0, high2G = 0, low5G = 0, high5G = 0;
     RegulatoryCapabilities capabilities{};
     bool reorder = false, wideAddress = false;
+    bool managementTXHTT = false, managementTXWMI = false;
     MemoryRequest requests[MaxMemoryChunks]{};
 };
 inline bool serviceBit(Span map,unsigned bit) {
@@ -203,6 +207,8 @@ inline bool serviceReady(Span packet,ServiceReady &out) {
     out.low5G = read32(regulatory.data + 28); out.high5G = read32(regulatory.data + 32);
     out.channelLimit = read32(fixed.data + 76);
     out.reorder = serviceBit(map,65);
+    out.managementTXHTT = serviceBit(map,75);
+    out.managementTXWMI = serviceBit(map,76);
     const auto count = read32(fixed.data + 72);
     if (count > MaxMemoryChunks) return false;
     out.count = 0;
@@ -231,7 +237,8 @@ inline size_t init(uint8_t *data,size_t capacity,const ServiceReady &service,con
     const uint32_t config[] = {
         VdevCount, PeerCount, offload, offload, 2, PeerCount * 2, 16, 7, 7,
         100, 100, 100, 40, 1, 4, VdevCount, VdevCount, 8, 0, 0, 0, 0x400, 2,
-        0, 0, 0, 0, 2, MSDUCount, 2, 1, 32, 2, 5, 22, 6, 0, 1, 1, 0, 0, 0, 0, 0
+        0, 0, 0, 0, 2, MSDUCount, 2, 1, 32, 2, 5, 22, 6, 0, 1, 1, 0, 0, 0, 0,
+        service.managementTXWMI ? MgmtTXBundleSupported : 0
     };
     static_assert(sizeof(config) == 176);
     for (unsigned i = 0; i < sizeof(config) / sizeof(config[0]); ++i) write32(resources + 4 * i,config[i]);
@@ -246,6 +253,52 @@ inline size_t init(uint8_t *data,size_t capacity,const ServiceReady &service,con
     }
     return message.size();
 }
+inline size_t managementTXCommand(uint8_t *data,size_t capacity,uint32_t id,uint64_t address,Span frame) {
+    if (!frame.data || !frame.size || frame.size > UINT32_MAX) return 0;
+    const auto prefix = frame.size < MgmtTXPrefixBytes ? frame.size : MgmtTXPrefixBytes;
+    const auto padded = (prefix + 3) & ~size_t(3);
+    TLVWriter writer(data,capacity);
+    auto *fixed = writer.append(MgmtTXSendTag,28);
+    auto *bytes = writer.append(ArrayBytes,padded);
+    if (!fixed || !bytes) return 0;
+    // Vdev 0 transmits on its current channel.
+    write32(fixed + 4,id);
+    write64(fixed + 12,address);
+    write32(fixed + 20,uint32_t(frame.size));
+    write32(fixed + 24,uint32_t(padded));
+    copy(bytes,frame.data,prefix);
+    return writer.size();
+}
+
+struct MgmtTXReports {
+    unsigned count = 0;
+    Span descriptors{}, statuses{};
+};
+inline bool managementTXReports(Span packet,bool bundle,MgmtTXReports &out) {
+    TLVReader reader(packet);
+    Span fixed{}, descriptors{}, statuses{}, item;
+    unsigned tag;
+    while (reader.next(tag,item)) {
+        if (tag == (bundle ? MgmtTXBundleCompletionTag : MgmtTXCompletionTag)) {
+            if (fixed.data) return false;
+            fixed = item;
+        } else if (bundle && tag == ArrayWords) {
+            if (!descriptors.data) descriptors = item;
+            else if (!statuses.data) statuses = item;
+        }
+    }
+    if (!reader.good() || fixed.size < (bundle ? 4u : 16u)) return false;
+    if (!bundle) {
+        out = {1,{fixed.data,4},{fixed.data + 4,4}};
+        return true;
+    }
+    const auto count = read32(fixed.data);
+    if (!descriptors.data || !statuses.data || descriptors.size % 4 || statuses.size % 4 ||
+        count > descriptors.size / 4 || count > statuses.size / 4) return false;
+    out = {count,descriptors,statuses};
+    return true;
+}
+
 inline size_t createStation(uint8_t *data,size_t capacity,const uint8_t *mac) {
     TLVWriter writer(data,capacity);
     auto *p = writer.append(VdevCreateTag,20);

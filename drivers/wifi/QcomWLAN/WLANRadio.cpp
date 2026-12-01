@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause
 #include "WLANRadio.h"
 #include "WLANAssociation.h"
+#include <sys/systm.h>
 
 namespace WLAN {
 using namespace RadioWire;
@@ -557,7 +558,7 @@ Result Radio::disassociate(uint64_t nowMS) {
     return Result::Success;
 }
 Result Radio::managementTX(bool authentication) {
-    uint8_t frame[160]{};
+    uint8_t frame[MgmtTXFrameBytes]{};
     frame[0] = authentication ? 0xb0 : 0;
     copy(frame + 4,joining.bssid,6);
     copy(frame + 10,mac,6);
@@ -582,9 +583,43 @@ Result Radio::managementTX(bool authentication) {
         }
         if (joining.wpa2) { copy(frame + length,WPA2PSK,sizeof(WPA2PSK)); length += sizeof(WPA2PSK); }
     }
-    const auto result = transmitHTT({frame,length},true,true);
+    const auto result = service.managementTXWMI ? transmitWMIMgmt({frame,length}) : transmitHTT({frame,length},true,true);
     if (result == Result::Success) ++managementSequence;
     return result;
+}
+Result Radio::transmitWMIMgmt(Span frame) {
+    if (!wmiMgmtTX) return Result::NotReady;
+    if (frame.size > MgmtTXFrameBytes) return Result::Invalid;
+    auto slot = nextMgmtTXSlot;
+    while (wmiMgmtTXOwned[slot]) {
+        slot = (slot + 1) % MgmtTXSlots;
+        if (slot == nextMgmtTXSlot) return Result::Busy;
+    }
+    const auto offset = slot * MgmtTXSlotBytes;
+    const auto bytes = managementTXCommand(command,sizeof(command),slot,wmiMgmtTX->busAddress() + offset,frame);
+    if (!bytes) return Result::Invalid;
+    auto *data = static_cast<uint8_t *>(wmiMgmtTX->bytes()) + offset;
+    copy(data,frame.data,frame.size);
+    const auto padded = (frame.size + 3) & ~size_t(3);
+    for (auto i = frame.size; i < padded; ++i) data[i] = 0;
+    // The CE doorbell publishes the payload together with its WMI command.
+    const auto result = sendWMI(WMIMgmtTXSend,bytes);
+    if (result == Result::Success) {
+        wmiMgmtTXOwned[slot] = true;
+        nextMgmtTXSlot = (slot + 1) % MgmtTXSlots;
+    }
+    return result;
+}
+void Radio::completeWMIMgmt(Span packet,bool bundle) {
+    MgmtTXReports reports;
+    if (!managementTXReports(packet,bundle,reports)) return;
+    for (unsigned i = 0; i < reports.count; ++i) {
+        const auto id = read32(reports.descriptors.data + 4 * i);
+        if (id >= MgmtTXSlots || !wmiMgmtTXOwned[id]) continue;
+        wmiMgmtTXOwned[id] = false;
+        printf("[QcomWLAN] WMI management TX completion id=%u status=%u\n",
+            id, read32(reports.statuses.data + 4 * i));
+    }
 }
 Result Radio::installKey(const RadioKey &key) {
     if (!dataReady() || (linkState() != RadioLinkState::Associated && linkState() != RadioLinkState::Authorized) || !joining.wpa2)
@@ -792,11 +827,22 @@ Result Radio::receiveWMI(uint32_t id,Span packet) {
         }
         if (boot != Boot::ServiceReady) return Result::Success;
         if (!serviceReady(packet,service)) return Result::Unsupported;
+        printf("[QcomWLAN] management TX services HTT=%u WMI=%u\n", service.managementTXHTT, service.managementTXWMI);
         diagnostics.fullRXReorder = service.reorder;
         serviceReadyValid = true;
         const auto result = allocateHostMemory();
         if (result != Result::Success) return result;
+        if (service.managementTXWMI) {
+            auto allocated = dma.allocatePacketBuffer(wmiMgmtTX,MgmtTXSlots * MgmtTXSlotBytes);
+            if (allocated != Result::Success) return allocated;
+            allocated = wmiMgmtTX->publish(generation);
+            if (allocated != Result::Success) return allocated;
+        }
         boot = Boot::InitWMI;
+        return Result::Success;
+    }
+    if (id == WMIMgmtTXCompletion || id == WMIMgmtTXBundleCompletion) {
+        completeWMIMgmt(packet,id == WMIMgmtTXBundleCompletion);
         return Result::Success;
     }
     unsigned fixedTag;
@@ -1095,7 +1141,7 @@ Result Radio::stop(uint64_t epoch) {
             return Result::Fault;
         registers.bindReadIndices(nullptr);
     }
-    Buffer **resources[] = {&readIndices,&httBank,&httRXRing,&httTX};
+    Buffer **resources[] = {&readIndices,&httBank,&httRXRing,&httTX,&wmiMgmtTX};
     for (auto **buffer : resources) {
         const auto result = release(*buffer);
         if (result != Result::Success) return result;
@@ -1122,6 +1168,8 @@ Result Radio::stop(uint64_t epoch) {
     httRXProducer = httRXConsumer = httVersion = 0;
     for (auto &owned : httRXOwned) owned = false;
     for (auto &owned : httTXOwned) owned = false;
+    for (auto &owned : wmiMgmtTXOwned) owned = false;
+    nextMgmtTXSlot = 0;
     return Result::Success;
 }
 Result Radio::destroy() {

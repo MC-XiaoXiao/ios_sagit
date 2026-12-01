@@ -67,6 +67,11 @@ private:
     uint8_t httVersion = 0;
     static constexpr unsigned HTTTXSlots = 32;
     bool httTXOwned[HTTTXSlots]{};
+    static constexpr unsigned MgmtTXSlots = 50, MgmtTXFrameBytes = 160;
+    static constexpr unsigned MgmtTXSlotBytes = (MgmtTXFrameBytes + 63) & ~63u;
+    Buffer *wmiMgmtTX = nullptr;
+    bool wmiMgmtTXOwned[MgmtTXSlots]{};
+    unsigned nextMgmtTXSlot = 0;
     void *rxContext = nullptr;
     void (*rxHandler)(void *,const void *,size_t) = nullptr;
     uint8_t ethernetRX[HTTRXBufferBytes]{};
@@ -113,6 +118,8 @@ private:
     Result refillHTT(unsigned);
     void deliverHTT(Span,bool,unsigned);
     Result transmitHTT(Span,bool,bool);
+    Result transmitWMIMgmt(Span);
+    void completeWMIMgmt(Span,bool);
     Result advanceJoin(uint64_t);
     Result receiveJoin(uint32_t,Span,Span);
     Result managementTX(bool);
