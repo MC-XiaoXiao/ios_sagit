@@ -404,13 +404,22 @@ int WLANApple80211::ioctl(unsigned long command, void *data) {
     case SIOCGIFMEDIA: {
         if (!data) return EINVAL;
         auto &media = *static_cast<ifmediareq *>(data);
+        const int capacity = media.ifm_count;
+        if (capacity < 0) return EINVAL;
         IOLockLock(lock);
         const bool active = linkState == WLAN::LinkState::Associated;
         IOLockUnlock(lock);
-        media.ifm_current = media.ifm_active = IFM_IEEE80211 | IFM_AUTO;
+        constexpr int mode = IFM_IEEE80211 | IFM_AUTO;
+        media.ifm_current = media.ifm_active = mode;
+        media.ifm_mask = 0;
         media.ifm_status = IFM_AVALID | (active ? IFM_ACTIVE : 0);
-        media.ifm_count = 0;
-        return 0;
+        if (!media.ifm_ulist) {
+            media.ifm_count = 1;
+            return 0;
+        }
+        if (!capacity) return 0;
+        media.ifm_count = 1;
+        return copyout(&mode, reinterpret_cast<user_addr_t>(media.ifm_ulist), sizeof(mode));
     }
     default:
         return EOPNOTSUPP;
