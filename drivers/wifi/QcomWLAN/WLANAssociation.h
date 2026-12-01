@@ -3,6 +3,22 @@
 #include "WLANRadioWire.h"
 
 namespace WLAN { namespace Association {
+class ManagementRetry {
+    uint64_t nextAttempt = 0;
+    unsigned attempts = 0;
+public:
+    bool ready(uint64_t nowMS) const { return attempts < 3 && nowMS >= nextAttempt; }
+    unsigned submitted() const { return attempts; }
+    void record(uint64_t nowMS,Result result) {
+        if (result == Result::Success) {
+            ++attempts;
+            nextAttempt = nowMS + 1000;
+        } else if (result == Result::Busy) {
+            nextAttempt = nowMS + 100;
+        }
+    }
+};
+
 struct LegacyRates {
     uint8_t bytes[32]{};
     uint8_t count = 0;

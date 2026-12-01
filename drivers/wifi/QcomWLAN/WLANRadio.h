@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause
 #pragma once
+#include "WLANAssociation.h"
 #include "WLANDeviceCopyEngine.h"
 #include "WLANRadioWire.h"
 #include "WLANWPA2.h"
@@ -85,6 +86,7 @@ private:
     WPA2Supplicant supplicant;
     Join join = Join::Idle;
     uint64_t joinDeadline = 0;
+    Association::ManagementRetry managementRetry;
     uint16_t assocID = 0, assocCapability = 0, assocBeaconInterval = 0, managementSequence = 0;
     uint16_t peerID = UINT16_MAX;
     uint32_t joinToken = 0, echoToken = 0;

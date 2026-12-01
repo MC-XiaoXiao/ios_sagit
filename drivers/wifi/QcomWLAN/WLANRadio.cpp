@@ -539,6 +539,7 @@ Result Radio::associate(const RadioAssociationRequest &request,uint64_t nowMS) {
     assocBeaconInterval = bss->beaconInterval;
     assocCapability = uint16_t(1 | (bss->capability & (16u | 32u | 1024u)));
     joinDeadline = nowMS + JoinTimeoutMS;
+    managementRetry = {};
     if (!++joinToken) ++joinToken;
     join = Join::Start;
     joinFailed = false;
@@ -696,10 +697,18 @@ Result Radio::advanceJoin(uint64_t nowMS) {
         id = WMIPeerCreate; next = Join::WaitPeer;
         break;
     case Join::Authenticate:
-    case Join::Associate: {
-        const bool auth = join == Join::Authenticate;
+    case Join::WaitAuthentication:
+    case Join::Associate:
+    case Join::WaitAssociation: {
+        if (!managementRetry.ready(nowMS)) return Result::Success;
+        const bool auth = join == Join::Authenticate || join == Join::WaitAuthentication;
+        // While retrying, a response to any earlier submission in this phase is still valid.
         const auto result = managementTX(auth);
-        if (result == Result::Success) join = auth ? Join::WaitAuthentication : Join::WaitAssociation;
+        managementRetry.record(nowMS,result);
+        if (result == Result::Success) {
+            join = auth ? Join::WaitAuthentication : Join::WaitAssociation;
+            printf("[QcomWLAN] management TX submitted join=%u attempt=%u\n", unsigned(join), managementRetry.submitted());
+        }
         return result == Result::Busy ? Result::Success : result;
     }
     case Join::ConfigurePeer: {
@@ -806,11 +815,13 @@ Result Radio::receiveJoin(uint32_t id,Span fixed,Span frameBytes) {
             channelFrequency(read32(fixed.data)) != joining.frequency || !same(frame + 4,mac,6) ||
             !same(frame + 10,joining.bssid,6) || !same(frame + 16,joining.bssid,6)) return Result::Success;
         const auto subtype = read16(frame) & 0xff;
-        if (subtype == 0xb0 && join == Join::WaitAuthentication && bytes >= 30 &&
+        if (join == Join::WaitAuthentication || join == Join::WaitAssociation)
+            printf("[QcomWLAN] management RX subtype=0x%x join=%u\n", unsigned(subtype), unsigned(join));
+        if (subtype == 0xb0 && join == Join::WaitAuthentication && lastPoll < joinDeadline && bytes >= 30 &&
             read16(frame + 24) == 0 && read16(frame + 26) == 2) {
             if (read16(frame + 28)) { joinFailed = true; join = Join::Down; }
-            else join = Join::Associate;
-        } else if (subtype == 0x10 && join == Join::WaitAssociation && bytes >= 30) {
+            else { managementRetry = {}; join = Join::Associate; }
+        } else if (subtype == 0x10 && join == Join::WaitAssociation && lastPoll < joinDeadline && bytes >= 30) {
             assocID = read16(frame + 28) & 0x3fff;
             if (read16(frame + 26) || !assocID || assocID > 2007) { joinFailed = true; join = Join::Down; }
             else join = Join::ConfigurePeer;
