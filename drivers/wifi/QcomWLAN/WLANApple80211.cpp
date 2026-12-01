@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause
 #include "WLANApple80211.h"
+#include "WLANApple80211ABI.h"
 #include "WLANAssociation.h"
 #include "QcomWLAN.h"
 #include <libkern/libkern.h>
@@ -605,15 +606,16 @@ int WLANApple80211::wirelessIoctl(unsigned long command, void *data) {
         request.type == GetBSSID || request.type == GetChannel || request.type == AssociateResult ||
         request.type == CurrentNetwork)) {
         WLAN::LinkStatus link{};
-        if (const auto status = controller->radioRequest(WLAN::GetLinkStatus, nullptr, &link)) return bsdError(status);
-        const bool joined = link.state == WLAN::LinkState::Associated;
+        const int error = bsdError(controller->radioRequest(WLAN::GetLinkStatus, nullptr, &link));
         if (request.type == AssociateResult) {
-            // 22H374 polls value until nonzero: 1 is success, 2 is failure.
-            request.value = joined ? 1 : link.state == WLAN::LinkState::Failed ? 2 : 0;
+            if (const int resultError = WLAN::Apple80211ABI::associateResult(error, link.state, request.value))
+                return resultError;
             if (!request.data && !request.length) return 0;
-            const uint32_t result[] = {1, joined ? 1u : link.state == WLAN::LinkState::Failed ? 2u : 0u};
+            const uint32_t result[] = {1, uint32_t(request.value)};
             return reply(request, result, sizeof(result));
         }
+        if (error) return error;
+        const bool joined = link.state == WLAN::LinkState::Associated;
         if (request.type == GetState) {
             IOLockLock(lock);
             const bool scanning = scanState == WLAN::ScanState::Starting || scanState == WLAN::ScanState::Running;
