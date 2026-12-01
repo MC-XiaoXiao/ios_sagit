@@ -426,16 +426,26 @@ void Radio::deliverHTT(Span bytes,bool offload,unsigned length) {
     }
     if (native && length >= 32) {
         const auto fc = read16(native);
-        unsigned header = (fc & 0x80) ? ((fc & 0x8000) ? 30 : 26) : 24;
-        constexpr uint8_t snap[] = {0xaa, 0xaa, 3, 0, 0, 0};
-        if ((fc & 0x000c) != 8 || (fc & 0x0300) != 0x0200 ||
-            !same(native + 10,joining.bssid,6) || length < header + 8) return;
-        if (!same(native + header,snap,6)) {
-            header = (header + 3) & ~3u;
-            if (length < header + 8 || !same(native + header,snap,6)) return;
+        const auto &snap = RFC1042SNAP;
+        NWIFIFrame decoded{};
+        if (offload) {
+            unsigned header = (fc & 0x80) ? ((fc & 0x8000) ? 30 : 26) : 24;
+            if ((fc & 0x000c) != 8 || (fc & 0x0300) != 0x0200 ||
+                !same(native + 10,joining.bssid,6) || length < header + 8) return;
+            if (!same(native + header,snap,6)) {
+                header = (header + 3) & ~3u;
+                if (length < header + 8 || !same(native + header,snap,6)) return;
+            }
+            decoded = {native + 4,native + 16,header};
+        } else {
+            // Only the first MSDU carries the original MPDU header.
+            constexpr uint32_t FirstMSDU = 1u << 14;
+            if (!(read32(bytes.data + 64) & FirstMSDU) ||
+                !regularNWIFI({native,length},{bytes.data + 296,64},joining.bssid,decoded)) return;
         }
-        copy(ethernetRX,native + 4,6);
-        copy(ethernetRX + 6,native + 16,6);
+        const unsigned header = decoded.headerBytes;
+        copy(ethernetRX,decoded.destination,6);
+        copy(ethernetRX + 6,decoded.source,6);
         copy(ethernetRX + 12,native + header + 6,length - header - 6);
         length = length - header + 6;
         ethernet = ethernetRX;
@@ -446,13 +456,14 @@ void Radio::deliverHTT(Span bytes,bool offload,unsigned length) {
     if (joining.wpa2 && encrypted && !offload) {
         // On the regular RX path only hardware decryption is offloaded.
         // Compare the original CCMP packet number before opening the port.
-        const unsigned groupIndex = bytes.data[52] >> 6;
-        const bool group = (ethernet[0] & 1) != 0;
-        if (group ? !(groupKeyMask & (1u << groupIndex)) : !pairwiseKey) return;
-        const auto fc = read16(bytes.data + 296);
+        const auto *original = bytes.data + 296;
+        const auto fc = read16(original);
+        const bool group = (original[4] & 1) != 0;
         const unsigned tid = (fc & 0x80) ? read32(bytes.data + 24) >> 28 : 16;
         const auto pn = uint64_t(read16(bytes.data + 24)) << 32 | read32(bytes.data + 20);
-        auto &previous = receivePNs[group ? groupIndex + 1 : 0][tid];
+        const auto iv = ccmpIV({original,64},pn);
+        if (group ? (!iv.valid || !(groupKeyMask & (1u << iv.keyIndex))) : !pairwiseKey) return;
+        auto &previous = receivePNs[group ? iv.keyIndex + 1 : 0][tid];
         if (pn <= previous) return;
         previous = pn;
     }

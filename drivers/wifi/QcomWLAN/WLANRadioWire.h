@@ -103,6 +103,50 @@ struct StationAddresses {
     }
 };
 struct Span { const uint8_t *data = nullptr; size_t size = 0; };
+inline unsigned dataHeaderBytes(uint16_t frameControl) {
+    unsigned header = (frameControl & 0x0300) == 0x0300 ? 30 : 24;
+    if (frameControl & 0x0080) header += (frameControl & 0x8000) ? 6 : 2;
+    return header;
+}
+
+struct CCMPIV {
+    unsigned keyIndex = 0;
+    bool extended = false, pnMatches = false, valid = false;
+};
+inline CCMPIV ccmpIV(Span original,uint64_t packetNumber) {
+    if (!original.data || original.size < 2) return {};
+    const auto fc = read16(original.data);
+    if ((fc & 0x400c) != 0x4008) return {}; // Protected data frame.
+    // WCN3990 stores the IV immediately after the original 802.11 header.
+    const unsigned header = dataHeaderBytes(fc);
+    if (original.size < header + 8) return {};
+    const auto *iv = original.data + header;
+    const auto ivPN = (uint64_t(read32(iv + 4)) << 16) | read16(iv);
+    const bool pnMatches = ivPN == packetNumber;
+    return {unsigned(iv[3] >> 6), bool(iv[3] & 0x20), pnMatches,
+        (iv[3] & 0x3f) == 0x20 && !iv[2] && packetNumber && pnMatches};
+}
+
+constexpr uint8_t RFC1042SNAP[] = {0xaa, 0xaa, 3, 0, 0, 0};
+struct NWIFIFrame {
+    const uint8_t *destination, *source;
+    unsigned headerBytes;
+};
+inline bool regularNWIFI(Span frame,Span original,const uint8_t *bssid,NWIFIFrame &out) {
+    if (original.size < 24 || frame.size < 32 ||
+        (read16(original.data) & 0x030c) != 0x0208 || !same(original.data + 10,bssid,6)) return false;
+    const auto fc = read16(frame.data);
+    if ((fc & 0x000c) != 8) return false;
+    const bool toDS = fc & 0x0100, fromDS = fc & 0x0200;
+    const bool fourAddress = toDS && fromDS;
+    // WCN3990 supplies no L3 padding. The NWIFI header is rounded to a
+    // dword independently of the original header saved in rx_hdr_status.
+    const unsigned header = (dataHeaderBytes(fc) + 3) & ~3u;
+    if (frame.size < header + 8 || !same(frame.data + header,RFC1042SNAP,sizeof(RFC1042SNAP))) return false;
+    out = {frame.data + (toDS ? 16 : 4),
+        frame.data + (fourAddress ? 24 : fromDS ? 16 : 10), header};
+    return true;
+}
 struct HTCFrame { Span payload, trailer; uint8_t endpoint = 0; };
 inline bool frame(const uint8_t *bytes,size_t count,HTCFrame &out) {
     if (count < HTCHeader || bytes[0] >= EndpointCount) return false;
