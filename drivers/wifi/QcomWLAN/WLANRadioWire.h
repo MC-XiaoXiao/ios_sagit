@@ -318,6 +318,21 @@ inline size_t managementTXCommand(uint8_t *data,size_t capacity,uint32_t id,uint
     return writer.size();
 }
 
+inline void stationManagementHeader(uint8_t *frame,uint8_t subtype,const uint8_t *station,
+    const uint8_t *bssid,uint16_t sequence) {
+    write16(frame,subtype);
+    write16(frame + 2,0);
+    copy(frame + 4,bssid,6);
+    copy(frame + 10,station,6);
+    copy(frame + 16,bssid,6);
+    write16(frame + 22,uint16_t(sequence << 4));
+}
+inline size_t stationLeaveFrame(uint8_t *frame,const uint8_t *station,const uint8_t *bssid,uint16_t sequence) {
+    stationManagementHeader(frame,0xc0,station,bssid,sequence);
+    write16(frame + 24,3); // Deauthentication: the sending station is leaving.
+    return 26;
+}
+
 struct MgmtTXReports {
     unsigned count = 0;
     Span descriptors{}, statuses{};

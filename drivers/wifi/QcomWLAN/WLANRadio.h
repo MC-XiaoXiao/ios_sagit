@@ -80,12 +80,15 @@ private:
         Idle, Start, WaitStart, CreatePeer, WaitPeer, Authenticate, WaitAuthentication,
         Associate, WaitAssociation, ConfigurePeer, Up, VerifyUp, WaitUp, Associated,
         AuthorizePeer, VerifyAuthorize, WaitAuthorize, Authorized,
-        Down, DeletePeer, WaitPeerDelete, Stop, WaitStop, Failed
+        Down, SendLeave, WaitLeaveTX, DeletePeer, WaitPeerDelete, Stop, WaitStop, Failed
     };
+    enum class ManagementFrame { Authenticate, Associate, Leave };
     RadioAssociationRequest joining{};
     WPA2Supplicant supplicant;
     Join join = Join::Idle;
     uint64_t joinDeadline = 0;
+    uint64_t leaveTXDeadline = 0;
+    unsigned leaveTXDescriptor = UINT32_MAX;
     Association::ManagementRetry managementRetry;
     uint16_t assocID = 0, assocCapability = 0, assocBeaconInterval = 0, managementSequence = 0;
     uint16_t peerID = UINT16_MAX;
@@ -120,12 +123,14 @@ private:
     Result receiveHTT(Span);
     Result refillHTT(unsigned);
     void deliverHTT(Span,bool,unsigned);
-    Result transmitHTT(Span,bool,bool);
-    Result transmitWMIMgmt(Span);
+    Result transmitHTT(Span,bool,bool,unsigned *descriptor = nullptr);
+    Result transmitWMIMgmt(Span,unsigned *descriptor);
     void completeWMIMgmt(Span,bool);
+    bool leaveTXPending() const { return join == Join::SendLeave || join == Join::WaitLeaveTX; }
+    void completeLeaveTX(unsigned,uint32_t);
     Result advanceJoin(uint64_t);
     Result receiveJoin(uint32_t,Span,Span);
-    Result managementTX(bool);
+    Result managementTX(ManagementFrame,unsigned *descriptor = nullptr);
     Result receive(unsigned,Span);
     Result receiveControl(Span);
     Result receiveWMI(uint32_t,Span);
@@ -163,7 +168,7 @@ public:
     Result sendEthernet(const void *,size_t);
     void setReceiveHandler(void *context,void (*handler)(void *,const void *,size_t)) { rxContext = context; rxHandler = handler; }
     Result associate(const RadioAssociationRequest &,uint64_t);
-    Result disassociate(uint64_t);
+    Result disassociate(uint64_t,bool notifyAP = false);
     Result installKey(const RadioKey &);
     bool keysReady() const { return pairwiseKey && groupKey && !keyPending; }
     Result authorize();

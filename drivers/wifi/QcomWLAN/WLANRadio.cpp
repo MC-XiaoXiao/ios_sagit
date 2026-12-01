@@ -318,6 +318,7 @@ Result Radio::receiveHTT(Span packet) {
             peerUnmapped = true;
             peerID = UINT16_MAX;
             printf("[QcomWLAN] peer unmap id=%u join=%u\n", unsigned(unmappedID), unsigned(join));
+            if (leaveTXPending()) return disassociate(lastPoll);
         }
         return Result::Success;
     }
@@ -330,6 +331,8 @@ Result Radio::receiveHTT(Span packet) {
             const auto id = kind == 7 ? read16(packet.data + 4 + 2 * i) : read32(packet.data + 4);
             if (id >= HTTTXSlots || !httTXOwned[id]) return Result::Fault;
             httTXOwned[id] = false;
+            if (!service.managementTXWMI && join == Join::WaitLeaveTX)
+                completeLeaveTX(id,kind == 7 ? unsigned(packet.data[1] & 7) : read32(packet.data + 8));
         }
         return Result::Success;
     }
@@ -469,7 +472,7 @@ void Radio::deliverHTT(Span bytes,bool offload,unsigned length) {
     }
     if (!supplicant.consume(ethernet,length) && rxHandler) rxHandler(rxContext,ethernet,length);
 }
-Result Radio::transmitHTT(Span frame,bool management,bool unencrypted) {
+Result Radio::transmitHTT(Span frame,bool management,bool unencrypted,unsigned *descriptorID) {
     unsigned id = 0;
     while (id < HTTTXSlots && httTXOwned[id]) ++id;
     if (id == HTTTXSlots) return Result::Busy;
@@ -495,7 +498,10 @@ Result Radio::transmitHTT(Span frame,bool management,bool unencrypted) {
     const auto prefix = frame.size < 50 ? frame.size : 50;
     copy(message + 20,frame.data,prefix);
     const auto sent = send(HTTTX,htt,0,{message,20 + ((prefix + 3) & ~size_t(3))});
-    if (sent == Result::Success) httTXOwned[id] = true;
+    if (sent == Result::Success) {
+        httTXOwned[id] = true;
+        if (descriptorID) *descriptorID = id;
+    }
     return sent;
 }
 Result Radio::sendEthernet(const void *data,size_t bytes) {
@@ -513,6 +519,7 @@ constexpr uint8_t WPA2PSK[] = {
     48, 20, 1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 2, 0, 0
 };
 constexpr uint64_t JoinTimeoutMS = 7500;
+constexpr uint64_t LeaveTXTimeoutMS = 250;
 }
 RadioLinkState Radio::linkState() const {
     if (!ready() || join == Join::Idle) return RadioLinkState::Down;
@@ -568,27 +575,36 @@ Result Radio::associate(const RadioAssociationRequest &request,uint64_t nowMS) {
     joinFailed = false;
     return Result::Success;
 }
-Result Radio::disassociate(uint64_t nowMS) {
+Result Radio::disassociate(uint64_t nowMS,bool notifyAP) {
     if (!ready()) return Result::NotReady;
     if (join == Join::Idle || join == Join::Failed) return Result::Success;
+    if (!notifyAP && leaveTXPending()) {
+        leaveTXDescriptor = UINT32_MAX;
+        join = Join::Down;
+        return Result::Success;
+    }
     if (join >= Join::Down) return Result::Busy;
     if (join == Join::WaitStart) return Result::Busy;
-    join = Join::Down;
+    const bool sendLeave = notifyAP && join == Join::Authorized && vdevUp && peerCreated && peerID != UINT16_MAX;
+    join = sendLeave ? Join::SendLeave : Join::Down;
+    if (sendLeave) {
+        leaveTXDeadline = nowMS + LeaveTXTimeoutMS;
+        managementRetry = {};
+    }
     joinFailed = false;
     joinDeadline = nowMS + JoinTimeoutMS;
     keyPending = authorizePending = pairwiseKey = groupKey = false;
     supplicant.reset();
     return Result::Success;
 }
-Result Radio::managementTX(bool authentication) {
+Result Radio::managementTX(ManagementFrame type,unsigned *descriptorID) {
     uint8_t frame[MgmtTXFrameBytes]{};
-    frame[0] = authentication ? 0xb0 : 0;
-    copy(frame + 4,joining.bssid,6);
-    copy(frame + 10,mac,6);
-    copy(frame + 16,joining.bssid,6);
-    write16(frame + 22,uint16_t(managementSequence << 4));
-    unsigned length = 24;
-    if (authentication) {
+    if (type != ManagementFrame::Leave)
+        stationManagementHeader(frame,type == ManagementFrame::Authenticate ? 0xb0 : 0,mac,joining.bssid,managementSequence);
+    size_t length;
+    if (type == ManagementFrame::Leave) {
+        length = stationLeaveFrame(frame,mac,joining.bssid,managementSequence);
+    } else if (type == ManagementFrame::Authenticate) {
         write16(frame + 26,1); // Open-system authentication transaction 1.
         length = 30;
     } else {
@@ -606,11 +622,12 @@ Result Radio::managementTX(bool authentication) {
         }
         if (joining.wpa2) { copy(frame + length,WPA2PSK,sizeof(WPA2PSK)); length += sizeof(WPA2PSK); }
     }
-    const auto result = service.managementTXWMI ? transmitWMIMgmt({frame,length}) : transmitHTT({frame,length},true,true);
+    const auto result = service.managementTXWMI ? transmitWMIMgmt({frame,length},descriptorID) :
+        transmitHTT({frame,length},true,true,descriptorID);
     if (result == Result::Success) ++managementSequence;
     return result;
 }
-Result Radio::transmitWMIMgmt(Span frame) {
+Result Radio::transmitWMIMgmt(Span frame,unsigned *descriptorID) {
     if (!wmiMgmtTX) return Result::NotReady;
     if (frame.size > MgmtTXFrameBytes) return Result::Invalid;
     auto slot = nextMgmtTXSlot;
@@ -630,6 +647,7 @@ Result Radio::transmitWMIMgmt(Span frame) {
     if (result == Result::Success) {
         wmiMgmtTXOwned[slot] = true;
         nextMgmtTXSlot = (slot + 1) % MgmtTXSlots;
+        if (descriptorID) *descriptorID = slot;
     }
     return result;
 }
@@ -642,7 +660,15 @@ void Radio::completeWMIMgmt(Span packet,bool bundle) {
         wmiMgmtTXOwned[id] = false;
         printf("[QcomWLAN] WMI management TX completion id=%u status=%u\n",
             id, read32(reports.statuses.data + 4 * i));
+        if (service.managementTXWMI && join == Join::WaitLeaveTX)
+            completeLeaveTX(id,read32(reports.statuses.data + 4 * i));
     }
+}
+void Radio::completeLeaveTX(unsigned id,uint32_t status) {
+    if (join != Join::WaitLeaveTX || id != leaveTXDescriptor) return;
+    printf("[QcomWLAN] station leave TX completion id=%u status=%u\n", id, status);
+    leaveTXDescriptor = UINT32_MAX;
+    join = Join::Down;
 }
 Result Radio::installKey(const RadioKey &key) {
     if (!dataReady() || (linkState() != RadioLinkState::Associated && linkState() != RadioLinkState::Authorized) || !joining.wpa2)
@@ -687,6 +713,11 @@ Result Radio::advanceJoin(uint64_t nowMS) {
         if (authorizePending && (!joining.wpa2 || keysReady())) join = Join::AuthorizePeer;
         else if (nowMS < joinDeadline) return Result::Success;
     }
+    if (leaveTXPending() && nowMS >= leaveTXDeadline) {
+        printf("[QcomWLAN] station leave TX timed out\n");
+        leaveTXDescriptor = UINT32_MAX;
+        join = Join::Down;
+    }
     if (nowMS >= joinDeadline) {
         if (join == Join::WaitStart || join >= Join::Down) return Result::Timeout;
         joinFailed = true;
@@ -725,7 +756,7 @@ Result Radio::advanceJoin(uint64_t nowMS) {
         if (!managementRetry.ready(nowMS)) return Result::Success;
         const bool auth = join == Join::Authenticate || join == Join::WaitAuthentication;
         // While retrying, a response to any earlier submission in this phase is still valid.
-        const auto result = managementTX(auth);
+        const auto result = managementTX(auth ? ManagementFrame::Authenticate : ManagementFrame::Associate);
         managementRetry.record(nowMS,result);
         if (result == Result::Success) {
             join = auth ? Join::WaitAuthentication : Join::WaitAssociation;
@@ -772,6 +803,19 @@ Result Radio::advanceJoin(uint64_t nowMS) {
         writer.append(VdevDownTag,4);
         id = WMIVdevDown; next = Join::DeletePeer;
         break;
+    case Join::SendLeave: {
+        if (!managementRetry.ready(nowMS)) return Result::Success;
+        const auto result = managementTX(ManagementFrame::Leave,&leaveTXDescriptor);
+        managementRetry.record(nowMS,result);
+        if (result == Result::Success) {
+            join = Join::WaitLeaveTX;
+            printf("[QcomWLAN] station leave TX submitted id=%u\n", leaveTXDescriptor);
+        } else if (result != Result::Busy) {
+            printf("[QcomWLAN] station leave TX failed result=%u\n", unsigned(result));
+            join = Join::Down;
+        }
+        return Result::Success;
+    }
     case Join::DeletePeer:
         if (!peerCreated) { join = Join::Stop; return Result::Success; }
         fixed = writer.append(PeerDeleteTag,12); copy(fixed + 4,joining.bssid,6);
@@ -843,8 +887,8 @@ Result Radio::receiveJoin(uint32_t id,Span fixed,Span frameBytes) {
             authorizePending = false;
         }
     } else if (id == WMIPeerKickout && fixed.size >= 8 && same(fixed.data,joining.bssid,6)) {
-        if (join >= Join::Associated && join <= Join::Authorized) return disassociate(lastPoll);
-    } else if (id == WMIMgmtRx && join != Join::Idle && join < Join::Down && fixed.size >= 40) {
+        if ((join >= Join::Associated && join <= Join::Authorized) || leaveTXPending()) return disassociate(lastPoll);
+    } else if (id == WMIMgmtRx && join != Join::Idle && (join < Join::Down || leaveTXPending()) && fixed.size >= 40) {
         const auto bytes = read32(fixed.data + 16);
         const auto *frame = frameBytes.data;
         if (bytes < 26 || bytes > frameBytes.size || (read32(fixed.data + 20) & 0x39) ||
@@ -861,7 +905,7 @@ Result Radio::receiveJoin(uint32_t id,Span fixed,Span frameBytes) {
             assocID = read16(frame + 28) & 0x3fff;
             if (read16(frame + 26) || !assocID || assocID > 2007) { joinFailed = true; join = Join::Down; }
             else join = Join::ConfigurePeer;
-        } else if ((subtype == 0xa0 || subtype == 0xc0) && (!joining.wpa2 || join < Join::Authorized)) {
+        } else if ((subtype == 0xa0 || subtype == 0xc0) && (!joining.wpa2 || join < Join::Authorized || leaveTXPending())) {
             return disassociate(lastPoll);
         }
     }
@@ -1211,6 +1255,8 @@ Result Radio::stop(uint64_t epoch) {
     scanning = RadioScanState::Idle;
     scanAbort = false;
     join = Join::Idle;
+    leaveTXDeadline = 0;
+    leaveTXDescriptor = UINT32_MAX;
     supplicant.reset();
     keyPending = authorizePending = pairwiseKey = groupKey = false;
     vdevStarted = peerCreated = vdevUp = joinFailed = false;

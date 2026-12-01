@@ -510,7 +510,7 @@ Result WLANPlatformBackend::request(uint32_t selector,const void *input,void *ou
         target.frequency = record->frequency;
         return join(target);
     }
-    case LeaveNetwork: return radio->disassociate(nowMS());
+    case LeaveNetwork: return radio->disassociate(nowMS(),true);
     case NativeInstallKey:
         return input ? radio->installKey(*static_cast<const RadioKey *>(input)) : Result::Invalid;
     case NativeAuthorize: return radio->authorize();
