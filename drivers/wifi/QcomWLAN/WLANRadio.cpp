@@ -692,7 +692,7 @@ Result Radio::advanceJoin(uint64_t nowMS) {
     }
     case Join::CreatePeer:
         fixed = writer.append(PeerCreateTag,16);
-        copy(fixed + 4,joining.bssid,6); write32(fixed + 12,1);
+        copy(fixed + 4,joining.bssid,6); // Normal station peer (WMI_PEER_TYPE_DEFAULT = 0).
         id = WMIPeerCreate; next = Join::WaitPeer;
         break;
     case Join::Authenticate:
@@ -708,7 +708,8 @@ Result Radio::advanceJoin(uint64_t nowMS) {
         writer.append(ArrayBytes,0); writer.append(VHTRatesTag,16);
         copy(fixed,joining.bssid,6);
         write32(fixed + 12,1); write32(fixed + 16,assocID);
-        write32(fixed + 20,joining.wpa2 ? 4 : 1);
+        // The AP has accepted 802.11 authentication; WPA2 still needs its four-way handshake.
+        write32(fixed + 20,1u | (joining.wpa2 ? 4u : 0u));
         write32(fixed + 24,assocCapability); write32(fixed + 28,10);
         write32(fixed + 36,3839); write32(fixed + 48,1);
         write32(fixed + 56,joining.frequency < 2500 ? 1 : 0);
