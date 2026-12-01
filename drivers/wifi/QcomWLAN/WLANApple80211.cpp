@@ -11,6 +11,7 @@
 #include <net/if_var.h>
 #include <sys/kauth.h>
 extern "C" {
+#include <net/bpf.h>
 #include <sys/kern_event.h>
 int memset_s(void *, size_t, int, size_t);
 extern kmod_info_t KMOD_INFO_NAME;
@@ -309,6 +310,7 @@ void WLANApple80211::receive(const void *bytes, size_t length) {
         if (!mbuf_copyback(packet, 0, length, bytes, MBUF_DONTWAIT)) {
             mbuf_pkthdr_setheader(packet, mbuf_data(packet));
             mbuf_pkthdr_setrcvif(packet, current);
+            bpf_tap_in(current, DLT_EN10MB, packet, nullptr, 0);
             mbuf_adj(packet, ETHER_HDR_LEN);
             ifnet_stat_increment_param stats{};
             stats.bytes_in = uint32_t(length);
