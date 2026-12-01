@@ -63,6 +63,7 @@ constexpr unsigned VdevStartResponseTag = 0x28, VdevStoppedTag = 0x29, KeyInstal
 constexpr unsigned PeerKickoutTag = 0x2b, EchoResponseTag = 0x36;
 constexpr uint32_t ABI[] = {0x01000000, 53, 0x5f414351, 0x00004c4d, 0, 0};
 constexpr uint32_t ScanRequestor = 0xa001;
+constexpr uint32_t VdevRequestor = 0;
 constexpr unsigned ScanStarted = 1, ScanComplete = 2, ScanDequeued = 16, ScanPreempted = 32, ScanStartFailed = 64;
 constexpr unsigned ScanTerminalEvents = ScanComplete | ScanDequeued | ScanStartFailed;
 constexpr uint8_t BeaconSubtype = 0x80, ProbeResponseSubtype = 0x50;

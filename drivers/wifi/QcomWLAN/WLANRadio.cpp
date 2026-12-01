@@ -646,7 +646,7 @@ Result Radio::advanceJoin(uint64_t nowMS) {
         fixed = writer.append(VdevStartTag,72);
         auto *channel = writer.append(ChannelTag,24);
         writer.append(ArrayStructs,0);
-        write32(fixed + 4,joinToken);
+        write32(fixed + 4,VdevRequestor);
         write32(fixed + 8,assocBeaconInterval ? assocBeaconInterval : 100);
         write32(fixed + 12,1);
         write32(channel,joining.frequency); write32(channel + 4,joining.frequency);
@@ -730,7 +730,7 @@ Result Radio::advanceJoin(uint64_t nowMS) {
 }
 Result Radio::receiveJoin(uint32_t id,Span fixed,Span frameBytes) {
     if (id == WMIVdevStartResponse && join == Join::WaitStart) {
-        if (fixed.size < 16 || read32(fixed.data) || read32(fixed.data + 4) != joinToken) return Result::Fault;
+        if (fixed.size < 16 || read32(fixed.data) || read32(fixed.data + 4) != VdevRequestor) return Result::Fault;
         if (read32(fixed.data + 12)) { supplicant.reset(); join = Join::Failed; return Result::Success; }
         vdevStarted = true;
         join = Join::CreatePeer;
