@@ -9,6 +9,7 @@
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/sysctl.h>
+#include <termios.h>
 #include <unistd.h>
 #include <uuid/uuid.h>
 
@@ -185,6 +186,8 @@ constexpr unsigned long GetInterfaceType = _IOWR('i', 159, InterfaceType);
 static_assert(GetInterfaceType == 0xc020699f);
 constexpr uint32_t EthernetType = 6, WiFiSubfamily = 3;
 constexpr unsigned DriverVersion = 43, SupportedChannels = 27, NativeScan = 10, NativeScanResult = 11;
+constexpr unsigned NativeAssociate = 20, NativeAssociateResult = 21;
+constexpr size_t NativeAssociateBytes = 0x384;
 constexpr size_t ScanRequestBytes = 0x1598, ScanRequestUUIDOffset = 0x154c;
 constexpr size_t ScanResultBytes = 0x8d8, ScanResultUUIDOffset = 0x88c, ScanUUIDBytes = 64;
 
@@ -213,7 +216,7 @@ bool nativeInterfaceName(char (&name)[IFNAMSIZ]) {
 }
 
 int apple80211(int socket, const char (&name)[IFNAMSIZ], unsigned long command, unsigned selector,
-               void *data, uint32_t &length) {
+               void *data, uint32_t &length, int32_t *value = nullptr) {
     AppleRequest request{};
     memcpy(request.name, name, IFNAMSIZ);
     request.selector = selector;
@@ -221,11 +224,14 @@ int apple80211(int socket, const char (&name)[IFNAMSIZ], unsigned long command, 
     request.data = reinterpret_cast<uintptr_t>(data);
     if (ioctl(socket, command, &request) < 0) return errno;
     length = request.length;
+    if (value) *value = request.value;
     return 0;
 }
 
-int readNativeScan(int socket, const char (&name)[IFNAMSIZ], const char (&uuid)[ScanUUIDBytes]) {
+int readNativeScan(int socket, const char (&name)[IFNAMSIZ], const char (&uuid)[ScanUUIDBytes],
+                   const char *ssid = nullptr, WLAN::ScanResult *selected = nullptr) {
     unsigned count = 0, polls = 0;
+    bool found = false;
     constexpr uint8_t zeroBSSID[6]{};
     for (;;) {
         uint8_t result[ScanResultBytes]{};
@@ -234,7 +240,7 @@ int readNativeScan(int socket, const char (&name)[IFNAMSIZ], const char (&uuid)[
         const int status = apple80211(socket, name, AppleGet, NativeScanResult, result, length);
         if (status == EIO) {
             printf("native passive scan returned %u BSS\n", count);
-            return 0;
+            return selected && !found ? ENOENT : 0;
         }
         if (status == ENOENT && !count) {
             if (++polls == MaxScanPolls) return ETIMEDOUT;
@@ -249,6 +255,20 @@ int readNativeScan(int socket, const char (&name)[IFNAMSIZ], const char (&uuid)[
             result[0x60] > WLAN::SSIDLimit || WLAN::read16(result + 0x8a) > WLAN::ScanIELimit)
             return EPROTO;
         ++count;
+        if (selected && ssid && strlen(ssid) == result[0x60] &&
+            !memcmp(ssid, result + 0x61, result[0x60]) &&
+            (!found || int16_t(WLAN::read16(result + 0x16)) > selected->rssi)) {
+            *selected = {};
+            selected->ssidLength = result[0x60];
+            memcpy(selected->ssid, result + 0x61, selected->ssidLength);
+            memcpy(selected->bssid, result + 0x1c, sizeof(selected->bssid));
+            const auto channel = WLAN::read32(result + 8);
+            selected->frequency = channel == 14 ? 2484 : channel < 14 ? uint16_t(2407 + channel * 5) :
+                uint16_t(5000 + channel * 5);
+            selected->rssi = int16_t(WLAN::read16(result + 0x16));
+            selected->capability = WLAN::read16(result + 0x1a);
+            found = true;
+        }
         writeBSSID(result + 0x1c);
         printf(" channel=%u %d dBm %s ", WLAN::read32(result + 8), int(int16_t(WLAN::read16(result + 0x16))),
                (WLAN::read16(result + 0x1a) & PrivacyCapability) ? "protected" : "open");
@@ -257,7 +277,8 @@ int readNativeScan(int socket, const char (&name)[IFNAMSIZ], const char (&uuid)[
     }
 }
 
-int requestNativeScan(int socket, const char (&name)[IFNAMSIZ]) {
+int requestNativeScan(int socket, const char (&name)[IFNAMSIZ], const char *ssid = nullptr,
+                      WLAN::ScanResult *selected = nullptr) {
     InterfaceType interface{};
     memcpy(interface.name, name, IFNAMSIZ);
     if (ioctl(socket, GetInterfaceType, &interface) < 0) return errno;
@@ -286,7 +307,7 @@ int requestNativeScan(int socket, const char (&name)[IFNAMSIZ]) {
     printf("native interface=%s driver=%.*s channels=%u\n", name, int(versionLength), version, channelCount);
     // WLANEthernetInterface implements SET 10 as a passive scan on its allowed channels.
     if (const auto status = apple80211(socket, name, AppleSet, NativeScan, request, length)) return status;
-    return readNativeScan(socket, name, uuid);
+    return readNativeScan(socket, name, uuid, ssid, selected);
 }
 
 int nativeScan() {
@@ -401,6 +422,119 @@ void writeLink(const WLAN::LinkStatus &status) {
     putchar('\n');
 }
 
+void clearSecret(void *data, size_t bytes) {
+    auto *destination = static_cast<volatile uint8_t *>(data);
+    while (bytes--) *destination++ = 0;
+}
+
+int readPMK(uint8_t (&pmk)[32]) {
+    struct termios original{};
+    const bool terminal = isatty(STDIN_FILENO);
+    if (terminal) {
+        if (tcgetattr(STDIN_FILENO, &original) < 0) return errno;
+        auto input = original;
+        input.c_lflag &= ~(ECHO | ICANON);
+        input.c_cc[VMIN] = 1;
+        input.c_cc[VTIME] = 0;
+        if (tcsetattr(STDIN_FILENO, TCSANOW, &input) < 0) return errno;
+    }
+    // The host waits for this marker before writing exactly 64 hex bytes.
+    puts("NATIVE_JOIN_PMK_READY");
+    fflush(stdout);
+    char text[64]{};
+    size_t count = 0;
+    int status = 0;
+    while (count < sizeof(text)) {
+        const auto bytes = read(STDIN_FILENO, text + count, sizeof(text) - count);
+        if (bytes < 0) {
+            if (errno == EINTR) continue;
+            status = errno;
+            break;
+        }
+        if (!bytes) { status = EINVAL; break; }
+        count += size_t(bytes);
+    }
+    if (terminal && tcsetattr(STDIN_FILENO, TCSANOW, &original) < 0 && !status) status = errno;
+    for (unsigned i = 0; !status && i < sizeof(pmk); ++i) {
+        const int high = nibble(text[2 * i]), low = nibble(text[2 * i + 1]);
+        if (high < 0 || low < 0) status = EINVAL;
+        else pmk[i] = uint8_t(high * 16 + low);
+    }
+    clearSecret(text, sizeof(text));
+    if (status) clearSecret(pmk, sizeof(pmk));
+    return status;
+}
+
+int nativeJoin(mach_port_t connection, const char *ssid) {
+    setbuf(stdout, nullptr);
+    struct Secrets {
+        uint8_t pmk[32]{}, request[NativeAssociateBytes]{};
+        ~Secrets() { clearSecret(pmk, sizeof(pmk)); clearSecret(request, sizeof(request)); }
+    } secret;
+    if (const auto status = readPMK(secret.pmk)) {
+        fprintf(stderr, "native-join stdin requires exactly 64 hex PMK bytes; errno=%d\n", status);
+        return status;
+    }
+    char name[IFNAMSIZ]{};
+    if (!nativeInterfaceName(name)) return ENODEV;
+    const int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (fd < 0) return errno;
+    struct Socket { int fd; ~Socket() { close(fd); } } socket{fd};
+    WLAN::ScanResult selected{};
+    const int scanStatus = requestNativeScan(fd, name, ssid, &selected);
+    printf("native-join scan errno=%d\n", scanStatus);
+    if (scanStatus) return scanStatus;
+    if (!(selected.capability & PrivacyCapability)) return EOPNOTSUPP;
+    fputs("native-join selected ", stdout);
+    writeBSSID(selected.bssid);
+    printf(" frequency=%u ", unsigned(selected.frequency));
+    writeSSID(selected.ssid, selected.ssidLength);
+    putchar('\n');
+    // Mirror the audited 22H374 SET 20 inline-PMK (cipher 6) representation.
+    WLAN::write32(secret.request, 1);
+    WLAN::write16(secret.request + 4, 2);
+    WLAN::write32(secret.request + 12, 8);
+    WLAN::write32(secret.request + 16, selected.ssidLength);
+    memcpy(secret.request + 20, selected.ssid, selected.ssidLength);
+    memcpy(secret.request + 52, selected.bssid, sizeof(selected.bssid));
+    WLAN::write32(secret.request + 0x40, sizeof(secret.pmk));
+    WLAN::write32(secret.request + 0x44, 6);
+    memcpy(secret.request + 0x4c, secret.pmk, sizeof(secret.pmk));
+    uint32_t length = sizeof(secret.request);
+    const int setStatus = apple80211(fd, name, AppleSet, NativeAssociate, secret.request, length);
+    clearSecret(secret.pmk, sizeof(secret.pmk));
+    clearSecret(secret.request, sizeof(secret.request));
+    printf("native-join SET20 errno=%d\n", setStatus);
+    if (setStatus) return setStatus;
+    int32_t previousAssociation = -1;
+    uint32_t previousLink = UINT32_MAX;
+    for (unsigned i = 0; i < MaxJoinPolls; ++i) {
+        uint32_t result[2]{};
+        length = sizeof(result);
+        int32_t value = 0;
+        const int getStatus = apple80211(fd, name, AppleGet, NativeAssociateResult, result, length, &value);
+        WLAN::LinkStatus link{};
+        const auto linkResult = readLink(connection, link);
+        if (getStatus || linkResult || value != previousAssociation || uint32_t(link.state) != previousLink || i % 10 == 0) {
+            printf("native-join poll=%u GET21 errno=%d value=%d link-result=0x%x link-state=%u\n",
+                i, getStatus, value, linkResult, unsigned(link.state));
+            if (!linkResult) writeLink(link);
+        }
+        if (getStatus && getStatus != EBUSY) return getStatus;
+        if (!getStatus && (length != sizeof(result) || result[0] != 1 || value < 0 || value > 2 ||
+            result[1] != uint32_t(value)))
+            return EPROTO;
+        if (linkResult && linkResult != kIOReturnBusy) return EIO;
+        if (!getStatus && !linkResult && value == 1 && link.state == WLAN::LinkState::Associated &&
+            !memcmp(link.bssid, selected.bssid, sizeof(selected.bssid))) return 0;
+        if ((!getStatus && value == 2) || (!linkResult && link.state == WLAN::LinkState::Failed)) return EIO;
+        if (!getStatus) previousAssociation = value;
+        if (!linkResult) previousLink = uint32_t(link.state);
+        usleep(PollInterval);
+    }
+    return ETIMEDOUT;
+}
+
 kern_return_t joinNetwork(mach_port_t connection, const WLAN::ScanRequest &filter, const uint8_t *bssid) {
     WLAN::ScanToken token{};
     uint32_t count = 0;
@@ -434,13 +568,15 @@ kern_return_t joinNetwork(mach_port_t connection, const WLAN::ScanRequest &filte
     for (unsigned i = 0; i < MaxJoinPolls; ++i) {
         WLAN::LinkStatus status{};
         result = readLink(connection, status);
-        if (result) return result;
-        if (status.state == WLAN::LinkState::Associated && !memcmp(status.bssid, best.bssid, sizeof(best.bssid))) {
-            writeLink(status);
-            return KERN_SUCCESS;
+        if (result != kIOReturnBusy) {
+            if (result) return result;
+            if (status.state == WLAN::LinkState::Associated && !memcmp(status.bssid, best.bssid, sizeof(best.bssid))) {
+                writeLink(status);
+                return KERN_SUCCESS;
+            }
+            if (status.state == WLAN::LinkState::Failed || status.state == WLAN::LinkState::Disconnected)
+                return kIOReturnIOError;
         }
-        if (status.state == WLAN::LinkState::Failed || status.state == WLAN::LinkState::Disconnected)
-            return kIOReturnIOError;
         usleep(PollInterval);
     }
     return kIOReturnTimeout;
@@ -451,6 +587,7 @@ int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1],"--schema")) {
         puts("protocol=1; info: version,CE-count,DMA-bits,MMIO-base,MMIO-size,missing-mask; status: state,resources,generation,last-result,missing-mask,native-interface; power <0|1>: privileged transport request");
         puts("scan [SSID], native-scan (passive Apple80211 scan), join SSID [BSSID] (open networks), link, leave");
+        puts("native-join SSID: passive native scan, WPA2/CCMP SET20, GET21/link polling; wait for NATIVE_JOIN_PMK_READY then send 64 hex PMK bytes on stdin (terminal echo disabled)");
         puts("diagnostics: read Wi-Fi and modem bring-up properties from IORegistry");
         puts("boot-args: read the running kernel's boot arguments");
         return 0;
@@ -475,14 +612,15 @@ int main(int argc, char **argv) {
     const bool power = argc == 3 && !strcmp(argv[1],"power") && (!strcmp(argv[2],"0") || !strcmp(argv[2],"1"));
     const bool scan = (argc == 2 || argc == 3) && !strcmp(argv[1], "scan");
     const bool join = (argc == 3 || argc == 4) && !strcmp(argv[1], "join");
+    const bool native = argc == 3 && !strcmp(argv[1], "native-join");
     const bool link = argc == 2 && !strcmp(argv[1], "link");
     const bool leave = argc == 2 && !strcmp(argv[1], "leave");
-    if (!info && !status && !power && !scan && !join && !link && !leave) {
-        fputs("usage: wifictl info | status | diagnostics | boot-args | power <0|1> | scan [SSID] | native-scan | join SSID [BSSID] | link | leave | --schema\n", stderr);
+    if (!info && !status && !power && !scan && !join && !native && !link && !leave) {
+        fputs("usage: wifictl info | status | diagnostics | boot-args | power <0|1> | scan [SSID] | native-scan | native-join SSID (64-hex PMK on stdin) | join SSID [BSSID] | link | leave | --schema\n", stderr);
         return 2;
     }
     WLAN::ScanRequest filter{};
-    if ((scan || join) && argc >= 3) {
+    if ((scan || join || native) && argc >= 3) {
         const size_t length = strlen(argv[2]);
         if (!length || length > sizeof(filter.ssid)) {
             fputs("SSID must contain 1–32 bytes\n", stderr);
@@ -536,6 +674,12 @@ int main(int argc, char **argv) {
     }
     if (!result && scan) result = listNetworks(connection, filter);
     if (!result && join) result = joinNetwork(connection, filter, argc == 4 ? bssid : nullptr);
+    if (!result && native) {
+        const int error = nativeJoin(connection, argv[2]);
+        if (error) fprintf(stderr, "native-join failed errno=%d (%s)\n", error, strerror(error));
+        IOServiceClose(connection);
+        return error ? 1 : 0;
+    }
     if (!result && link) {
         WLAN::LinkStatus linkStatus{};
         result = readLink(connection, linkStatus);
